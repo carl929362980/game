@@ -194,8 +194,8 @@
     <div class="grid">
       <div class="card"><div class="k">账户铜钱 / 金币</div><div class="v" id="v-mkt-bal">-</div></div>
       <div class="card"><div class="k">金币实时价 (铜钱)</div><div class="v" id="v-mkt-gold">-</div></div>
-      <div class="card"><div class="k">监控池子 / 已成交</div><div class="v" id="v-mkt-cnt">-</div></div>
-      <div class="card"><div class="k">手续费提醒</div><div class="v" style="font-size:11.5px;color:#e5b96f">AMM 10% · 挂单 5%</div></div>
+      <div class="card"><div class="k">经商账本 (卖 / 买)</div><div class="v" id="v-mkt-ledger" style="font-size:12px">-</div></div>
+      <div class="card"><div class="k">套利净赚 / 已囤能量</div><div class="v" id="v-mkt-profit" style="font-size:12px;color:#9fe09a">-</div></div>
     </div>
 
     <div class="panel" style="border-color:#7d5a24;background:#20180e">
@@ -526,7 +526,9 @@
         $("v-mkt-gold").textContent = mk.goldPool
           ? `${fmtNum(mk.goldPool.price)} (买${fmtNum(mk.goldPool.bestBid)}/卖${fmtNum(mk.goldPool.bestAsk)})`
           : "-";
-        $("v-mkt-cnt").textContent = `${mk.poolCount || 0} 池 / ${mk.tradeCount || 0} 笔`;
+        const lg = mk.ledger || {};
+        $("v-mkt-ledger").textContent = `+${fmtNum(lg.sellCopper || 0)} / -${fmtNum(lg.buyCopper || 0)} (${mk.tradeCount || 0}笔)`;
+        $("v-mkt-profit").textContent = `+${fmtNum(lg.arbProfit || 0)} 铜 / 能量 +${lg.boughtEnergy || 0}`;
 
         const s1 = mk.s1Compare;
         if (s1) {
@@ -534,34 +536,51 @@
           $("v-s1-cmp").innerHTML = `<div>电路能量 <b>${fmtNum(s1.enPrice)}</b> 铜 · 金币 <b>${fmtNum(s1.goldPrice)}</b> 铜${gemTxt}</div><div style="color:#9fe09a;font-weight:700">${s1.recommend}</div>`;
         }
 
-        // 渲染 300 池套利/高抛机会榜
+        // 渲染 4 合一套利/做市/工坊/错价捡漏/高抛机会榜
         const arbs = Array.isArray(mk.arbList) ? mk.arbList : [];
         $("v-arb-cnt").textContent = `${arbs.length} 个机会`;
         const arbBox = $("v-arb-list");
         if (arbs.length) {
           arbBox.innerHTML = "";
-          for (const a of arbs.slice(0, 10)) {
+          const badgeMap = {
+            SNIPE_DEV: '<span class="tag live">错价捡漏</span>',
+            ARB: '<span class="tag live">盘口套利</span>',
+            BOOK: '<span class="tag live">盘口倒挂</span>',
+            CRAFT: '<span class="tag sim">工坊套利</span>',
+            BOOK_MM: '<span class="tag sim">做市价差</span>',
+            SELL_HOLD: '<span class="tag sim">持仓高抛</span>',
+          };
+          for (const a of arbs.slice(0, 12)) {
             const row = document.createElement("div");
             row.className = "inv-row";
-            const badge = a.kind === "SELL_HOLD" ? '<span class="tag live">持仓高抛</span>' : '<span class="tag sim">盘口套利</span>';
+            const badge = badgeMap[a.kind] || '<span class="tag sim">机会</span>';
+            const btnTxt = a.kind === "SELL_HOLD" ? "去卖" : (a.kind === "CRAFT" ? "看原料" : "去买");
             row.innerHTML = `
               <div>
                 <div class="nm">${badge} ${a.name}</div>
                 <div class="sub">${a.note}</div>
               </div>
-              <button>${a.kind === "SELL_HOLD" ? "去卖" : "去买"}</button>
+              <button>${btnTxt}</button>
             `;
             row.querySelector("button").onclick = () => {
-              $("m-type").value = a.kind === "SELL_HOLD" ? "res_sell" : "res_buy";
-              $("m-type").dispatchEvent(new Event("change"));
-              $("m-asset").value = a.id;
-              $("m-price").value = a.kind === "SELL_HOLD" ? a.sellPrice : a.buyPrice;
-              $("m-amt").value = a.kind === "SELL_HOLD" ? Math.min(25, a.qty || 1) : 1;
+              if (a.kind === "SNIPE_DEV") {
+                $("m-type").value = "snipe";
+                $("m-type").dispatchEvent(new Event("change"));
+                $("m-kind").value = a.exKind || "gem";
+                $("m-kw").value = a.name;
+                $("m-price").value = a.buyPrice;
+              } else {
+                $("m-type").value = a.kind === "SELL_HOLD" ? "res_sell" : "res_buy";
+                $("m-type").dispatchEvent(new Event("change"));
+                $("m-asset").value = a.id;
+                $("m-price").value = a.kind === "SELL_HOLD" ? a.sellPrice : a.buyPrice;
+                $("m-amt").value = a.kind === "SELL_HOLD" ? Math.min(25, a.qty || 1) : 1;
+              }
             };
             arbBox.appendChild(row);
           }
         } else {
-          arbBox.innerHTML = '<div style="color:#7c9c85;font-size:11px">暂无满足 ≥18% 价差的机会（持续扫盘中）</div>';
+          arbBox.innerHTML = '<div style="color:#7c9c85;font-size:11px">暂无满足条件的机会（每 15 秒自动扫 300 池 + 工坊 + 自由市场）</div>';
         }
 
         if (mk.topPools && mk.topPools.length) {

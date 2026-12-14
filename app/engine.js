@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.4.1";
+const VER = "2.5.0";
 
 function nowStr() {
   const d = new Date();
@@ -810,6 +810,15 @@ async function stepFSM(ctx) {
 
       const needFat = cfg.difficulty === "hard" ? Math.max(25, cfg.minFatigue) : cfg.minFatigue;
       if (s.fatigue !== null && s.fatigue < needFat) {
+        // 即使在没体力的经商空档，只要手动点了「立即一键整备」也立刻执行（方便随时补点天赋/换装！）
+        if (runtime.wantManualPrepare && !s.mapOpen) {
+          runtime.fsm = "PREPARE";
+          runtime.status = "🛠 正在全队一键配装/加点/检查清包…";
+          runtime.wantManualPrepare = false;
+          runtime.lastPrepareRun = runtime.runCount;
+          await autoPrepareAndSalvage(ctx);
+          return;
+        }
         if (cfg.autoMerchantOnNoFatigue !== false) {
           runtime.fsm = "MERCHANT_MODE";
           runtime.alertLevel = "normal";
@@ -1245,21 +1254,17 @@ async function pollMarketData(ctx) {
         }
       }
 
-      runtime.marketData.s1Compare = {
-        goldPrice: Math.round(goldPrice),
-        enPrice: Math.round(enPrice),
-        enVsGoldRatio: Number(enVsGoldRatio.toFixed(1)),
-        cheapestGem: runtime._cheapestGem || null,
-        recommend: enVsGoldRatio >= 1.5
-          ? `强烈推荐囤「电路能量」(${Math.round(enPrice)}铜/个，比直接换金币划算 ${enVsGoldRatio.toFixed(1)} 倍！)`
-          : "当前金币与电路能量比价接近，可按需配置",
-      };
+      // 初始化经商盈亏账本
+      if (!runtime.marketData.ledger) {
+        runtime.marketData.ledger = { sellCopper: 0, buyCopper: 0, arbProfit: 0, boughtEnergy: 0 };
+      }
+      const ledger = runtime.marketData.ledger;
 
-      // v2.4 全市场 300 池实时套利/经商机会雷达
+      // v2.5 全市场 300 池 + 工坊合成 + 订单簿做市 + 自由市场错价捡漏 4 合一经商雷达
       const arbList = [];
       for (const p of Object.values(byId)) {
         if (p.price < 1) continue;
-        // 机会 1：订单簿卖一价显著低于 AMM 池价（毛价差 ≥ 18%，且双边有流动性）
+        // ① 跨盘口价差套利（卖一显著低于 AMM 池价 ≥18%，或买一 > 卖一 × 1.14）
         if (p.bestAsk > 0 && p.price > p.bestAsk * 1.18 && p.hasLiquidity) {
           const pct = Math.round(((p.price - p.bestAsk) / p.bestAsk) * 100);
           arbList.push({
@@ -1283,8 +1288,96 @@ async function pollMarketData(ctx) {
             note: `盘口倒挂：卖一 ${Math.round(p.bestAsk)} → 买一 ${Math.round(p.bestBid)} (+${pct}%)`,
           });
         }
+        // ② 订单簿宽价差做市机会（买一/卖一差距 ≥35%，双边挂单仅 5%+5%=10% 费，可吃 ≥25% 做市毛利！）
+        if (p.bestBid >= 10 && p.bestAsk > p.bestBid * 1.35 && p.bestAsk <= 500000) {
+          const mmPct = Math.round(((p.bestAsk - p.bestBid) / p.bestBid) * 100) - 10;
+          if (mmPct >= 25) {
+            arbList.push({
+              kind: "BOOK_MM",
+              id: p.id,
+              name: p.name,
+              buyPrice: Math.round(p.bestBid + 1),
+              sellPrice: Math.round(p.bestAsk - 1),
+              spreadPct: mmPct,
+              note: `做市挂买 ${Math.round(p.bestBid + 1)} → 挂卖 ${Math.round(p.bestAsk - 1)} (扣费净利 ~${mmPct}%)`,
+            });
+          }
+        }
       }
-      // 机会 2：我仓库里已持有且 24h 暴涨 ≥ 20% 的高价材料（适合经商高抛）
+
+      // ③ 工坊合成套利扫描（原料市价总成本 < 成品卖价 × 0.88）
+      const CRAFT_RECIPES = [
+        { outId: "potion-health", outName: "血瓶·基础", fee: 15, mats: [{ id: "mat-ch1-river-fibre", qty: 2 }, { id: "mat-ch1-reed-herb", qty: 1 }] },
+        { outId: "potion-energy", outName: "蓝瓶·基础", fee: 20, mats: [{ id: "mat-ch1-reed-herb", qty: 2 }, { id: "alk-common-1", qty: 2 }] },
+      ];
+      for (const rec of CRAFT_RECIPES) {
+        const outP = byId[rec.outId];
+        if (!outP || outP.price <= 0) continue;
+        let matCost = rec.fee;
+        let ok = true;
+        for (const m of rec.mats) {
+          const mp = byId[m.id];
+          if (!mp || mp.price <= 0) { ok = false; break; }
+          matCost += mp.price * m.qty;
+        }
+        const netOut = outP.price * 0.90;
+        if (ok && netOut > matCost * 1.15) {
+          const pct = Math.round(((netOut - matCost) / matCost) * 100);
+          arbList.push({
+            kind: "CRAFT",
+            id: rec.outId,
+            name: rec.outName,
+            buyPrice: Math.round(matCost),
+            sellPrice: Math.round(outP.price),
+            spreadPct: pct,
+            note: `工坊原料约 ${Math.round(matCost)} 铜 → 成品 ${Math.round(outP.price)} 铜 (净利 +${pct}%)`,
+          });
+        }
+      }
+
+      // ④ 自由市场「均价偏离 ≥40%」错价捡漏扫描（宝石 + 图纸，每 35 秒扫一次）
+      if (now - (runtime._lastDevScanAt || 0) > 35000) {
+        runtime._lastDevScanAt = now;
+        const devHits = [];
+        for (const kind of ["gem", "blueprint"]) {
+          const ex = await page.evaluate(async (k) => {
+            try {
+              const r = await fetch(`/api/exchange?tab=market&page=1&kind=${k}&currency=COPPER&sort=price-up`, { credentials: "same-origin" });
+              if (!r.ok) return null;
+              return await r.json();
+            } catch (e) { return null; }
+          }, kind);
+          const list = (ex && (ex.items || ex.listings || ex.rows || ex.data)) || [];
+          if (Array.isArray(list) && list.length >= 4) {
+            const prices = list.slice(0, 6).map(x => Number(x.price || x.unitPrice || x.copperPrice || 0)).filter(v => v > 0);
+            if (prices.length >= 4) {
+              const p0 = prices[0];
+              const refAvg = prices.slice(1, 5).reduce((a, b) => a + b, 0) / Math.min(4, prices.length - 1);
+              if (refAvg > 0 && p0 <= refAvg * 0.62) {
+                const it0 = list[0];
+                const nm = String(it0.name || it0.itemName || (it0.item && it0.item.name) || kind);
+                const disc = Math.round((1 - p0 / refAvg) * 100);
+                devHits.push({
+                  kind: "SNIPE_DEV",
+                  exKind: kind,
+                  id: String(it0.id || it0.listingId || nm),
+                  name: nm,
+                  buyPrice: Math.round(p0),
+                  sellPrice: Math.round(refAvg),
+                  spreadPct: disc,
+                  note: `自由市场错价：仅 ${Math.round(p0)} 铜（低于均价 ${Math.round(refAvg)} 铜 -${disc}%！）`,
+                });
+              }
+            }
+          }
+        }
+        runtime._cachedDevHits = devHits;
+      }
+      if (Array.isArray(runtime._cachedDevHits)) {
+        for (const dh of runtime._cachedDevHits) arbList.push(dh);
+      }
+
+      // ⑤ 我仓库里已持有且 24h 暴涨 ≥ 20% 的高价材料（适合经商高抛）
       for (const it of invList) {
         const p = byId[it.id];
         if (p && p.change24h >= 20 && it.estVal >= 150) {
@@ -1300,12 +1393,14 @@ async function pollMarketData(ctx) {
           });
         }
       }
-      arbList.sort((a, b) => (a.kind === "SELL_HOLD" ? -1 : 0) - (b.kind === "SELL_HOLD" ? -1 : 0) || (b.spreadPct - a.spreadPct));
-      runtime.marketData.arbList = arbList.slice(0, 18);
+      const orderRank = { SNIPE_DEV: 0, ARB: 1, BOOK: 1, CRAFT: 2, BOOK_MM: 3, SELL_HOLD: 4 };
+      arbList.sort((a, b) => ((orderRank[a.kind] ?? 9) - (orderRank[b.kind] ?? 9)) || (b.spreadPct - a.spreadPct));
+      runtime.marketData.arbList = arbList.slice(0, 20);
 
       const merchantActive = cfg.marketOn || (runtime.fsm === "MERCHANT_MODE" && cfg.autoMerchantOnNoFatigue !== false);
 
-      // v2.4 实盘自动吃盘口套利（仅当用户显式开启 cfg.autoArbLive 且在经商模式/城镇时执行，严格单笔预算上限！）
+      // v2.5 实盘自动吃盘口套利 + 错价捡漏（严格单笔预算上限 + didArb 互斥防同秒重卖！）
+      let didArb = false;
       if (merchantActive && cfg.autoArbLive && runtime.snap && runtime.snap.inTown && !runtime.snap.captchaOpen && now - (runtime._lastArbAt || 0) > 45000) {
         if (!runtime._arbCooldowns) runtime._arbCooldowns = {};
         if (!runtime._arbPositions) runtime._arbPositions = {};
@@ -1314,7 +1409,6 @@ async function pollMarketData(ctx) {
         const keepCop = Math.max(0, Number(cfg.convertKeepCopper ?? 1000));
 
         // 优先止盈已买套利仓位
-        let didArb = false;
         for (const [aid, pos] of Object.entries(runtime._arbPositions)) {
           const p = byId[aid];
           const held = invList.find(x => x.id === aid);
@@ -1326,8 +1420,11 @@ async function pollMarketData(ctx) {
             const ok = await executeResourceTradeDOM(ctx, aid, p.name, "sell", sq);
             if (ok) {
               runtime.marketData.tradeCount++;
+              const gross = Math.round(p.price * sq * 0.90);
+              ledger.sellCopper += gross;
+              ledger.arbProfit += Math.round(gross - pos.buyPrice * sq);
               delete runtime._arbPositions[aid];
-              log(`✅ [经商止盈成功] ${p.name} ×${sq} 获利落袋！`);
+              log(`✅ [经商止盈成功] ${p.name} ×${sq} 获利落袋（估算净赚 +${Math.round(gross - pos.buyPrice * sq)} 铜）！`);
             } else {
               runtime._arbCooldowns[aid] = now;
             }
@@ -1335,7 +1432,30 @@ async function pollMarketData(ctx) {
             break;
           }
         }
-        // 寻找新套利低买单
+        // 寻找新错价捡漏单（宝石/图纸低于均价 38%+ 且在预算内）
+        if (!didArb && curCop - keepCop >= 300) {
+          const devCand = arbList.find(a =>
+            a.kind === "SNIPE_DEV" &&
+            a.buyPrice > 0 &&
+            a.buyPrice <= Math.min(maxBudget, curCop - keepCop) &&
+            now - (runtime._arbCooldowns["dev:" + a.id] || 0) > 600000
+          );
+          if (devCand) {
+            runtime._lastArbAt = now;
+            log(`🎯 [错价秒拍] ${devCand.name} ${devCand.note}`);
+            const ok = await executeExchangeSnipeDOM(ctx, devCand.exKind, devCand.name, devCand.buyPrice);
+            if (ok) {
+              runtime.marketData.tradeCount++;
+              ledger.buyCopper += devCand.buyPrice;
+              triggerBeep("错价捡漏成功");
+              log(`✅ [错价秒拍成功] ${devCand.name} 仅花 ${devCand.buyPrice} 铜！`);
+            } else {
+              runtime._arbCooldowns["dev:" + devCand.id] = now;
+            }
+            didArb = true;
+          }
+        }
+        // 寻找新盘口套利低买单
         if (!didArb && curCop - keepCop >= 300) {
           const cand = arbList.find(a =>
             (a.kind === "ARB" || a.kind === "BOOK") &&
@@ -1351,26 +1471,25 @@ async function pollMarketData(ctx) {
             const ok = await executeResourceTradeDOM(ctx, cand.id, cand.name, "buy", qty);
             if (ok) {
               runtime.marketData.tradeCount++;
+              ledger.buyCopper += Math.round(cand.buyPrice * qty);
               runtime._arbPositions[cand.id] = { buyPrice: cand.buyPrice, qty, at: now };
               log(`✅ [经商低买成功] ${cand.name} ×${qty}，等待高于 ${Math.round(cand.buyPrice * 1.15)} 铜自动止盈！`);
             } else {
               runtime._arbCooldowns[cand.id] = now;
               log(`⚠ [经商低买未确认] ${cand.name} 冷却 10 分钟`, "WARN");
             }
+            didArb = true;
           }
         }
       }
 
-      // v2.3.3 自动 S1 保值引擎：
-      // 优先 ① 用手头多余铜钱先囤「电路能量」(高流动性，立即落袋)；
-      // 其次 ② 分批卖出带不走的高价材料(单次最多卖 25 个防吃穿小池子流动性；若池子流动性不足则该材料冷却 10 分钟，绝不卡死！)
-      if (merchantActive && cfg.autoConvertEnergy && runtime.snap && runtime.snap.inTown && !runtime.snap.captchaOpen && now - (runtime._lastConvertAt || 0) > 25000) {
+      // v2.5 自动 S1 保值引擎（didArb 互斥：本轮刚做过套利则跳过，绝不拿旧缓存同秒重卖！）：
+      if (!didArb && merchantActive && cfg.autoConvertEnergy && runtime.snap && runtime.snap.inTown && !runtime.snap.captchaOpen && now - (runtime._lastConvertAt || 0) > 25000) {
         const keepCopper = Math.max(0, Number(cfg.convertKeepCopper ?? 1000));
         const maxEnPrice = Math.max(100, Number(cfg.convertMaxEnPrice ?? 2500));
         const curCopper = Number(runtime.marketData.copper || 0);
         if (!runtime._matCooldowns || runtime._matCdVer !== VER) { runtime._matCooldowns = {}; runtime._matCdVer = VER; }
 
-        // 步骤 1（优先！）：铜钱足够买 ≥1 个电路能量且价格在安全上限内 → 立刻买入电路能量（100% 继承到 S1！）
         let didAction = false;
         if (enPrice > 0 && enPrice <= maxEnPrice) {
           const spendable = curCopper - keepCopper;
@@ -1382,8 +1501,10 @@ async function pollMarketData(ctx) {
             const ok = await executeResourceTradeDOM(ctx, "circuit-energy", "电路能量", "buy", cappedQty);
             if (ok) {
               runtime.marketData.tradeCount++;
+              ledger.buyCopper += Math.round(enPrice * cappedQty);
+              ledger.boughtEnergy += cappedQty;
               triggerBeep("已自动囤入电路能量");
-              log(`✅ [S1保值] 成功囤入「电路能量」×${cappedQty}！`);
+              log(`✅ [S1保值] 成功囤入「电路能量」×${cappedQty}（累计已囤 ${ledger.boughtEnergy} 个）！`);
             } else {
               log(`⚠ [S1保值] 买入电路能量未确认，已抓拍 logs/debug/ 供核对`, "WARN");
               await captureDebug(ctx, "s1_buy_energy_fail");
@@ -1392,25 +1513,28 @@ async function pollMarketData(ctx) {
           }
         }
 
-        // 步骤 2：铜钱不够买能量时，若开启了自动卖材料，按单批 ≤25 个卖出高价值非继承材料变现铜钱
         if (!didAction && cfg.autoSellMats) {
-          const protectRe = /gold|circuit-energy|fatigue|rescue|gem|jewel|relic|ring/i;
+          // 严格保护：可继承资产 + 正在持仓的套利仓位 + 自用血蓝瓶(potion-health/potion-energy) 绝不误卖！
+          const protectRe = /gold|circuit-energy|fatigue|rescue|gem|jewel|relic|ring|potion-health|potion-energy/i;
+          const arbHeld = runtime._arbPositions || {};
           const sellCand = invList.find(it =>
             !protectRe.test(it.id) &&
+            !arbHeld[it.id] &&
             it.unitPrice >= 25 &&
             it.estVal >= 150 &&
             now - (runtime._matCooldowns[it.id] || 0) > 600000
           );
           if (sellCand) {
             runtime._lastConvertAt = now;
-            const sellQty = Math.min(sellCand.qty, 25); // 单批最多卖 25 个，防小池子流动性不足
+            const sellQty = Math.min(sellCand.qty, 25);
             log(`💎 [S1保值] 自动卖出带不走的材料：${sellCand.name} ×${sellQty}/${sellCand.qty}（单价 ${sellCand.unitPrice} 铜）`);
             const ok = await executeResourceTradeDOM(ctx, sellCand.id, sellCand.name, "sell", sellQty);
             if (ok) {
               runtime.marketData.tradeCount++;
+              ledger.sellCopper += Math.round(sellCand.unitPrice * sellQty * 0.90);
               log(`✅ [S1保值] 已卖出 ${sellCand.name} ×${sellQty}，铜钱到账准备换电路能量`);
             } else {
-              runtime._matCooldowns[sellCand.id] = now; // 池子流动性不足则冷却 10 分钟，换下一个材料
+              runtime._matCooldowns[sellCand.id] = now;
               log(`⚠ [S1保值] 卖出 ${sellCand.name} 未确认（可能池子深度不足），冷却 10 分钟换下一个`, "WARN");
               await captureDebug(ctx, "s1_sell_mat_fail");
             }
