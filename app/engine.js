@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.6.0";
+const VER = "2.6.1";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -1391,13 +1391,21 @@ async function pollMarketData(ctx) {
           } catch (e) { return null; }
         });
         const rows = (im && Array.isArray(im.rows)) ? im.rows : [];
-        const bpMap = {}, fragMap = {};
+        const bpMap = {}, fragMap = {}, bpNameMap = {};
         for (const row of rows) {
           const k = String(row.key || "");
           const pr = Number(row.price) || 0;
           if (pr <= 0) continue;
-          if (k.startsWith("blueprint:")) bpMap[k.slice(10)] = pr;
-          else if (k.startsWith("blueprintFragment:")) fragMap[k.slice(18)] = pr;
+          const lbl = String(row.name || row.label || row.title || "").trim();
+          if (k.startsWith("blueprint:")) {
+            const id = k.slice(10);
+            bpMap[id] = pr;
+            if (lbl) bpNameMap[id] = lbl;
+          } else if (k.startsWith("blueprintFragment:")) {
+            const id = k.slice(18);
+            fragMap[id] = pr;
+            if (lbl && !bpNameMap[id]) bpNameMap[id] = lbl.replace(/碎片$/, "");
+          }
         }
         const fHits = [];
         for (const [id, fp] of Object.entries(fragMap)) {
@@ -1408,7 +1416,7 @@ async function pollMarketData(ctx) {
             fHits.push({
               kind: "FRAG_ARB",
               id: "blueprintFragment:" + id,
-              name: "图纸碎片 " + id,
+              name: (bpNameMap[id] || ("图纸#" + id)) + " (6碎片合图)",
               buyPrice: Math.round(cost6),
               sellPrice: Math.round(bp),
               spreadPct: pct,
@@ -1423,7 +1431,8 @@ async function pollMarketData(ctx) {
       }
 
       // ⑤-B 每日 22:00「疾行赏金」偷空榜雷达（每 90s 扫一次 /api/dungeon-bounty）
-      if (now - (runtime._lastBountyScanAt || 0) > 90000) {
+      if (!runtime._bountyV261 || now - (runtime._lastBountyScanAt || 0) > 90000) {
+        runtime._bountyV261 = true;
         runtime._lastBountyScanAt = now;
         const bData = await page.evaluate(async () => {
           try {
@@ -1437,11 +1446,19 @@ async function pollMarketData(ctx) {
         for (const bp of bPools) {
           const poolAmt = Number(bp.pool ?? bp.copper ?? bp.prizePool ?? bp.amount ?? 0);
           const entries = Array.isArray(bp.entries) ? bp.entries : (Array.isArray(bp.leaders) ? bp.leaders : (Array.isArray(bp.board) ? bp.board : []));
-          const cnt = Number.isFinite(bp.count) ? bp.count : entries.length;
+          const cnt = Number.isFinite(bp.qualified) ? bp.qualified
+            : (Number.isFinite(bp.count) ? bp.count
+            : (Number.isFinite(bp.entryCount) ? bp.entryCount : entries.length));
+          const rid = bp.dungeon ?? bp.room ?? bp.roomId ?? bp.dungeonId ?? bp.mapId ?? "?";
+          const chLabel = (Number.isFinite(Number(rid)) && Number(rid) >= 1)
+            ? `第${Math.ceil(Number(rid) / 5)}章 #${rid}`
+            : `关卡#${rid}`;
+          const mName = String(bp.mapName || bp.stageName || bp.dungeonName || bp.title || bp.name || chLabel);
           if (poolAmt >= 300) {
             const estShare = Math.round(poolAmt / Math.max(1, Math.min(3, cnt + 1)));
             gems.push({
-              mapName: String(bp.mapName || bp.name || bp.label || ("关卡#" + (bp.room || bp.mapId || "?"))),
+              room: rid,
+              mapName: mName,
               mode: String(bp.mode || bp.difficulty || "normal"),
               pool: Math.round(poolAmt),
               count: cnt,
@@ -1453,6 +1470,18 @@ async function pollMarketData(ctx) {
         // 优先排「不满 3 人且人均分红最高」的空榜肥肉！
         gems.sort((a, b) => ((a.count < 3 ? 0 : 1) - (b.count < 3 ? 0 : 1)) || (b.estShare - a.estShare));
         runtime.marketData.bountyGems = gems.slice(0, 8);
+        delete runtime.marketData._bountySample;
+        // 每日 21:00~21:55 自动蜂鸣提醒偷空榜（每天只响一次，不吵人）
+        const dNow = new Date();
+        const dayKey = `${dNow.getFullYear()}-${dNow.getMonth() + 1}-${dNow.getDate()}`;
+        if (dNow.getHours() === 21 && runtime._lastBountyAlertDay !== dayKey) {
+          const fat = gems.find(g => g.count < 3 && g.estShare >= 5000);
+          if (fat) {
+            runtime._lastBountyAlertDay = dayKey;
+            log(`🏆 [21:00 疾行赏金偷榜提醒] 「${fat.mapName}」(${fat.mode}) 奖池 ${fat.pool} 铜仅 ${fat.count}/3 人，上榜预计独分 ~${fat.estShare} 铜！`);
+            triggerBeep("21点疾行赏金空榜提醒");
+          }
+        }
       }
 
       // ⑤ 我仓库里已持有且 24h 暴涨 ≥ 20% 的高价材料（适合经商高抛）
