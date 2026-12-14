@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.5.1";
+const VER = "2.6.0";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -1380,6 +1380,81 @@ async function pollMarketData(ctx) {
         for (const dh of runtime._cachedDevHits) arbList.push(dh);
       }
 
+      // ⑤-A 碎片×6 vs 成品图纸套利扫描（每 45s 读一次 /api/exchange?tab=inventory-markets）
+      if (now - (runtime._lastFragScanAt || 0) > 45000) {
+        runtime._lastFragScanAt = now;
+        const im = await page.evaluate(async () => {
+          try {
+            const r = await fetch("/api/exchange?tab=inventory-markets", { credentials: "same-origin" });
+            if (!r.ok) return null;
+            return await r.json();
+          } catch (e) { return null; }
+        });
+        const rows = (im && Array.isArray(im.rows)) ? im.rows : [];
+        const bpMap = {}, fragMap = {};
+        for (const row of rows) {
+          const k = String(row.key || "");
+          const pr = Number(row.price) || 0;
+          if (pr <= 0) continue;
+          if (k.startsWith("blueprint:")) bpMap[k.slice(10)] = pr;
+          else if (k.startsWith("blueprintFragment:")) fragMap[k.slice(18)] = pr;
+        }
+        const fHits = [];
+        for (const [id, fp] of Object.entries(fragMap)) {
+          const bp = bpMap[id];
+          const cost6 = fp * 6;
+          if (bp && bp * 0.85 > cost6 * 1.12) {
+            const pct = Math.round(((bp * 0.85 - cost6) / cost6) * 100);
+            fHits.push({
+              kind: "FRAG_ARB",
+              id: "blueprintFragment:" + id,
+              name: "图纸碎片 " + id,
+              buyPrice: Math.round(cost6),
+              sellPrice: Math.round(bp),
+              spreadPct: pct,
+              note: `6碎片 ${Math.round(cost6)} 铜 → 成品图纸 ${Math.round(bp)} 铜 (净利 +${pct}%)`,
+            });
+          }
+        }
+        runtime._cachedFragHits = fHits;
+      }
+      if (Array.isArray(runtime._cachedFragHits)) {
+        for (const fh of runtime._cachedFragHits) arbList.push(fh);
+      }
+
+      // ⑤-B 每日 22:00「疾行赏金」偷空榜雷达（每 90s 扫一次 /api/dungeon-bounty）
+      if (now - (runtime._lastBountyScanAt || 0) > 90000) {
+        runtime._lastBountyScanAt = now;
+        const bData = await page.evaluate(async () => {
+          try {
+            const r = await fetch("/api/dungeon-bounty?room=1&mode=normal", { credentials: "same-origin", cache: "no-store" });
+            if (!r.ok) return null;
+            return await r.json();
+          } catch (e) { return null; }
+        });
+        const bPools = (bData && Array.isArray(bData.pools)) ? bData.pools : [];
+        const gems = [];
+        for (const bp of bPools) {
+          const poolAmt = Number(bp.pool ?? bp.copper ?? bp.prizePool ?? bp.amount ?? 0);
+          const entries = Array.isArray(bp.entries) ? bp.entries : (Array.isArray(bp.leaders) ? bp.leaders : (Array.isArray(bp.board) ? bp.board : []));
+          const cnt = Number.isFinite(bp.count) ? bp.count : entries.length;
+          if (poolAmt >= 300) {
+            const estShare = Math.round(poolAmt / Math.max(1, Math.min(3, cnt + 1)));
+            gems.push({
+              mapName: String(bp.mapName || bp.name || bp.label || ("关卡#" + (bp.room || bp.mapId || "?"))),
+              mode: String(bp.mode || bp.difficulty || "normal"),
+              pool: Math.round(poolAmt),
+              count: cnt,
+              estShare,
+              maxLv: bp.maxLevel || bp.levelCap || "",
+            });
+          }
+        }
+        // 优先排「不满 3 人且人均分红最高」的空榜肥肉！
+        gems.sort((a, b) => ((a.count < 3 ? 0 : 1) - (b.count < 3 ? 0 : 1)) || (b.estShare - a.estShare));
+        runtime.marketData.bountyGems = gems.slice(0, 8);
+      }
+
       // ⑤ 我仓库里已持有且 24h 暴涨 ≥ 20% 的高价材料（适合经商高抛）
       for (const it of invList) {
         const p = byId[it.id];
@@ -1396,7 +1471,7 @@ async function pollMarketData(ctx) {
           });
         }
       }
-      const orderRank = { SNIPE_DEV: 0, ARB: 1, BOOK: 1, CRAFT: 2, BOOK_MM: 3, SELL_HOLD: 4 };
+      const orderRank = { SNIPE_DEV: 0, FRAG_ARB: 1, ARB: 2, BOOK: 2, CRAFT: 3, BOOK_MM: 4, SELL_HOLD: 5 };
       arbList.sort((a, b) => ((orderRank[a.kind] ?? 9) - (orderRank[b.kind] ?? 9)) || (b.spreadPct - a.spreadPct));
       runtime.marketData.arbList = arbList.slice(0, 20);
 

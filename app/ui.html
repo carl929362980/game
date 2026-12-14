@@ -231,6 +231,16 @@
       </div>
     </div>
 
+    <div class="panel" style="border-color:#5a4320;background:#1c160e;gap:5px">
+      <div class="row">
+        <span style="font-weight:700;color:#f6c469;font-size:12px">🏆 疾行赏金偷榜雷达（每晚 22:00 结算）</span>
+        <span style="font-size:10.5px;color:#a89370" id="v-bounty-cnt">-</span>
+      </div>
+      <div id="v-bounty-list" style="display:flex;flex-direction:column;gap:4px;max-height:110px;overflow-y:auto">
+        <div style="color:#8c7a5f;font-size:11px">每 90 秒自动扫描全图赏金池，优先标出不满 3 人的肥肉空榜…</div>
+      </div>
+    </div>
+
     <div class="panel">
       <div style="font-weight:700;color:#f5c76e;font-size:12px">新增自动交易 / 低价捡漏规则</div>
       <div class="row">
@@ -545,6 +555,7 @@
           arbBox.innerHTML = "";
           const badgeMap = {
             SNIPE_DEV: '<span class="tag live">错价捡漏</span>',
+            FRAG_ARB: '<span class="tag live">碎片合图</span>',
             ARB: '<span class="tag live">盘口套利</span>',
             BOOK: '<span class="tag live">盘口倒挂</span>',
             CRAFT: '<span class="tag sim">工坊套利</span>',
@@ -582,6 +593,28 @@
           }
         } else {
           arbBox.innerHTML = '<div style="color:#7c9c85;font-size:11px">暂无满足条件的机会（每 15 秒自动扫 300 池 + 工坊 + 自由市场）</div>';
+        }
+
+        // 渲染疾行赏金偷榜雷达
+        const bGems = Array.isArray(mk.bountyGems) ? mk.bountyGems : [];
+        $("v-bounty-cnt").textContent = `${bGems.length} 个奖池`;
+        const bBox = $("v-bounty-list");
+        if (bGems.length) {
+          bBox.innerHTML = "";
+          for (const g of bGems.slice(0, 6)) {
+            const row = document.createElement("div");
+            row.className = "inv-row";
+            const openTag = g.count < 3 ? '<span class="tag live">空榜必偷</span>' : '<span class="tag sim">已满3人</span>';
+            row.innerHTML = `
+              <div>
+                <div class="nm">${openTag} ${g.mapName} [${g.mode}]</div>
+                <div class="sub">奖池 ${fmtNum(g.pool)} 铜 · 已上榜 ${g.count} 人 · 估分 ~${fmtNum(g.estShare)} 铜${g.maxLv ? " (≤Lv." + g.maxLv + ")" : ""}</div>
+              </div>
+            `;
+            bBox.appendChild(row);
+          }
+        } else {
+          bBox.innerHTML = '<div style="color:#8c7a5f;font-size:11px">暂无 ≥300 铜的活跃赏金池（90 秒刷新）</div>';
         }
 
         if (mk.topPools && mk.topPools.length) {
