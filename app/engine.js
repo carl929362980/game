@@ -4,7 +4,10 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.5.0";
+const VER = "2.5.1";
+// S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
+const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
+const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
 
 function nowStr() {
   const d = new Date();
@@ -1399,6 +1402,15 @@ async function pollMarketData(ctx) {
 
       const merchantActive = cfg.marketOn || (runtime.fsm === "MERCHANT_MODE" && cfg.autoMerchantOnNoFatigue !== false);
 
+      // v2.5.1 S1 清档时间窗口判断：
+      // - isPreLaunch: 测试服期间(now < 2026-12-17 20:00) → 错价捡漏只允许实盘买「100%继承到S1」的宝石(gem)，绝不买带不走的图纸/普通装！
+      // - isFinal5h: 开服前最后 5 小时(12/17 15:00 ~ 20:00) → 彻底停止一切非继承品新开仓/套利低买，只清仓变现并把所有铜钱全囤成「电路能量」防砸手！
+      const isPreLaunch = now < S1_LAUNCH_MS;
+      const isFinal5h = now >= S1_LIQUIDATE_MS && now < S1_LAUNCH_MS;
+      runtime.marketData.s1Phase = isFinal5h
+        ? "⏳ 距 S1 开服不足 5 小时：已停止经商新开仓，仅清仓变现囤「电路能量」防砸手！"
+        : (isPreLaunch ? "🛡 测试服保值期：错价实盘仅买可继承「宝石」，12/17 15:00 起自动停买清仓" : "🚀 S1 正式服：全品类经商与错价捡漏已全面开放");
+
       // v2.5 实盘自动吃盘口套利 + 错价捡漏（严格单笔预算上限 + didArb 互斥防同秒重卖！）
       let didArb = false;
       if (merchantActive && cfg.autoArbLive && runtime.snap && runtime.snap.inTown && !runtime.snap.captchaOpen && now - (runtime._lastArbAt || 0) > 45000) {
@@ -1408,15 +1420,16 @@ async function pollMarketData(ctx) {
         const curCop = Number(runtime.marketData.copper || 0);
         const keepCop = Math.max(0, Number(cfg.convertKeepCopper ?? 1000));
 
-        // 优先止盈已买套利仓位
+        // 优先止盈已买套利仓位（最后 5 小时只要有持仓就直接清仓卖出，不死等 15% 防砸手里！）
         for (const [aid, pos] of Object.entries(runtime._arbPositions)) {
           const p = byId[aid];
           const held = invList.find(x => x.id === aid);
           if (!held || held.qty <= 0) { delete runtime._arbPositions[aid]; continue; }
-          if (p && p.price >= pos.buyPrice * 1.15) {
+          const canSell = isFinal5h || (p && p.price >= pos.buyPrice * 1.15);
+          if (p && canSell) {
             runtime._lastArbAt = now;
             const sq = Math.min(held.qty, pos.qty);
-            log(`🏪 [经商止盈] 卖出套利仓位 ${p.name} ×${sq}（买价 ${pos.buyPrice} → 现价 ${Math.round(p.price)}）`);
+            log(`🏪 [${isFinal5h ? "开服前清仓" : "经商止盈"}] 卖出套利仓位 ${p.name} ×${sq}（买价 ${pos.buyPrice} → 现价 ${Math.round(p.price)}）`);
             const ok = await executeResourceTradeDOM(ctx, aid, p.name, "sell", sq);
             if (ok) {
               runtime.marketData.tradeCount++;
@@ -1424,7 +1437,7 @@ async function pollMarketData(ctx) {
               ledger.sellCopper += gross;
               ledger.arbProfit += Math.round(gross - pos.buyPrice * sq);
               delete runtime._arbPositions[aid];
-              log(`✅ [经商止盈成功] ${p.name} ×${sq} 获利落袋（估算净赚 +${Math.round(gross - pos.buyPrice * sq)} 铜）！`);
+              log(`✅ [卖出成功] ${p.name} ×${sq} 变现落袋（估算净赚 ${Math.round(gross - pos.buyPrice * sq)} 铜）！`);
             } else {
               runtime._arbCooldowns[aid] = now;
             }
@@ -1432,10 +1445,12 @@ async function pollMarketData(ctx) {
             break;
           }
         }
-        // 寻找新错价捡漏单（宝石/图纸低于均价 38%+ 且在预算内）
-        if (!didArb && curCop - keepCop >= 300) {
+        // 开服前最后 5 小时严禁新开仓（防止材料砸手里！）
+        if (!didArb && !isFinal5h && curCop - keepCop >= 300) {
+          // 寻找新错价捡漏单：测试服期间只允许实盘买「100%继承的宝石(gem)」，绝不买带不走的图纸/普通装！
           const devCand = arbList.find(a =>
             a.kind === "SNIPE_DEV" &&
+            (!isPreLaunch || a.exKind === "gem") &&
             a.buyPrice > 0 &&
             a.buyPrice <= Math.min(maxBudget, curCop - keepCop) &&
             now - (runtime._arbCooldowns["dev:" + a.id] || 0) > 600000
@@ -1455,8 +1470,8 @@ async function pollMarketData(ctx) {
             didArb = true;
           }
         }
-        // 寻找新盘口套利低买单
-        if (!didArb && curCop - keepCop >= 300) {
+        // 寻找新盘口套利低买单（开服前最后 5 小时彻底禁止新买！）
+        if (!didArb && !isFinal5h && curCop - keepCop >= 300) {
           const cand = arbList.find(a =>
             (a.kind === "ARB" || a.kind === "BOOK") &&
             a.buyPrice > 0 &&
@@ -1483,9 +1498,9 @@ async function pollMarketData(ctx) {
         }
       }
 
-      // v2.5 自动 S1 保值引擎（didArb 互斥：本轮刚做过套利则跳过，绝不拿旧缓存同秒重卖！）：
-      if (!didArb && merchantActive && cfg.autoConvertEnergy && runtime.snap && runtime.snap.inTown && !runtime.snap.captchaOpen && now - (runtime._lastConvertAt || 0) > 25000) {
-        const keepCopper = Math.max(0, Number(cfg.convertKeepCopper ?? 1000));
+      // v2.5.1 自动 S1 保值引擎：最后 5 小时把保留铜钱自动降为 0，全力把所有铜钱与非继承材料全部清仓换成「电路能量」带进 S1！
+      if (!didArb && merchantActive && (cfg.autoConvertEnergy || isFinal5h) && runtime.snap && runtime.snap.inTown && !runtime.snap.captchaOpen && now - (runtime._lastConvertAt || 0) > 25000) {
+        const keepCopper = isFinal5h ? 0 : Math.max(0, Number(cfg.convertKeepCopper ?? 1000));
         const maxEnPrice = Math.max(100, Number(cfg.convertMaxEnPrice ?? 2500));
         const curCopper = Number(runtime.marketData.copper || 0);
         if (!runtime._matCooldowns || runtime._matCdVer !== VER) { runtime._matCooldowns = {}; runtime._matCdVer = VER; }

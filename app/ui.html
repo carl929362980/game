@@ -533,7 +533,8 @@
         const s1 = mk.s1Compare;
         if (s1) {
           const gemTxt = s1.cheapestGem ? ` · 最便宜宝石 ${s1.cheapestGem.name} (${fmtNum(s1.cheapestGem.price)}铜)` : "";
-          $("v-s1-cmp").innerHTML = `<div>电路能量 <b>${fmtNum(s1.enPrice)}</b> 铜 · 金币 <b>${fmtNum(s1.goldPrice)}</b> 铜${gemTxt}</div><div style="color:#9fe09a;font-weight:700">${s1.recommend}</div>`;
+          const phaseLine = mk.s1Phase ? `<div style="color:#f5c76e;font-size:11px;margin-top:2px">${mk.s1Phase}</div>` : "";
+          $("v-s1-cmp").innerHTML = `<div>电路能量 <b>${fmtNum(s1.enPrice)}</b> 铜 · 金币 <b>${fmtNum(s1.goldPrice)}</b> 铜${gemTxt}</div><div style="color:#9fe09a;font-weight:700">${s1.recommend}</div>${phaseLine}`;
         }
 
         // 渲染 4 合一套利/做市/工坊/错价捡漏/高抛机会榜
