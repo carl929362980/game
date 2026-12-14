@@ -1,0 +1,445 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>余烬世界 · 桌面挂机与自动交易控制台</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: #14110e;
+      color: #f2e5ce;
+      font: 13px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+      padding: 12px;
+      user-select: none;
+    }
+    .hd {
+      display: flex; align-items: center; justify-content: space-between;
+      padding-bottom: 8px; border-bottom: 1px solid #3c2e1c; margin-bottom: 8px;
+    }
+    .hd h1 { font-size: 15.5px; color: #f6c469; display: flex; align-items: center; gap: 6px; }
+    .ver { font-size: 11px; color: #b89e74; background: #261e15; padding: 2px 6px; border-radius: 5px; font-weight: 500; }
+    .fsm { font-size: 11px; color: #9bc995; background: rgba(70,160,90,.16); padding: 2px 7px; border-radius: 5px; }
+
+    .tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-bottom: 9px; }
+    .tab {
+      padding: 7px; border: 1px solid #473620; border-radius: 7px; background: #1e1812;
+      color: #b8a382; font-weight: 700; font-size: 12.5px; cursor: pointer;
+    }
+    .tab.active { background: #3b2a16; color: #ffd98a; border-color: #c2872e; }
+    .pane { display: none; }
+    .pane.active { display: block; }
+
+    .bigbtn {
+      width: 100%; padding: 10px; border: none; border-radius: 8px; cursor: pointer;
+      font-size: 14.5px; font-weight: 700; color: #fff; background: #c2781d;
+      box-shadow: 0 3px 10px rgba(0,0,0,.4); transition: .15s;
+    }
+    .bigbtn:hover { filter: brightness(1.08); }
+    .bigbtn.on { background: #2a7f47; }
+
+    .status {
+      margin-top: 8px; padding: 8px 10px; border-radius: 7px;
+      background: #211a13; border: 1px solid #493822; color: #f5d89e;
+      font-size: 12px; min-height: 36px; word-break: break-word;
+    }
+    .status.warn { background: rgba(210,140,30,.18); border-color: #c78b2a; color: #ffe0a3; }
+    .status.danger {
+      background: rgba(200,45,35,.28); border-color: #ff5b4f; color: #ffd4d0;
+      animation: pulse 1s infinite;
+    }
+    @keyframes pulse { 0%,100%{box-shadow:0 0 0 0 rgba(255,90,80,.4)} 50%{box-shadow:0 0 12px 2px rgba(255,90,80,.7)} }
+
+    .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-top: 8px; }
+    .card { background: #1d1711; border: 1px solid #352818; border-radius: 7px; padding: 6px 8px; }
+    .card .k { font-size: 10.5px; color: #a79272; }
+    .card .v { font-size: 13.5px; font-weight: 700; color: #f7e6c4; margin-top: 2px; }
+
+    .panel {
+      margin-top: 8px; background: #1c1610; border: 1px solid #352818; border-radius: 8px; padding: 9px;
+      display: flex; flex-direction: column; gap: 7px;
+    }
+    .row { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 12px; }
+    .row select, .row input[type="number"], .row input[type="text"] {
+      background: #2a2117; color: #f5e6ca; border: 1px solid #594225; border-radius: 5px;
+      padding: 4px 6px; font-size: 12px; max-width: 215px;
+    }
+    .checks { display: flex; flex-wrap: wrap; gap: 8px; padding-top: 2px; }
+    .checks label { display: flex; align-items: center; gap: 4px; font-size: 11.5px; color: #d8c6a6; cursor: pointer; }
+
+    .actions { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-top: 8px; }
+    .actions button, .smbtn {
+      background: #271f16; color: #e2cfa9; border: 1px solid #4c3a22; border-radius: 6px;
+      padding: 6px 6px; font-size: 11.5px; cursor: pointer;
+    }
+    .actions button:hover, .smbtn:hover { background: #362a1d; }
+
+    .rule-item {
+      background: #17120d; border: 1px solid #382b1b; border-radius: 6px; padding: 7px 8px;
+      display: flex; flex-direction: column; gap: 4px; font-size: 11.5px;
+    }
+    .rule-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+    .tag { font-size: 10px; padding: 1px 5px; border-radius: 4px; font-weight: 700; }
+    .tag.sim { background: #363024; color: #e3c98d; }
+    .tag.live { background: #7f2a2a; color: #ffd0d0; }
+    .rule-btns { display: flex; gap: 4px; }
+    .rule-btns button { padding: 2px 6px; font-size: 10.5px; border-radius: 4px; border: 1px solid #4c3a22; background: #261e15; color: #e2cfa9; cursor: pointer; }
+
+    .ticker { font-size: 11px; color: #cbb693; max-height: 82px; overflow-y: auto; line-height: 1.5; }
+    .logbox {
+      margin-top: 8px; background: #0f0c09; border: 1px solid #302416; border-radius: 7px;
+      padding: 7px; height: 175px; overflow-y: auto; font: 11px/1.5 Consolas, monospace;
+      color: #c5b394; white-space: pre-wrap; user-select: text;
+    }
+    .tip { margin-top: 6px; font-size: 10.5px; color: #8c7a5f; text-align: center; }
+  </style>
+</head>
+<body>
+  <div class="hd">
+    <h1>余烬桌面助手 <span class="ver" id="v-ver">v2.0.0</span></h1>
+    <span class="fsm" id="v-fsm">BOOT</span>
+  </div>
+
+  <div class="tabs">
+    <button class="tab active" id="tab-dungeon">⚔ 自动刷本</button>
+    <button class="tab" id="tab-market">📈 自动买卖 (零验证)</button>
+  </div>
+
+  <!-- 页签 1：自动刷本 -->
+  <div class="pane active" id="pane-dungeon">
+    <button class="bigbtn" id="btn-toggle">▶ 启动自动挂机</button>
+    <div class="status" id="v-status">正在连接本地引擎…</div>
+
+    <div class="grid">
+      <div class="card"><div class="k">已刷局数 (胜/败)</div><div class="v" id="v-runs">0 (0/0)</div></div>
+      <div class="card"><div class="k">当前体力</div><div class="v" id="v-fat">-</div></div>
+      <div class="card"><div class="k">电路能量 (0走基础AI)</div><div class="v" id="v-en">-</div></div>
+      <div class="card"><div class="k">当前目标关卡</div><div class="v" id="v-stage">-</div></div>
+    </div>
+
+    <div class="panel">
+      <div class="row">
+        <span>刷图模式</span>
+        <select id="sel-mode">
+          <option value="push">开荒推图（最高关+下一关）</option>
+          <option value="farm">定点连刷（当前关+再来一局）</option>
+        </select>
+      </div>
+      <div class="row">
+        <span>副本难度</span>
+        <select id="sel-diff">
+          <option value="normal">普通（2.15×经验 · 推荐）</option>
+          <option value="hard">困难（翻车自动降普通）</option>
+          <option value="keep">保持游戏当前</option>
+        </select>
+      </div>
+      <div class="row">
+        <span>体力低于此值暂停</span>
+        <input id="inp-fat" type="number" min="0" max="600" style="width:74px" />
+      </div>
+      <div class="checks">
+        <label><input id="chk-mail" type="checkbox" /> 领未读邮件</label>
+        <label><input id="chk-party" type="checkbox" /> 满4人+电路</label>
+        <label><input id="chk-prep" type="checkbox" /> 每3局一键整备</label>
+        <label><input id="chk-salv" type="checkbox" /> 满包收白绿装</label>
+        <label><input id="chk-beep" type="checkbox" /> 响铃提醒</label>
+        <label><input id="chk-rec" type="checkbox" /> 维护自愈</label>
+      </div>
+    </div>
+
+    <div class="actions">
+      <button id="btn-prep-now">立即一键整备</button>
+      <button id="btn-clear-fail">解锁失败关</button>
+      <button id="btn-shot">一键抓拍排障</button>
+      <button id="btn-logs">打开日志目录</button>
+    </div>
+  </div>
+
+  <!-- 页签 2：24h 自动买卖 & 低价捡漏 -->
+  <div class="pane" id="pane-market">
+    <button class="bigbtn" id="btn-mkt-toggle">▶ 启动 24h 市场监控 / 自动买卖</button>
+    <div class="status" id="v-mkt-status">未开启（站内买卖零钱包签名、零人机验证）</div>
+
+    <div class="grid">
+      <div class="card"><div class="k">账户铜钱 / 金币</div><div class="v" id="v-mkt-bal">-</div></div>
+      <div class="card"><div class="k">金币实时价 (铜钱)</div><div class="v" id="v-mkt-gold">-</div></div>
+      <div class="card"><div class="k">监控池子 / 已成交</div><div class="v" id="v-mkt-cnt">-</div></div>
+      <div class="card"><div class="k">手续费提醒</div><div class="v" style="font-size:11.5px;color:#e5b96f">AMM 10% · 挂单 5%</div></div>
+    </div>
+
+    <div class="panel">
+      <div style="font-weight:700;color:#f5c76e;font-size:12px">新增自动交易 / 低价捡漏规则</div>
+      <div class="row">
+        <span>规则类型</span>
+        <select id="m-type">
+          <option value="res_buy">资源低吸（价格 ≤ 目标价买入）</option>
+          <option value="res_sell">资源止盈（价格 ≥ 目标价卖出）</option>
+          <option value="snipe">自由市场捡漏（装备/宝石/图纸）</option>
+        </select>
+      </div>
+      <div class="row" id="m-row-asset">
+        <span>资源名 / ID</span>
+        <input id="m-asset" type="text" value="gold" placeholder="如 gold / 电路能量" style="width:155px" />
+      </div>
+      <div class="row" id="m-row-snipe" style="display:none">
+        <span>品类 / 关键词</span>
+        <div style="display:flex;gap:4px">
+          <select id="m-kind" style="width:72px">
+            <option value="gem">宝石</option>
+            <option value="equipment">装备</option>
+            <option value="blueprint">图纸</option>
+          </select>
+          <input id="m-kw" type="text" placeholder="可选关键词" style="width:92px" />
+        </div>
+      </div>
+      <div class="row">
+        <span id="m-price-lbl">触发单价 (铜钱)</span>
+        <input id="m-price" type="number" value="150000" min="1" style="width:125px" />
+      </div>
+      <div class="row">
+        <span>单次数量 / 最多次数</span>
+        <div style="display:flex;gap:5px;align-items:center">
+          <input id="m-amt" type="number" value="1" min="1" style="width:62px" title="单次数量" />
+          <span>×</span>
+          <input id="m-max" type="number" value="1" min="1" max="50" style="width:52px" title="最多执行次数" />
+        </div>
+      </div>
+      <div class="row">
+        <label style="display:flex;align-items:center;gap:5px;cursor:pointer;color:#ffb9a8">
+          <input id="m-live" type="checkbox" /> 开启实盘自动下单（不勾=仅响铃报警）
+        </label>
+        <button class="smbtn" id="btn-add-rule" style="background:#8a5614;color:#fff;font-weight:700">+ 添加</button>
+      </div>
+    </div>
+
+    <div class="panel" style="gap:6px">
+      <div style="font-weight:700;color:#f5c76e;font-size:12px">已配置规则</div>
+      <div id="v-rules" style="display:flex;flex-direction:column;gap:5px;max-height:135px;overflow-y:auto">暂无规则</div>
+    </div>
+
+    <div class="panel" style="gap:4px">
+      <div style="font-weight:700;color:#cbb693;font-size:11.5px">核心资产实时行情</div>
+      <div class="ticker" id="v-ticker">登录后自动刷新…</div>
+    </div>
+  </div>
+
+  <div class="logbox" id="v-logs">等待日志…</div>
+  <div class="tip">所有日志与异常截图自动存至 app\logs\，出问题直接告诉我即可秒查</div>
+
+  <script>
+    const $ = id => document.getElementById(id);
+    let lastBeepSeq = 0;
+    let lastUiMtime = 0;
+    let inited = false;
+
+    // 切页签
+    function setTab(name) {
+      $("tab-dungeon").classList.toggle("active", name === "dungeon");
+      $("tab-market").classList.toggle("active", name === "market");
+      $("pane-dungeon").classList.toggle("active", name === "dungeon");
+      $("pane-market").classList.toggle("active", name === "market");
+    }
+    $("tab-dungeon").addEventListener("click", () => setTab("dungeon"));
+    $("tab-market").addEventListener("click", () => setTab("market"));
+
+    $("m-type").addEventListener("change", () => {
+      const snipe = $("m-type").value === "snipe";
+      $("m-row-asset").style.display = snipe ? "none" : "flex";
+      $("m-row-snipe").style.display = snipe ? "flex" : "none";
+      $("m-price-lbl").textContent = snipe ? "最高捡漏价 (铜钱)" : "触发单价 (铜钱)";
+    });
+
+    function playBeep() {
+      try {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) return;
+        const ctx = new AC();
+        for (let i = 0; i < 3; i++) {
+          const osc = ctx.createOscillator(), g = ctx.createGain();
+          osc.type = "sine";
+          osc.frequency.value = i % 2 === 0 ? 880 : 1046;
+          g.gain.setValueAtTime(0.18, ctx.currentTime + i * 0.22);
+          g.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + i * 0.22 + 0.17);
+          osc.connect(g); g.connect(ctx.destination);
+          osc.start(ctx.currentTime + i * 0.22);
+          osc.stop(ctx.currentTime + i * 0.22 + 0.19);
+        }
+      } catch (e) {}
+    }
+
+    async function post(path, body) {
+      await fetch(path, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body || {}),
+      });
+      refresh();
+    }
+
+    function pushCfg() {
+      post("/api/config", {
+        mode: $("sel-mode").value,
+        difficulty: $("sel-diff").value,
+        minFatigue: Math.max(0, parseInt($("inp-fat").value, 10) || 0),
+        autoMail: $("chk-mail").checked,
+        autoParty4: $("chk-party").checked,
+        autoPrepare: $("chk-prep").checked,
+        autoSalvage: $("chk-salv").checked,
+        beep: $("chk-beep").checked,
+        autoRecover: $("chk-rec").checked,
+      });
+    }
+
+    $("btn-toggle").addEventListener("click", () => post("/api/toggle"));
+    $("btn-mkt-toggle").addEventListener("click", () => post("/api/market/toggle"));
+    $("sel-mode").addEventListener("change", pushCfg);
+    $("sel-diff").addEventListener("change", pushCfg);
+    $("inp-fat").addEventListener("change", pushCfg);
+    $("chk-mail").addEventListener("change", pushCfg);
+    $("chk-party").addEventListener("change", pushCfg);
+    $("chk-prep").addEventListener("change", pushCfg);
+    $("chk-salv").addEventListener("change", pushCfg);
+    $("chk-beep").addEventListener("change", pushCfg);
+    $("chk-rec").addEventListener("change", pushCfg);
+    $("btn-prep-now").addEventListener("click", () => post("/api/prepare-now"));
+    $("btn-clear-fail").addEventListener("click", () => post("/api/clear-fails"));
+    $("btn-shot").addEventListener("click", () => post("/api/debug-shot"));
+    $("btn-logs").addEventListener("click", () => post("/api/open-logs"));
+
+    $("btn-add-rule").addEventListener("click", () => {
+      const t = $("m-type").value;
+      const price = Math.max(1, parseInt($("m-price").value, 10) || 0);
+      const amt = Math.max(1, parseInt($("m-amt").value, 10) || 1);
+      const maxTimes = Math.max(1, parseInt($("m-max").value, 10) || 1);
+      const live = $("m-live").checked;
+      if (t === "snipe") {
+        post("/api/market/add-rule", {
+          type: "snipe", kind: $("m-kind").value, keyword: $("m-kw").value.trim(),
+          rarity: "any", maxPrice: price, maxTimes, live,
+        });
+      } else {
+        const asset = $("m-asset").value.trim() || "gold";
+        post("/api/market/add-rule", {
+          type: "resource", asset, side: t === "res_buy" ? "buy" : "sell",
+          triggerPrice: price, amount: amt, maxTimes, live,
+        });
+      }
+    });
+
+    function fmtNum(n) {
+      if (n == null || !Number.isFinite(+n)) return "-";
+      n = Number(n);
+      if (n >= 1e6) return (n / 1e6).toFixed(2) + "M";
+      if (n >= 1e4) return (n / 1e3).toFixed(1) + "K";
+      return String(Math.round(n));
+    }
+
+    function renderRules(rules, poolsById) {
+      const box = $("v-rules");
+      if (!rules || !rules.length) {
+        box.innerHTML = '<div style="color:#8c7a5f;font-size:11.5px">暂无规则（在上方添加资源低买高卖或装备/宝石捡漏规则）</div>';
+        return;
+      }
+      box.innerHTML = "";
+      for (const r of rules) {
+        const div = document.createElement("div");
+        div.className = "rule-item";
+        const desc = r.type === "snipe"
+          ? `捡漏 [${r.kind}${r.keyword ? "·" + r.keyword : ""}] ≤ ${fmtNum(r.maxPrice)}铜`
+          : `资源 [${r.asset}] ${r.side === "buy" ? "≤" : "≥"} ${fmtNum(r.triggerPrice)}铜 ×${r.amount}`;
+        div.innerHTML = `
+          <div class="rule-top">
+            <span style="color:${r.enabled ? "#f5e3be" : "#7d6d56"}">${desc}</span>
+            <span class="tag ${r.live ? "live" : "sim"}">${r.live ? "实盘" : "模拟"}</span>
+          </div>
+          <div class="rule-top" style="color:#9e8b6f;font-size:10.5px">
+            <span>已执行 ${r.done || 0} / ${r.maxTimes || 1}</span>
+            <div class="rule-btns">
+              <button data-act="en">${r.enabled ? "暂停" : "启用"}</button>
+              <button data-act="live">${r.live ? "切模拟" : "切实盘"}</button>
+              <button data-act="del">删</button>
+            </div>
+          </div>
+        `;
+        div.querySelector('[data-act="en"]').onclick = () => post("/api/market/toggle-rule", { id: r.id, field: "enabled" });
+        div.querySelector('[data-act="live"]').onclick = () => post("/api/market/toggle-rule", { id: r.id, field: "live" });
+        div.querySelector('[data-act="del"]').onclick = () => post("/api/market/del-rule", { id: r.id });
+        box.appendChild(div);
+      }
+    }
+
+    async function refresh() {
+      try {
+        const r = await fetch("/api/state");
+        const d = await r.json();
+        if (d.uiMtime) {
+          if (lastUiMtime && d.uiMtime !== lastUiMtime) { location.reload(); return; }
+          lastUiMtime = d.uiMtime;
+        }
+        $("v-ver").textContent = "v" + d.ver;
+        $("v-fsm").textContent = d.fsm;
+
+        const tb = $("btn-toggle");
+        tb.textContent = d.running ? "■ 自动运行中（点击停止）" : "▶ 启动自动挂机";
+        tb.classList.toggle("on", !!d.running);
+
+        const st = $("v-status");
+        st.textContent = d.status || "";
+        st.className = "status" + (d.alertLevel === "danger" ? " danger" : d.alertLevel === "warn" ? " warn" : "");
+
+        $("v-runs").textContent = `${d.runCount} (${d.winCount}胜/${d.failCount}败)`;
+        const s = d.snap || {};
+        $("v-fat").textContent = s.fatigue == null ? "-" : `${s.fatigue} / ${s.fatigueMax}`;
+        $("v-en").textContent = s.energy == null ? "-" : String(s.energy);
+        const failCnt = Object.keys(d.failedStages || {}).length;
+        $("v-stage").textContent = (d.activeStageName || "-") + (failCnt ? ` (避开${failCnt}关)` : "");
+
+        // 市场页签渲染
+        const mk = d.marketData || {};
+        const mtb = $("btn-mkt-toggle");
+        const mOn = !!(d.cfg && d.cfg.marketOn);
+        mtb.textContent = mOn ? "■ 市场监控/自动交易运行中（点击停止）" : "▶ 启动 24h 市场监控 / 自动买卖";
+        mtb.classList.toggle("on", mOn);
+        $("v-mkt-status").textContent = mk.lastStatus || "未开启";
+        $("v-mkt-bal").textContent = `${fmtNum(mk.copper)} 铜 / ${mk.goldBalance == null ? "-" : mk.goldBalance} 金`;
+        $("v-mkt-gold").textContent = mk.goldPool
+          ? `${fmtNum(mk.goldPool.price)} (买${fmtNum(mk.goldPool.bestBid)}/卖${fmtNum(mk.goldPool.bestAsk)})`
+          : "-";
+        $("v-mkt-cnt").textContent = `${mk.poolCount || 0} 池 / ${mk.tradeCount || 0} 笔`;
+
+        if (mk.topPools && mk.topPools.length) {
+          $("v-ticker").innerHTML = mk.topPools.map(p =>
+            `<div>${p.name}：<b>${fmtNum(p.price)}</b> 铜（买 ${fmtNum(p.bestBid)} / 卖 ${fmtNum(p.bestAsk)}）</div>`
+          ).join("");
+        }
+        renderRules(d.cfg && d.cfg.tradeRules, mk.poolsById);
+
+        if (!inited && d.cfg) {
+          inited = true;
+          $("sel-mode").value = d.cfg.mode;
+          $("sel-diff").value = d.cfg.difficulty;
+          $("inp-fat").value = d.cfg.minFatigue;
+          $("chk-mail").checked = !!d.cfg.autoMail;
+          $("chk-party").checked = !!d.cfg.autoParty4;
+          $("chk-prep").checked = !!d.cfg.autoPrepare;
+          $("chk-salv").checked = !!d.cfg.autoSalvage;
+          $("chk-beep").checked = !!d.cfg.beep;
+          $("chk-rec").checked = !!d.cfg.autoRecover;
+        }
+
+        if (d.beepSeq > lastBeepSeq) {
+          lastBeepSeq = d.beepSeq;
+          if (d.cfg && d.cfg.beep) playBeep();
+        }
+
+        const lb = $("v-logs");
+        lb.textContent = (d.logs && d.logs.length) ? d.logs.slice().reverse().join("\n") : "暂无日志";
+      } catch (e) {
+        $("v-status").textContent = "⚠ 与本地引擎断开连接";
+      }
+    }
+
+    setInterval(refresh, 1200);
+    refresh();
+  </script>
+</body>
+</html>

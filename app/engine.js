@@ -1,0 +1,1258 @@
+"use strict";
+
+const fs = require("fs");
+const path = require("path");
+const { spawn } = require("child_process");
+
+const VER = "2.1.3";
+
+function nowStr() {
+  const d = new Date();
+  const pad = n => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+function shortTs() {
+  const d = new Date();
+  const pad = n => String(n).padStart(2, "0");
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+function matchPool(pools, query) {
+  if (!Array.isArray(pools) || !query) return null;
+  const q = String(query).trim().toLowerCase();
+  return pools.find(p => String(p.id || "").toLowerCase() === q)
+    || pools.find(p => String(p.name || p.label || "").toLowerCase() === q)
+    || pools.find(p => String(p.id || "").toLowerCase().includes(q) || String(p.name || p.label || "").toLowerCase().includes(q))
+    || null;
+}
+
+async function captureDebug(ctx, tag, selector) {
+  const { page, DEBUG_DIR, log } = ctx;
+  if (!page || page.isClosed()) return null;
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  const base = `${tag}_${stamp}`;
+  const shotPath = path.join(DEBUG_DIR, `${base}.png`);
+  const htmlPath = path.join(DEBUG_DIR, `${base}.html`);
+  try {
+    await page.screenshot({ path: shotPath, fullPage: false }).catch(() => { });
+    const html = await page.evaluate((sel) => {
+      if (sel) {
+        const el = document.querySelector(sel);
+        if (el) return el.outerHTML;
+      }
+      const modals = Array.from(document.querySelectorAll('[role="dialog"], .modal, #result-modal, .ew-human-check'))
+        .filter(el => !el.hidden)
+        .map(el => el.outerHTML)
+        .join("\n<!-- MODAL_SPLIT -->\n");
+      return modals || (document.body ? document.body.innerHTML.slice(0, 20000) : "");
+    }, selector || "").catch(() => "");
+    if (html) fs.writeFileSync(htmlPath, html, "utf8");
+    log(`📸 已自动抓拍排障文件：logs/debug/${base}.png & .html`);
+    return { shotPath, htmlPath };
+  } catch (e) {
+    return null;
+  }
+}
+
+async function readPageSnapshot(page) {
+  if (!page || page.isClosed()) return { closed: true };
+  return await page.evaluate(() => {
+    const isVis = (el) => {
+      if (!el || el.hidden) return false;
+      const st = window.getComputedStyle(el);
+      if (st.display === "none" || st.visibility === "hidden" || st.opacity === "0") return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    };
+
+    const body = document.body;
+    const playing = !!(body && body.classList.contains("playing"));
+    const room = (body && body.dataset && body.dataset.room != null) ? String(body.dataset.room) : "";
+    const inTown = playing && room === "0";
+    const inDungeon = playing && room !== "" && room !== "0";
+    const mailUnread = !!(body && body.classList.contains("ew-mail-unread"));
+
+    const humanEl = document.querySelector(".ew-human-check:not([hidden])");
+    const captchaOpen = !!(humanEl && isVis(humanEl));
+    const captchaStage = captchaOpen ? (humanEl.getAttribute("data-stage") || "active") : "";
+
+    const resultEl = document.querySelector("#result-modal:not([hidden])");
+    const resultOpen = !!(resultEl && isVis(resultEl));
+    let resultText = "";
+    let resultButtons = [];
+    if (resultOpen) {
+      resultText = (resultEl.innerText || "").slice(0, 600);
+      resultButtons = Array.from(resultEl.querySelectorAll("button"))
+        .filter(b => isVis(b))
+        .map((b, idx) => ({
+          idx,
+          text: (b.textContent || "").trim(),
+          disabled: !!b.disabled,
+          cls: b.className || "",
+          id: b.id || "",
+        }));
+    }
+
+    const mapModal = document.querySelector(".regional-map-modal");
+    const mapOpen = !!(mapModal && isVis(mapModal));
+    let unlockedStages = [];
+    let selectedDungeonId = "";
+    let selectedStageName = "";
+    let currentDiff = "";
+    let startBtnInfo = null;
+
+    if (mapOpen) {
+      const nodes = Array.from(document.querySelectorAll("#map-cards button.regional-node"));
+      for (const n of nodes) {
+        const id = n.getAttribute("data-dungeon") || "";
+        const name = (n.getAttribute("aria-label") || n.textContent || "").replace(/·.*$/, "").trim();
+        const unlocked = n.classList.contains("unlocked") && !n.disabled;
+        const selected = n.classList.contains("selected") || n.getAttribute("aria-pressed") === "true";
+        if (unlocked && id) unlockedStages.push({ id, name, selected });
+        if (selected) { selectedDungeonId = id; selectedStageName = name; }
+      }
+      const diffSel = document.querySelector('#v457-preparation select[data-v457-difficulty="true"]');
+      if (diffSel) currentDiff = diffSel.value || "";
+      const sb = document.querySelector("#dungeon-side, #dungeon-enter");
+      if (sb && isVis(sb)) {
+        startBtnInfo = { text: (sb.textContent || "").trim(), disabled: !!sb.disabled };
+      }
+    }
+
+    let fatigue = null, fatigueMax = null, energy = null;
+    const fEl = document.querySelector("#live-dungeon-fatigue");
+    if (fEl) {
+      const m = (fEl.textContent || "").match(/(\d+)\s*\/\s*(\d+)/);
+      if (m) { fatigue = parseInt(m[1], 10); fatigueMax = parseInt(m[2], 10); }
+    }
+    const eEl = document.querySelector("#live-performance .circuit-energy");
+    if (eEl) {
+      const m = (eEl.textContent || "").match(/(\d+)/);
+      if (m) energy = parseInt(m[1], 10);
+    }
+
+    const heroLvs = [];
+    const hudNodes = document.querySelectorAll("#game-root .party-member, #game-root [data-hero-slot], #game-root .hero-card, #game-root .unit-badge");
+    for (const h of hudNodes) {
+      if (!isVis(h)) continue;
+      const m = (h.textContent || "").match(/Lv\.?\s*(\d+)/i);
+      if (m) heroLvs.push(parseInt(m[1], 10));
+    }
+
+    // 城镇回城汇总弹窗 (.br-return-overlay：「胜利/失败 · 本次出征汇总」)
+    const retEl = document.querySelector(".br-return-overlay");
+    const returnSummaryOpen = !!(retEl && isVis(retEl));
+    const returnSummaryTitle = returnSummaryOpen ? ((retEl.querySelector("#br-return-title")?.textContent || "").trim()) : "";
+
+    const bodyTxt = (body && body.innerText) ? body.innerText.slice(0, 1200) : "";
+    const disconnected = /连接已断开|网络异常|正在维护|服务器维护|重新连接|session expired/i.test(bodyTxt);
+
+    return {
+      closed: false,
+      url: location.href,
+      playing, room, inTown, inDungeon, mailUnread,
+      captchaOpen, captchaStage,
+      resultOpen, resultText, resultButtons,
+      returnSummaryOpen, returnSummaryTitle,
+      mapOpen, unlockedStages, selectedDungeonId, selectedStageName, currentDiff, startBtnInfo,
+      fatigue, fatigueMax, energy, heroLvs, disconnected,
+    };
+  });
+}
+
+async function closeWorkspaceModals(page) {
+  try {
+    await page.evaluate(() => {
+      const btns = document.querySelectorAll('button[data-ws-go="close"][aria-label="关闭窗口"], button[data-mail-close], [aria-label="关闭邮箱"], [aria-label="关闭窗口"]');
+      for (const b of btns) { try { b.click(); } catch (e) { } }
+      const txtBtns = Array.from(document.querySelectorAll('footer button, .modal button'));
+      for (const b of txtBtns) {
+        if (/^关闭窗口$|^关闭$/.test((b.textContent || "").trim()) && !b.disabled) {
+          try { b.click(); } catch (e) { }
+        }
+      }
+    });
+    await page.waitForTimeout(350);
+  } catch (e) { }
+}
+
+async function autoSetupPartyAndCircuit(ctx) {
+  const { page, log } = ctx;
+  try {
+    const opened = await page.evaluate(() => {
+      const b = document.querySelector('nav.ws-main-nav button[data-ws-go="party"]');
+      if (b && !b.disabled) { b.click(); return true; }
+      return false;
+    });
+    if (!opened) return false;
+    await page.waitForTimeout(700);
+    await page.evaluate(() => {
+      const t = document.querySelector('.ws-tabs button[data-ws-go="party"]');
+      if (t) t.click();
+    });
+    await page.waitForTimeout(400);
+
+    const deployedCount = await page.evaluate(() =>
+      document.querySelectorAll('aside.ws-roster button[data-ws-hero][data-member-role]:not([data-member-role="none"])').length
+    );
+
+    if (deployedCount < 4) {
+      log(`👥 当前上阵仅 ${deployedCount}/4 人，自动编满最优开荒 4 人队（磐玥主控+烬+祈禾+铃铆）…`);
+      const editOk = await page.evaluate(() => {
+        const b = document.querySelector('button[data-ws-party="edit"]');
+        if (b && !b.disabled) { b.click(); return true; }
+        return false;
+      });
+      if (editOk) {
+        await page.waitForTimeout(500);
+        const plan = [
+          { id: "5", role: "lead" },
+          { id: "0", role: "companion" },
+          { id: "7", role: "companion" },
+          { id: "6", role: "companion" },
+        ];
+        for (const p of plan) {
+          await page.evaluate((item) => {
+            const rb = document.querySelector(`aside.ws-roster button[data-ws-hero="${item.id}"]`);
+            if (rb) rb.click();
+          }, p);
+          await page.waitForTimeout(250);
+          await page.evaluate((item) => {
+            const card = document.querySelector(`#party-grid article.hero-card[data-hero="${item.id}"]`);
+            if (!card) return;
+            const cur = card.getAttribute("data-selected");
+            if (item.role === "lead" && cur !== "leader") {
+              const btn = card.querySelector(".hero-card-actions button.hero-lead");
+              if (btn && !btn.disabled) btn.click();
+            } else if (item.role === "companion" && cur === "none") {
+              const btn = card.querySelector(".hero-card-actions button.hero-companion");
+              if (btn && !btn.disabled) btn.click();
+            }
+          }, p);
+          await page.waitForTimeout(250);
+        }
+        await page.evaluate(() => {
+          const save = document.querySelector('button#party-confirm[data-ws-party="save"]');
+          if (save && !save.disabled) save.click();
+        });
+        await page.waitForTimeout(600);
+        log("✅ 已保存 4 人满编阵容（独立满经验 + 稳抗伤）");
+      }
+    }
+
+    const switchedCircuit = await page.evaluate(() => {
+      const b = document.querySelector('button.ws-leader-control[data-ws-control="circuit"]');
+      if (b && !b.disabled && !b.classList.contains("active") && b.getAttribute("aria-pressed") !== "true") {
+        b.click();
+        return true;
+      }
+      return false;
+    });
+    if (switchedCircuit) {
+      log("🤖 已自动切换主控为「电路控制」（全队自动战斗）");
+      await page.waitForTimeout(300);
+    }
+    await closeWorkspaceModals(page);
+    return true;
+  } catch (e) {
+    log("⚠ 自动编队异常：" + String(e.message || e), "WARN");
+    await closeWorkspaceModals(page);
+    return false;
+  }
+}
+
+async function autoPrepareAndSalvage(ctx) {
+  const { page, cfg, log } = ctx;
+  try {
+    const opened = await page.evaluate(() => {
+      const b = document.querySelector('nav.ws-main-nav button[data-ws-go="party"]');
+      if (b && !b.disabled) { b.click(); return true; }
+      return false;
+    });
+    if (!opened) return false;
+    await page.waitForTimeout(650);
+
+    const heroIds = await page.evaluate(() =>
+      Array.from(document.querySelectorAll('aside.ws-roster button[data-ws-hero][data-member-role]:not([data-member-role="none"])'))
+        .map(b => b.getAttribute("data-ws-hero"))
+        .filter(Boolean)
+    );
+
+    const tabs = [
+      { go: "gear", btn: "#quick-prepare-equipment" },
+      { go: "skills", btn: "#quick-prepare-skills" },
+      { go: "career", btn: "#quick-prepare-talents" },
+      { go: "elements", btn: "#quick-prepare-elements" },
+    ];
+
+    let totalClicks = 0;
+    if (cfg.autoPrepare && heroIds.length > 0) {
+      for (const t of tabs) {
+        const tabOk = await page.evaluate((go) => {
+          const el = document.querySelector(`.ws-tabs button[data-ws-go="${go}"]`);
+          if (el && !el.disabled) { el.click(); return true; }
+          return false;
+        }, t.go);
+        if (!tabOk) continue;
+        await page.waitForTimeout(350);
+
+        for (const hid of heroIds) {
+          await page.evaluate((id) => {
+            const hb = document.querySelector(`aside.ws-roster button[data-ws-hero="${id}"]`);
+            if (hb) hb.click();
+          }, hid);
+          await page.waitForTimeout(220);
+          const did = await page.evaluate((sel) => {
+            const b = document.querySelector(sel);
+            if (b && !b.disabled) { b.click(); return true; }
+            return false;
+          }, t.btn);
+          if (did) totalClicks++;
+          await page.waitForTimeout(220);
+        }
+      }
+      log(`🛠 全队 ${heroIds.length} 人自动整备完成（配装/技能/天赋/元素 共触发 ${totalClicks} 次）`);
+    }
+
+    if (cfg.autoSalvage) {
+      await page.evaluate(() => {
+        const el = document.querySelector('.ws-tabs button[data-ws-go="gear"]');
+        if (el) el.click();
+      });
+      await page.waitForTimeout(450);
+
+      const bagInfo = await page.evaluate(() => {
+        const el = document.querySelector("span.ew-warehouse-count");
+        if (!el) return null;
+        const m = (el.textContent || "").match(/(\d+)\s*\/\s*(\d+)/);
+        return m ? { used: parseInt(m[1], 10), max: parseInt(m[2], 10) } : null;
+      });
+
+      if (bagInfo && bagInfo.used >= cfg.salvageThreshold) {
+        log(`🧹 背包已达 ${bagInfo.used}/${bagInfo.max}（≥${cfg.salvageThreshold}），自动批量回收未穿戴白/绿垃圾装…`);
+        const enteredMulti = await page.evaluate(() => {
+          const b = document.querySelector("#multi-sale-toggle");
+          if (b && b.getAttribute("aria-pressed") !== "true") { b.click(); return true; }
+          return !!(b && b.getAttribute("aria-pressed") === "true");
+        });
+        if (enteredMulti) {
+          await page.waitForTimeout(400);
+          const pickedCount = await page.evaluate(() => {
+            const items = Array.from(document.querySelectorAll("button.bag-item.ws-rarity-item"));
+            let cnt = 0;
+            for (const it of items) {
+              const rar = it.getAttribute("data-rarity") || "";
+              const equipped = it.classList.contains("ws-item-equipped");
+              const locked = it.getAttribute("data-item-locked") === "true";
+              if ((rar === "common" || rar === "fine") && !equipped && !locked) {
+                if (it.getAttribute("data-equipment-selected") !== "true") it.click();
+                cnt++;
+              }
+            }
+            return cnt;
+          });
+          await page.waitForTimeout(400);
+          if (pickedCount > 0) {
+            const soldText = await page.evaluate(() => {
+              const btns = Array.from(document.querySelectorAll("#multi-sale button, section#multi-sale button, button"));
+              const okBtn = btns.find(b => !b.disabled && /^回收\s*·\s*\d+/.test((b.textContent || "").trim()));
+              if (okBtn) { okBtn.click(); return (okBtn.textContent || "").trim(); }
+              return "";
+            });
+            if (soldText) {
+              log(`💰 自动回收 ${pickedCount} 件白/绿装成功（${soldText}）`);
+              await page.waitForTimeout(500);
+            }
+          }
+          await page.evaluate(() => {
+            const b = document.querySelector("#multi-sale-toggle");
+            if (b && b.getAttribute("aria-pressed") === "true") b.click();
+          });
+        }
+      }
+    }
+
+    await closeWorkspaceModals(page);
+    return true;
+  } catch (e) {
+    log("⚠ 自动整备/清包异常：" + String(e.message || e), "WARN");
+    await closeWorkspaceModals(page);
+    return false;
+  }
+}
+
+async function autoCheckGuide(ctx) {
+  const { page, runtime, log } = ctx;
+  try {
+    // 若「游戏向导」尚未打开，先点击打开
+    const alreadyOpen = await page.evaluate(() => !!document.querySelector("details.ew-guide-reward-disclosure"));
+    if (!alreadyOpen) {
+      const opened = await page.evaluate(() => {
+        const btns = Array.from(document.querySelectorAll("button"));
+        const gb = btns.find(b => /游戏向导|冒险向导|新手向导/.test((b.textContent || b.getAttribute("aria-label") || b.title || "").trim()) && !b.disabled);
+        if (gb) { gb.click(); return true; }
+        return false;
+      });
+      if (!opened) return false;
+      await page.waitForTimeout(800);
+    }
+
+    // 展开「启程奖励」折叠面板 (details.ew-guide-reward-disclosure)
+    await page.evaluate(() => {
+      const d = document.querySelector("details.ew-guide-reward-disclosure");
+      if (d && !d.open) {
+        const sum = d.querySelector("summary");
+        if (sum) sum.click();
+        d.open = true;
+      }
+    });
+    await page.waitForTimeout(500);
+
+    // 逐个点击所有已达标的「领取奖励」按钮（防并发漏领）
+    const claimableNames = await page.evaluate(() => {
+      const rows = Array.from(document.querySelectorAll(".ew-guide-reward-row"));
+      const names = [];
+      for (const r of rows) {
+        const btn = r.querySelector("button");
+        if (btn && !btn.disabled && /领取奖励|领取/.test((btn.textContent || "").trim())) {
+          const nm = (r.querySelector("strong")?.textContent || "").trim();
+          const amt = (r.querySelector("b")?.textContent || "").trim();
+          names.push(nm + "(" + amt + ")");
+        }
+      }
+      return names;
+    });
+
+    for (let i = 0; i < claimableNames.length; i++) {
+      await page.evaluate(() => {
+        const btn = Array.from(document.querySelectorAll(".ew-guide-reward-row button"))
+          .find(b => !b.disabled && /领取奖励|领取/.test((b.textContent || "").trim()));
+        if (btn) btn.click();
+      });
+      await page.waitForTimeout(450);
+    }
+
+    if (claimableNames.length > 0) {
+      log(`🎁 「启程奖励」自动领完 ${claimableNames.length} 项：${claimableNames.join("、")}！（马上自动去邮箱收金币）`);
+      runtime.lastMailCheckAt = 0; // 立刻触发邮箱收取金币
+    } else {
+      const left = await page.evaluate(() =>
+        Array.from(document.querySelectorAll(".ew-guide-reward-row"))
+          .filter(r => r.querySelector("button")?.disabled && /未完成/.test(r.querySelector("button")?.textContent || ""))
+          .map(r => (r.querySelector("strong")?.textContent || "").trim())
+      );
+      if (left.length) log(`📘 「启程奖励」剩余未完成：${left.join("、")}`);
+    }
+
+    await closeWorkspaceModals(page);
+    return true;
+  } catch (e) {
+    await closeWorkspaceModals(page);
+    return false;
+  }
+}
+
+async function autoClaimMail(ctx) {
+  const { page, log } = ctx;
+  try {
+    const opened = await page.evaluate(() => {
+      const btns = Array.from(document.querySelectorAll("button"));
+      const mailBtn = btns.find(b => /邮件|邮箱/.test((b.textContent || "").trim()) && !b.disabled);
+      if (mailBtn) { mailBtn.click(); return true; }
+      return false;
+    });
+    if (!opened) return false;
+    await page.waitForTimeout(900);
+    const claimed = await page.evaluate(() => {
+      const btns = Array.from(document.querySelectorAll("button"));
+      const claimBtn = btns.find(b => /一键领取/.test((b.textContent || "").trim()) && !b.disabled);
+      if (claimBtn) { claimBtn.click(); return true; }
+      return false;
+    });
+    if (claimed) {
+      log("📬 自动点击「一键领取」收取未读邮件！");
+      await page.waitForTimeout(700);
+    }
+    await page.evaluate(() => {
+      const btns = Array.from(document.querySelectorAll("section.ew-mail button, button"));
+      const readBtn = btns.find(b => /一键已读/.test((b.textContent || "").trim()) && !b.disabled);
+      if (readBtn) readBtn.click();
+    });
+    await page.waitForTimeout(500);
+    await page.evaluate(() => {
+      const closeBtn = document.querySelector('button[data-mail-close], [aria-label="关闭邮箱"], [aria-label="关闭窗口"], button[data-ws-go="close"]');
+      if (closeBtn) closeBtn.click();
+    });
+    await page.waitForTimeout(400);
+    return claimed;
+  } catch (e) {
+    return false;
+  }
+}
+
+async function clickResultButton(ctx, btns, action) {
+  const { page, log } = ctx;
+  const pick = (patterns) => {
+    for (const re of patterns) {
+      const hit = btns.find(b => !b.disabled && re.test(b.text));
+      if (hit) return hit;
+    }
+    return null;
+  };
+  const retryPats = [/再来一局/, /再次挑战/, /重新挑战/, /继续挑战/, /再刷/, /retry/i, /again/i];
+  const nextPats = [/下一关/, /下一场/, /下一层/, /继续前进/, /next/i];
+  const townPats = [/返回城镇/, /回城/, /返回归航镇/, /返回/, /return/i, /town/i, /确定/, /确认/];
+
+  let chosen = null;
+  if (action === "next") chosen = pick(nextPats) || pick(retryPats) || pick(townPats);
+  else if (action === "town") chosen = pick(townPats) || pick(retryPats);
+  else chosen = pick(retryPats) || pick(townPats) || pick(nextPats);
+
+  if (!chosen) return false;
+  const ok = await page.evaluate((text) => {
+    const root = document.querySelector("#result-modal:not([hidden])");
+    if (!root) return false;
+    const btn = Array.from(root.querySelectorAll("button")).find(b => !b.disabled && (b.textContent || "").trim() === text);
+    if (btn) { btn.click(); return true; }
+    return false;
+  }, chosen.text);
+  if (ok) log(`🔁 结算点击「${chosen.text}」`);
+  return ok;
+}
+
+async function doRecover(ctx, reason) {
+  const { page, cfg, runtime, log, triggerBeep } = ctx;
+  if (!cfg.autoRecover) {
+    runtime.fsm = "PAUSED";
+    runtime.status = `⚠ ${reason}（未开启自动恢复，已暂停）`;
+    runtime.alertLevel = "warn";
+    triggerBeep(reason);
+    return;
+  }
+  const now = Date.now();
+  const backoffMs = Math.min(60000, 15000 * Math.pow(2, Math.min(2, runtime.recoverTries)));
+  if (now - runtime.lastRecoverAt < backoffMs) {
+    const left = Math.ceil((backoffMs - (now - runtime.lastRecoverAt)) / 1000);
+    runtime.fsm = "RECOVER";
+    runtime.status = `🔄 ${reason}，${left}s 后自动刷新恢复…`;
+    runtime.alertLevel = "warn";
+    return;
+  }
+  runtime.recoverTries++;
+  runtime.lastRecoverAt = now;
+  runtime.fsm = "RECOVER";
+  runtime.status = `🔄 ${reason}，正在刷新重连（第 ${runtime.recoverTries} 次）…`;
+  log(`🔄 触发掉线/卡死自愈：${reason}，执行刷新重连`, "WARN");
+  await captureDebug(ctx, "recover");
+  try {
+    await page.reload({ waitUntil: "domcontentloaded", timeout: 30000 });
+  } catch (e) {
+    runtime.lastErr = String(e.message || e);
+  }
+}
+
+async function stepFSM(ctx) {
+  const { page, cfg, runtime, log, saveConfig, triggerBeep, writeStateFile } = ctx;
+  if (runtime._tickBusy) return;
+  runtime._tickBusy = true;
+  runtime.ver = VER;
+  try {
+    const s = await readPageSnapshot(page);
+    runtime.snap = s;
+
+    if (s.closed) {
+      runtime.fsm = "CLOSED";
+      runtime.status = "⚠ 游戏窗口已关闭，请重启本助手";
+      runtime.alertLevel = "danger";
+      runtime.running = false;
+      return;
+    }
+
+    if (s.inDungeon && runtime.lastRoom === "0") {
+      runtime.dungeonStartAt = Date.now();
+      runtime.runCount++;
+      runtime.recoverTries = 0;
+      log(`⚔ 成功进入副本房间 #${s.room}（第 ${runtime.runCount} 局 · ${runtime.activeStageName || "当前关"}）`);
+    } else if (s.inTown && runtime.lastRoom && runtime.lastRoom !== "0") {
+      runtime.dungeonStartAt = 0;
+      runtime.recoverTries = 0;
+      if (Object.keys(runtime.levelGatedStages).length > 0) runtime.levelGatedStages = {};
+    }
+    runtime.lastRoom = s.room;
+
+    if (s.heroLvs && s.heroLvs.length > 0) {
+      const maxLv = Math.max(...s.heroLvs);
+      for (const mLv of [4, 8, 20, 30]) {
+        if (maxLv >= mLv && !runtime.milestoneNotified["lv" + mLv]) {
+          runtime.milestoneNotified["lv" + mLv] = true;
+          const tip = mLv === 20 ? "★ 英雄已达 Lv.20！记得去城镇【转职 + 本命觉醒】战力大涨！"
+            : mLv === 30 ? "★ 英雄已达 Lv.30！记得解锁转职【奥义】！"
+              : `★ 英雄已达 Lv.${mLv}！记得点核心技能/元素被动！`;
+          log(tip);
+          if (mLv >= 20) triggerBeep(`达到 Lv.${mLv}`);
+        }
+      }
+    }
+
+    if (!runtime.running) {
+      runtime.captchaAlerted = false;
+      runtime.alertLevel = "normal";
+      runtime.fsm = s.playing ? (s.inDungeon ? "IDLE_DUNGEON" : "IDLE_TOWN") : "WAIT_LOGIN";
+      runtime.status = s.playing
+        ? (s.inDungeon ? `已暂停（当前在副本房间 #${s.room}）` : "已就绪（点击上方「启动自动挂机」开始）")
+        : "请在左侧游戏窗口中扫码登录（登录后自动保存登录态）";
+      return;
+    }
+
+    if (!s.playing) {
+      runtime.fsm = "WAIT_LOGIN";
+      runtime.alertLevel = "normal";
+      runtime.status = "⏳ 等待在游戏窗口完成扫码登录…";
+      return;
+    }
+
+    if (s.disconnected) {
+      await doRecover(ctx, "检测到断线或服务器维护");
+      return;
+    }
+
+    const now = Date.now();
+
+    // ① 最高优先级护栏：人机验证弹窗（绝不触碰、立刻全局禁点+响铃）
+    if (s.captchaOpen) {
+      runtime.fsm = "CAPTCHA_WAIT";
+      runtime.alertLevel = "danger";
+      runtime.status = `⚠ 弹出人机验证 (${s.captchaStage})！请去游戏窗口手动点一下，通过后自动继续`;
+      if (!runtime.captchaAlerted) {
+        runtime.captchaAlerted = true;
+        triggerBeep("人机验证");
+        log(`⚠ 检测到出征前人机验证 (${s.captchaStage})，程序已全面停手等待人工通过`, "WARN");
+      }
+      return;
+    } else if (runtime.captchaAlerted) {
+      runtime.captchaAlerted = false;
+      runtime.captchaClosedAt = now;
+      runtime.alertLevel = "normal";
+      log("✅ 人机验证已通过，1.5 秒后恢复自动流程");
+      return;
+    }
+    if (now - runtime.captchaClosedAt < 1500) return;
+
+    // ② 结算弹窗处理
+    if (s.resultOpen) {
+      runtime.fsm = "RESULT_SETTLE";
+      runtime.alertLevel = "normal";
+      if (!runtime.resultSeenAt) runtime.resultSeenAt = now;
+      if (!runtime.resultCapturedOnce) {
+        runtime.resultCapturedOnce = true;
+        await captureDebug(ctx, "first_result_modal", "#result-modal");
+      }
+
+      const isDefeat = /挑战失败|战败|失败|全灭|defeat|failed/i.test(s.resultText);
+      runtime.status = isDefeat ? "💥 本局挑战失败，正在自动降级防翻车…" : "🏁 副本通关结算中，准备续下一局…";
+
+      if (now - runtime.resultSeenAt >= 1500 && now - runtime.lastClickAt >= 3000) {
+        if (isDefeat) {
+          runtime.failCount++;
+          if (cfg.difficulty === "hard") {
+            cfg.difficulty = "normal";
+            saveConfig();
+            log("⚠ 困难本翻车！已自动降级为【普通难度】防烧整备包", "WARN");
+          } else if (runtime.activeDungeonId) {
+            const avgLv = s.heroLvs.length ? Math.round(s.heroLvs.reduce((a, b) => a + b, 0) / s.heroLvs.length) : 0;
+            runtime.failedStages[runtime.activeDungeonId] = { at: nowStr(), avgLv, name: runtime.activeStageName };
+            log(`⚠ 关卡「${runtime.activeStageName || runtime.activeDungeonId}」挑战失败！已标记暂不可冲，回城自动退回上一关稳刷升级`, "WARN");
+          }
+          const clicked = await clickResultButton(ctx, s.resultButtons, "town");
+          if (clicked) {
+            runtime.lastClickAt = now;
+            runtime.resultSeenAt = 0;
+            runtime.resultUnknownDumped = false;
+            return;
+          }
+        } else {
+          runtime.winCount++;
+          const needFat = cfg.difficulty === "hard" ? 25 : cfg.minFatigue;
+          const targetAction = (s.fatigue !== null && s.fatigue < needFat)
+            ? "town"
+            : (cfg.mode === "push" ? "next" : "retry");
+          const clicked = await clickResultButton(ctx, s.resultButtons, targetAction);
+          if (clicked) {
+            runtime.lastClickAt = now;
+            runtime.enteringUntil = targetAction === "town" ? 0 : (now + 6000);
+            runtime.resultSeenAt = 0;
+            runtime.resultUnknownDumped = false;
+            return;
+          }
+        }
+
+        if (now - runtime.resultSeenAt >= 5000 && !runtime.resultUnknownDumped) {
+          runtime.resultUnknownDumped = true;
+          runtime.alertLevel = "warn";
+          runtime.status = "⚠ 结算弹窗未识别到按钮！已自动抓拍到 logs/debug/ 供排查";
+          log(`⚠ 未识别到结算按钮，当前可见按钮：${JSON.stringify(s.resultButtons)}`, "WARN");
+          await captureDebug(ctx, "unknown_result_modal", "#result-modal");
+          triggerBeep("未知结算按钮");
+        }
+      }
+      return;
+    } else {
+      runtime.resultSeenAt = 0;
+      runtime.resultUnknownDumped = false;
+    }
+
+    // ②-B 回城汇总弹窗 (.br-return-overlay：「胜利/失败 本次出征汇总」) → 统计胜负并自动点「确认」关闭！
+    if (s.returnSummaryOpen) {
+      const isFail = /失败|战败|全灭|defeat|failed/i.test(s.returnSummaryTitle || "");
+      if (now - runtime.lastClickAt >= 1200) {
+        const closed = await page.evaluate(() => {
+          const btn = document.querySelector(".br-return-overlay button.br-return-done, .br-return-overlay button.br-return-close");
+          if (btn && !btn.disabled) { btn.click(); return true; }
+          return false;
+        });
+        if (closed) {
+          runtime.lastClickAt = now;
+          if (isFail) {
+            runtime.failCount++;
+            if (cfg.difficulty === "hard") {
+              cfg.difficulty = "normal";
+              saveConfig();
+              log("⚠ 困难本汇总判定失败，自动降级为普通难度", "WARN");
+            } else if (runtime.activeDungeonId) {
+              runtime.failedStages[runtime.activeDungeonId] = { at: nowStr(), name: runtime.activeStageName };
+              log(`⚠ 「${runtime.activeStageName || runtime.activeDungeonId}」挑战失败，已标记暂避并退回上一关稳刷`, "WARN");
+            }
+          } else {
+            runtime.winCount++;
+          }
+          log(`✅ 自动关闭「${s.returnSummaryTitle || "出征汇总"}」弹窗（累计 ${runtime.winCount}胜/${runtime.failCount}败）`);
+        }
+      }
+      return;
+    }
+
+    // ③ 副本战斗中
+    if (s.inDungeon) {
+      runtime.fsm = "IN_DUNGEON";
+      runtime.alertLevel = "normal";
+      const elapsedSec = runtime.dungeonStartAt ? Math.floor((now - runtime.dungeonStartAt) / 1000) : 0;
+      const mm = String(Math.floor(elapsedSec / 60)).padStart(2, "0");
+      const ss = String(elapsedSec % 60).padStart(2, "0");
+      runtime.status = `⚔ 副本自动战斗中（房间 #${s.room} · ${runtime.activeStageName || ""} · ${mm}:${ss}）`;
+      if (elapsedSec > cfg.maxRunMinutes * 60) {
+        await doRecover(ctx, `单局副本超时 ${cfg.maxRunMinutes} 分钟疑似卡死`);
+      }
+      return;
+    }
+
+    // ④ 城镇流程
+    if (s.inTown) {
+      if (now < runtime.enteringUntil) {
+        runtime.fsm = "ENTERING";
+        runtime.alertLevel = "normal";
+        runtime.status = "⏳ 已点击出征，等待进入副本…";
+        return;
+      }
+
+      if (cfg.autoMail && s.mailUnread && !s.mapOpen && now - runtime.lastMailCheckAt > 60000) {
+        runtime.fsm = "PREFLIGHT";
+        runtime.status = "📬 检测到未读邮件，正在一键领取…";
+        runtime.lastMailCheckAt = now;
+        await autoClaimMail(ctx);
+        return;
+      }
+
+      // 进城自动巡检「游戏向导 → 启程奖励」（每 5 分钟一次，或在 v2.1.2 首次热更后立即执行一次！）
+      if (!s.mapOpen && !s.resultOpen && (!runtime._guideV212Done || now - (runtime._lastGuideCheckAt || 0) > 300000)) {
+        runtime.fsm = "PREFLIGHT";
+        runtime.status = "📘 巡检「游戏向导 → 启程奖励」领金币…";
+        runtime._guideV212Done = true;
+        runtime._lastGuideCheckAt = now;
+        await autoCheckGuide(ctx);
+        return;
+      }
+
+      if (cfg.autoParty4 && !runtime.partyCheckedOnce && !s.mapOpen) {
+        runtime.fsm = "PREFLIGHT";
+        runtime.status = "👥 检查 4 人满编与电路自动控制…";
+        runtime.partyCheckedOnce = true;
+        await autoSetupPartyAndCircuit(ctx);
+        return;
+      }
+
+      const needPrep = runtime.wantManualPrepare ||
+        ((cfg.autoPrepare || cfg.autoSalvage) && (runtime.runCount - runtime.lastPrepareRun >= Math.max(1, cfg.prepareEveryRuns || 3)));
+      if (needPrep && !s.mapOpen) {
+        runtime.fsm = "PREPARE";
+        runtime.status = "🛠 正在全队一键配装/加点/检查清包…";
+        runtime.wantManualPrepare = false;
+        runtime.lastPrepareRun = runtime.runCount;
+        await autoPrepareAndSalvage(ctx);
+        return;
+      }
+
+      const needFat = cfg.difficulty === "hard" ? Math.max(25, cfg.minFatigue) : cfg.minFatigue;
+      if (s.fatigue !== null && s.fatigue < needFat) {
+        runtime.fsm = "PAUSED_FATIGUE";
+        runtime.alertLevel = "warn";
+        runtime.status = `⏸ 体力不足 (${s.fatigue}/${s.fatigueMax} < ${needFat})，已安全暂停（22:00 自动重置）`;
+        return;
+      }
+
+      runtime.fsm = "IN_TOWN";
+      runtime.alertLevel = "normal";
+
+      if (!s.mapOpen) {
+        runtime.status = "🗺 打开「出征」副本详情面板…";
+        if (now - runtime.lastClickAt >= 1500) {
+          const ok = await page.evaluate(() => {
+            const b = document.querySelector("#mobile-depart");
+            if (b && !b.disabled) { b.click(); return true; }
+            return false;
+          });
+          if (ok) {
+            runtime.lastClickAt = now;
+            log("🗺 点击「出征」打开副本面板");
+          }
+        }
+        return;
+      }
+
+      if (cfg.mode === "push" && s.unlockedStages.length > 0) {
+        let target = null;
+        for (let i = s.unlockedStages.length - 1; i >= 0; i--) {
+          const st = s.unlockedStages[i];
+          if (!runtime.failedStages[st.id] && !runtime.levelGatedStages[st.id]) { target = st; break; }
+        }
+        if (!target) target = s.unlockedStages[0];
+        if (target && !target.selected && now - runtime.lastClickAt >= 1200) {
+          const clicked = await page.evaluate((id) => {
+            const btn = document.querySelector(`#map-cards button.regional-node[data-dungeon="${id}"]`);
+            if (btn && !btn.disabled) { btn.click(); return true; }
+            return false;
+          }, target.id);
+          if (clicked) {
+            runtime.lastClickAt = now;
+            runtime.activeDungeonId = target.id;
+            runtime.activeStageName = target.name;
+            log(`🎯 开荒推图模式：自动选中最高可打关卡「${target.name}」(#${target.id})`);
+            return;
+          }
+        }
+      }
+
+      if (s.selectedDungeonId) {
+        runtime.activeDungeonId = s.selectedDungeonId;
+        runtime.activeStageName = s.selectedStageName;
+      }
+
+      if (cfg.difficulty !== "keep" && s.currentDiff && s.currentDiff !== cfg.difficulty) {
+        if (now - runtime.lastClickAt >= 1200) {
+          const changed = await page.evaluate((want) => {
+            const sel = document.querySelector('#v457-preparation select[data-v457-difficulty="true"]');
+            if (!sel) return false;
+            const opt = sel.querySelector(`option[value="${want}"]`);
+            if (!opt || opt.disabled) return false;
+            sel.value = want;
+            sel.dispatchEvent(new Event("change", { bubbles: true }));
+            return true;
+          }, cfg.difficulty);
+          if (changed) {
+            runtime.lastClickAt = now;
+            log(`⚙ 锁定难度为「${cfg.difficulty === "normal" ? "普通(2.15×经验)" : cfg.difficulty === "hard" ? "困难" : cfg.difficulty}」`);
+            return;
+          }
+        }
+      }
+
+      if (s.startBtnInfo) {
+        if (s.startBtnInfo.disabled) {
+          const lvMatch = (s.startBtnInfo.text || "").match(/平均等级需达到\s*Lv\.?(\d+)|需达到\s*Lv\.?(\d+)|等级不足/i);
+          if (lvMatch && cfg.mode === "push" && s.selectedDungeonId && s.unlockedStages.length > 1) {
+            const needLv = lvMatch[1] || lvMatch[2] || "?";
+            runtime.levelGatedStages[s.selectedDungeonId] = { needLv, at: now };
+            log(`📈 「${s.selectedStageName || s.selectedDungeonId}」需要队均 Lv.${needLv}，自动退回上一关刷普通本升级！`);
+            runtime.status = `📈 新关需 Lv.${needLv}，自动切回上一关刷级…`;
+            runtime.alertLevel = "normal";
+            return;
+          }
+          runtime.status = `⚠ 「${s.startBtnInfo.text}」按钮不可用（可能缺体力/整备包/未解锁）`;
+          runtime.alertLevel = "warn";
+        } else if (now - runtime.lastClickAt >= 1500) {
+          const ok = await page.evaluate(() => {
+            const b = document.querySelector("#dungeon-side, #dungeon-enter");
+            if (b && !b.disabled) { b.click(); return true; }
+            return false;
+          });
+          if (ok) {
+            runtime.lastClickAt = now;
+            runtime.enteringUntil = now + 6000;
+            runtime.fsm = "ENTERING";
+            runtime.status = `🚀 点击「${s.startBtnInfo.text}」(${runtime.activeStageName || "当前关"})…`;
+            log(`🚀 点击「${s.startBtnInfo.text}」→ ${runtime.activeStageName || "当前关"} [${s.currentDiff || cfg.difficulty}]`);
+          }
+        }
+      } else {
+        runtime.status = "⚠ 副本面板已开但未找到出征按钮，请检查页面";
+        runtime.alertLevel = "warn";
+      }
+    }
+  } catch (e) {
+    runtime.lastErr = String(e && e.message || e);
+    log(`⚠ 状态机异常：${runtime.lastErr}`, "ERROR");
+  } finally {
+    writeStateFile();
+    runtime._tickBusy = false;
+  }
+}
+
+async function executeResourceTradeDOM(ctx, assetName, side, amount) {
+  const { page } = ctx;
+  try {
+    const opened = await page.evaluate(() => {
+      const mb = Array.from(document.querySelectorAll("button")).find(b => /^市场$|交易市场/.test((b.textContent || "").trim()) && !b.disabled);
+      if (mb) { mb.click(); return true; }
+      return false;
+    });
+    if (!opened) return false;
+    await page.waitForTimeout(800);
+
+    await page.evaluate(() => {
+      const dlg = document.querySelector('[role="dialog"][aria-label="交易"], .modal');
+      if (!dlg) return;
+      const t = Array.from(dlg.querySelectorAll("button")).find(b => /^资源$/.test((b.textContent || "").trim()));
+      if (t) t.click();
+    });
+    await page.waitForTimeout(650);
+
+    const picked = await page.evaluate((name) => {
+      const dlg = document.querySelector('[role="dialog"][aria-label="交易"], .modal');
+      if (!dlg) return false;
+      const hit = Array.from(dlg.querySelectorAll("button")).find(b => (b.textContent || "").includes(name));
+      if (hit) { hit.click(); return true; }
+      return false;
+    }, assetName);
+    if (!picked) { await closeWorkspaceModals(page); return false; }
+    await page.waitForTimeout(550);
+
+    await page.evaluate((s) => {
+      const dlg = document.querySelector('[role="dialog"][aria-label="交易"], .modal');
+      if (!dlg) return;
+      const swapTab = Array.from(dlg.querySelectorAll("button")).find(b => /^兑换$/.test((b.textContent || "").trim()));
+      if (swapTab) swapTab.click();
+      const sideRe = s === "buy" ? /^买入$|^购买$/ : /^卖出$|^出售$/;
+      const sideBtn = Array.from(dlg.querySelectorAll("button")).find(b => sideRe.test((b.textContent || "").trim()));
+      if (sideBtn) sideBtn.click();
+    }, side);
+    await page.waitForTimeout(450);
+
+    const submitted = await page.evaluate(({ s, amt }) => {
+      const dlg = document.querySelector('[role="dialog"][aria-label="交易"], .modal');
+      if (!dlg) return false;
+      const inp = dlg.querySelector('input[type="number"], input[inputmode="decimal"], input[placeholder*="数量"]');
+      if (!inp) return false;
+      inp.focus();
+      inp.value = String(amt);
+      inp.dispatchEvent(new Event("input", { bubbles: true }));
+      inp.dispatchEvent(new Event("change", { bubbles: true }));
+      const actionRe = s === "buy" ? /确认买入|立即买入|购买|买入/ : /确认卖出|立即卖出|卖出|出售/;
+      const btn = dlg.querySelector('button[data-quick-confirm="true"]')
+        || Array.from(dlg.querySelectorAll("button")).find(b => !b.disabled && actionRe.test((b.textContent || "").trim()));
+      if (btn) { btn.click(); return true; }
+      return false;
+    }, { s: side, amt: amount });
+    if (!submitted) { await closeWorkspaceModals(page); return false; }
+    await page.waitForTimeout(600);
+
+    const confirmed = await page.evaluate(() => {
+      const ok = document.querySelector('button[data-market-review-confirm="true"]')
+        || Array.from(document.querySelectorAll("button")).find(b => !b.disabled && /^确认交易$|^确认购买$|^确认卖出$/.test((b.textContent || "").trim()));
+      if (ok) { ok.click(); return true; }
+      return false;
+    });
+    await page.waitForTimeout(600);
+    await closeWorkspaceModals(page);
+    return confirmed;
+  } catch (e) {
+    await closeWorkspaceModals(page);
+    return false;
+  }
+}
+
+async function executeExchangeSnipeDOM(ctx, kind, itemName, maxPrice) {
+  const { page } = ctx;
+  const tabLabel = { equipment: "装备", gem: "宝石", blueprint: "图纸", skin: "皮肤" }[kind] || "宝石";
+  try {
+    const opened = await page.evaluate(() => {
+      const mb = Array.from(document.querySelectorAll("button")).find(b => /^市场$|交易市场/.test((b.textContent || "").trim()) && !b.disabled);
+      if (mb) { mb.click(); return true; }
+      return false;
+    });
+    if (!opened) return false;
+    await page.waitForTimeout(800);
+
+    await page.evaluate((lbl) => {
+      const dlg = document.querySelector('[role="dialog"][aria-label="交易"], .modal');
+      if (!dlg) return;
+      const t = Array.from(dlg.querySelectorAll("button")).find(b => (b.textContent || "").trim() === lbl);
+      if (t) t.click();
+    }, tabLabel);
+    await page.waitForTimeout(700);
+
+    const clickedItem = await page.evaluate(({ name, cap }) => {
+      const dlg = document.querySelector('[role="dialog"][aria-label="交易"], .modal');
+      if (!dlg) return false;
+      const cards = Array.from(dlg.querySelectorAll("button, .market-card, .exchange-item, li"));
+      const hit = cards.find(c => {
+        const txt = (c.textContent || "");
+        if (name && !txt.includes(name)) return false;
+        const nums = txt.match(/(\d[\d,]*)/g);
+        if (!nums) return false;
+        return nums.some(n => {
+          const v = parseInt(n.replace(/,/g, ""), 10);
+          return v > 0 && v <= cap;
+        });
+      });
+      if (hit) { hit.click(); return true; }
+      return false;
+    }, { name: itemName, cap: maxPrice });
+    if (!clickedItem) { await closeWorkspaceModals(page); return false; }
+    await page.waitForTimeout(450);
+
+    const bought = await page.evaluate(() => {
+      const dlg = document.querySelector('[role="dialog"][aria-label="交易"], .modal');
+      if (!dlg) return false;
+      const b = Array.from(dlg.querySelectorAll("button")).find(x => !x.disabled && /^购买$/.test((x.textContent || "").trim()));
+      if (b) { b.click(); return true; }
+      return false;
+    });
+    if (!bought) { await closeWorkspaceModals(page); return false; }
+    await page.waitForTimeout(550);
+
+    const confirmed = await page.evaluate(() => {
+      const ok = document.querySelector('button[data-market-review-confirm="true"]')
+        || Array.from(document.querySelectorAll("button")).find(b => !b.disabled && /^确认购买$|^确认交易$|^确认$/.test((b.textContent || "").trim()));
+      if (ok) { ok.click(); return true; }
+      return false;
+    });
+    await page.waitForTimeout(550);
+    await closeWorkspaceModals(page);
+    return confirmed;
+  } catch (e) {
+    await closeWorkspaceModals(page);
+    return false;
+  }
+}
+
+async function pollMarketData(ctx) {
+  const { page, cfg, runtime, log, saveConfig, triggerBeep } = ctx;
+  if (!page || page.isClosed() || runtime.marketBusy) return;
+  if (!runtime.snap || !runtime.snap.playing) return;
+  const now = Date.now();
+  const intervalMs = Math.max(8, Number(cfg.marketPollSec) || 15) * 1000;
+  if (now - runtime.lastMarketPollAt < intervalMs) return;
+
+  runtime.marketBusy = true;
+  runtime.lastMarketPollAt = now;
+  try {
+    const resData = await page.evaluate(async () => {
+      try {
+        const r = await fetch("/api/resource-market?market=resource&asset=scrap", { credentials: "same-origin" });
+        if (!r.ok) return { err: "HTTP " + r.status };
+        return await r.json();
+      } catch (e) { return { err: String(e.message || e) }; }
+    });
+
+    if (resData && !resData.err) {
+      const pools = Array.isArray(resData.pools) ? resData.pools : [];
+      const bal = resData.balance || {};
+      runtime.marketData.updatedAt = shortTs();
+      runtime.marketData.copper = bal.copper != null ? Number(bal.copper) : runtime.marketData.copper;
+      runtime.marketData.goldBalance = bal.gold != null ? Number(bal.gold) : runtime.marketData.goldBalance;
+      runtime.marketData.poolCount = pools.length;
+
+      const byId = {};
+      for (const p of pools) {
+        const id = String(p.id || "");
+        if (!id) continue;
+        byId[id] = {
+          id,
+          name: p.name || p.label || id,
+          price: Number(p.price) || 0,
+          bestBid: Number(p.bestBid) || 0,
+          bestAsk: Number(p.bestAsk) || 0,
+          change24h: Number(p.change24h) || 0,
+        };
+      }
+      runtime.marketData.poolsById = byId;
+      const gp = matchPool(pools, "gold");
+      runtime.marketData.goldPool = gp ? {
+        id: gp.id, name: gp.name || "金币",
+        price: Number(gp.price) || 0, bestBid: Number(gp.bestBid) || 0, bestAsk: Number(gp.bestAsk) || 0, change24h: Number(gp.change24h) || 0,
+      } : null;
+
+      const watchKeys = ["gold", "energy", "circuit", "fatigue", "prep"];
+      const top = [];
+      for (const p of pools) {
+        const keyStr = (String(p.id || "") + " " + String(p.name || "")).toLowerCase();
+        if (watchKeys.some(k => keyStr.includes(k)) || /金币|能量|体力|整备/.test(String(p.name || ""))) {
+          top.push(byId[String(p.id)]);
+        }
+        if (top.length >= 12) break;
+      }
+      runtime.marketData.topPools = top;
+      runtime.marketData.lastStatus = `监控中（${pools.length} 种资源 · 上次刷新 ${shortTs()}）`;
+
+      if (cfg.marketOn && Array.isArray(cfg.tradeRules)) {
+        for (const rule of cfg.tradeRules) {
+          if (!rule.enabled || rule.type !== "resource") continue;
+          if ((rule.done || 0) >= (rule.maxTimes || 1)) continue;
+          if (now - (runtime.ruleCooldowns[rule.id] || 0) < 60000) continue;
+
+          const p = matchPool(pools, rule.asset);
+          if (!p) continue;
+          const refPrice = rule.side === "buy"
+            ? (Number(p.bestAsk) > 0 ? Math.min(Number(p.price) || Infinity, Number(p.bestAsk)) : Number(p.price))
+            : (Number(p.bestBid) > 0 ? Math.max(Number(p.price) || 0, Number(p.bestBid)) : Number(p.price));
+          if (!refPrice || !Number.isFinite(refPrice)) continue;
+
+          const hit = (rule.side === "buy" && refPrice <= Number(rule.triggerPrice))
+            || (rule.side === "sell" && refPrice >= Number(rule.triggerPrice));
+          if (!hit) continue;
+
+          runtime.ruleCooldowns[rule.id] = now;
+          const label = `${p.name || p.id} 当前价 ${Math.round(refPrice)}（触发 ${rule.side === "buy" ? "≤" : "≥"} ${rule.triggerPrice}）`;
+          if (!rule.live) {
+            log(`📈 [模拟提醒] 资源${rule.side === "buy" ? "低吸" : "止盈"}命中：${label}`);
+            triggerBeep("市场价格命中");
+          } else if (runtime.snap && runtime.snap.inTown && !runtime.snap.captchaOpen) {
+            log(`💹 [实盘触发] 准备自动${rule.side === "buy" ? "买入" : "卖出"} ${p.name || p.id} ×${rule.amount}（${label}）`);
+            const ok = await executeResourceTradeDOM(ctx, p.name || p.id, rule.side, rule.amount);
+            if (ok) {
+              rule.done = (rule.done || 0) + 1;
+              runtime.marketData.tradeCount++;
+              saveConfig();
+              triggerBeep("自动成交");
+              log(`✅ [实盘成交] ${rule.side === "buy" ? "买入" : "卖出"} ${p.name || p.id} ×${rule.amount}（已执行 ${rule.done}/${rule.maxTimes}）`);
+            } else {
+              log(`⚠ [实盘未完成] ${p.name || p.id} 下单未确认，已抓拍 logs/debug/ 供核对`, "WARN");
+              await captureDebug(ctx, "trade_resource_fail");
+            }
+          } else {
+            runtime.ruleCooldowns[rule.id] = 0;
+          }
+        }
+      }
+    }
+
+    const snipeRules = (cfg.marketOn && Array.isArray(cfg.tradeRules))
+      ? cfg.tradeRules.filter(r => r.enabled && r.type === "snipe" && (r.done || 0) < (r.maxTimes || 1))
+      : [];
+    const kindsNeeded = [...new Set(snipeRules.map(r => r.kind || "gem"))];
+
+    for (const kind of kindsNeeded) {
+      const exData = await page.evaluate(async (k) => {
+        try {
+          const r = await fetch(`/api/exchange?tab=market&page=1&kind=${encodeURIComponent(k)}&currency=COPPER&sort=price-up`, { credentials: "same-origin" });
+          if (!r.ok) return { err: "HTTP " + r.status };
+          return await r.json();
+        } catch (e) { return { err: String(e.message || e) }; }
+      }, kind);
+
+      const items = (exData && (exData.items || exData.listings || exData.rows || exData.data)) || [];
+      if (!Array.isArray(items)) continue;
+
+      for (const rule of snipeRules.filter(r => (r.kind || "gem") === kind)) {
+        if ((rule.done || 0) >= (rule.maxTimes || 1)) continue;
+        for (const it of items) {
+          const lid = String(it.id || it.listingId || it.orderId || "");
+          const name = String(it.name || it.itemName || (it.item && it.item.name) || "");
+          const rar = String(it.rarity || (it.item && it.item.rarity) || "").toLowerCase();
+          const price = Number(it.price || it.unitPrice || it.copperPrice || 0);
+          if (!price || price > Number(rule.maxPrice)) continue;
+          if (rule.rarity && rule.rarity !== "any" && rar && rar !== rule.rarity) continue;
+          if (rule.keyword && !name.toLowerCase().includes(String(rule.keyword).trim().toLowerCase())) continue;
+          if (lid && runtime.seenSnipeIds[rule.id + ":" + lid]) continue;
+
+          if (lid) runtime.seenSnipeIds[rule.id + ":" + lid] = now;
+          const hitTxt = `[${kind}] ${name || "商品"} (${rar || "-"}) 仅 ${price} 铜钱 ≤ ${rule.maxPrice}`;
+          runtime.marketData.snipeHits.unshift({ at: shortTs(), text: hitTxt, live: !!rule.live });
+          if (runtime.marketData.snipeHits.length > 20) runtime.marketData.snipeHits.pop();
+
+          if (!rule.live) {
+            log(`🎯 [捡漏报警] ${hitTxt}`);
+            triggerBeep("发现低价捡漏");
+          } else if (runtime.snap && runtime.snap.inTown && !runtime.snap.captchaOpen) {
+            log(`⚡ [实盘秒拍] 发现低价：${hitTxt}，正在自动购买…`);
+            const ok = await executeExchangeSnipeDOM(ctx, kind, name, price);
+            if (ok) {
+              rule.done = (rule.done || 0) + 1;
+              runtime.marketData.tradeCount++;
+              saveConfig();
+              triggerBeep("捡漏秒拍成功");
+              log(`✅ [秒拍成功] ${hitTxt}（已买 ${rule.done}/${rule.maxTimes}）`);
+              break;
+            } else {
+              log(`⚠ [秒拍未完成] ${hitTxt}，已抓拍 logs/debug/ 供核对`, "WARN");
+              await captureDebug(ctx, "trade_snipe_fail");
+            }
+          }
+        }
+      }
+    }
+  } catch (e) {
+    runtime.marketData.lastStatus = "⚠ 市场扫描异常：" + String(e.message || e);
+  } finally {
+    runtime.marketBusy = false;
+  }
+}
+
+async function handleApi(ctx, pathname, body) {
+  const { cfg, runtime, log, saveConfig, DEFAULT_CFG, LOGS_DIR } = ctx;
+  if (pathname === "/api/toggle") {
+    runtime.running = !runtime.running;
+    runtime.captchaAlerted = false;
+    log(runtime.running ? "▶ 手动启动自动挂机" : "■ 手动停止自动挂机");
+  } else if (pathname === "/api/config") {
+    for (const k of Object.keys(DEFAULT_CFG)) {
+      if (body[k] !== undefined) cfg[k] = body[k];
+    }
+    saveConfig();
+    log(`⚙ 更新配置：模式=${cfg.mode} 难度=${cfg.difficulty} 体力停线=${cfg.minFatigue}`);
+  } else if (pathname === "/api/clear-fails") {
+    runtime.failedStages = {};
+    runtime.levelGatedStages = {};
+    log("🔓 已清除失败/等级锁定关卡，重新允许推图尝试");
+  } else if (pathname === "/api/prepare-now") {
+    runtime.wantManualPrepare = true;
+    log("🛠 已预约回城/下轮立即执行全队一键整备（配装+加点+清包）");
+  } else if (pathname === "/api/market/toggle") {
+    cfg.marketOn = !cfg.marketOn;
+    saveConfig();
+    runtime.lastMarketPollAt = 0;
+    log(cfg.marketOn ? "📈 已启动 24h 市场监控与自动交易引擎（零验证码）" : "■ 已停止市场监控与自动交易");
+  } else if (pathname === "/api/market/add-rule") {
+    if (!Array.isArray(cfg.tradeRules)) cfg.tradeRules = [];
+    const rule = Object.assign({ id: "r_" + Date.now(), enabled: true, done: 0, maxTimes: 1, live: false }, body);
+    cfg.tradeRules.push(rule);
+    saveConfig();
+    log(`➕ 新增市场规则：${rule.type === "snipe" ? `捡漏[${rule.kind}] ≤${rule.maxPrice}铜` : `资源[${rule.asset}] ${rule.side === "buy" ? "≤" : "≥"}${rule.triggerPrice}铜 ×${rule.amount}`} (${rule.live ? "实盘" : "模拟报警"})`);
+  } else if (pathname === "/api/market/del-rule") {
+    cfg.tradeRules = (cfg.tradeRules || []).filter(r => r.id !== body.id);
+    saveConfig();
+    log("🗑 已删除市场规则");
+  } else if (pathname === "/api/market/toggle-rule") {
+    const r = (cfg.tradeRules || []).find(x => x.id === body.id);
+    if (r) {
+      if (body.field === "live") r.live = !r.live;
+      else r.enabled = !r.enabled;
+      saveConfig();
+    }
+  } else if (pathname === "/api/debug-shot") {
+    await captureDebug(ctx, "manual");
+  } else if (pathname === "/api/open-logs") {
+    spawn("explorer.exe", [LOGS_DIR], { detached: true, stdio: "ignore" }).unref();
+  }
+}
+
+module.exports = { VER, stepFSM, pollMarketData, handleApi };

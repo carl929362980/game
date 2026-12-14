@@ -1,0 +1,8 @@
+# 严禁提交浏览器登录态、Cookie、日志与依赖！
+app/profile/
+app/node_modules/
+app/logs/
+app/config.json
+*.log
+.DS_Store
+Thumbs.db

@@ -1,0 +1,13 @@
+{
+  "name": "emberworld-autostart",
+  "version": "1.0.0",
+  "private": true,
+  "description": "EmberWorld Desktop Auto-Start Console (Playwright + Local Chrome)",
+  "main": "bot.js",
+  "scripts": {
+    "start": "node bot.js"
+  },
+  "dependencies": {
+    "playwright-core": "^1.52.0"
+  }
+}
