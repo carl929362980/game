@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.2.0";
+const VER = "2.3.3";
 
 function nowStr() {
   const d = new Date();
@@ -163,8 +163,13 @@ async function readPageSnapshot(page) {
 async function closeWorkspaceModals(page) {
   try {
     await page.evaluate(() => {
-      const btns = document.querySelectorAll('button[data-ws-go="close"][aria-label="关闭窗口"], button[data-mail-close], [aria-label="关闭邮箱"], [aria-label="关闭窗口"]');
-      for (const b of btns) { try { b.click(); } catch (e) { } }
+      const btns = document.querySelectorAll('button[data-ws-go="close"][aria-label="关闭窗口"], button[data-mail-close], [aria-label="关闭邮箱"], [aria-label="关闭窗口"], [role="dialog"][aria-label="交易"] button[aria-label*="关闭"], [role="dialog"][aria-label="交易"] .ex-close, [role="dialog"][aria-label="交易"] header button');
+      for (const b of btns) {
+        const t = (b.textContent || "").trim();
+        if (b.matches('[aria-label*="关闭"], [data-ws-go="close"], [data-mail-close], .ex-close') || t === "×" || t === "✕") {
+          try { b.click(); } catch (e) { }
+        }
+      }
       const txtBtns = Array.from(document.querySelectorAll('footer button, .modal button'));
       for (const b of txtBtns) {
         if (/^关闭窗口$|^关闭$/.test((b.textContent || "").trim()) && !b.disabled) {
@@ -565,7 +570,7 @@ async function doRecover(ctx, reason) {
 
 async function stepFSM(ctx) {
   const { page, cfg, runtime, log, saveConfig, triggerBeep, writeStateFile } = ctx;
-  if (runtime._tickBusy) return;
+  if (runtime._tickBusy || runtime.tradingLock) return;
   runtime._tickBusy = true;
   runtime.ver = VER;
   try {
@@ -918,17 +923,23 @@ async function stepFSM(ctx) {
   }
 }
 
-async function executeResourceTradeDOM(ctx, assetName, side, amount) {
-  const { page } = ctx;
+async function executeResourceTradeDOM(ctx, assetId, assetName, side, amount) {
+  const { page, runtime } = ctx;
+  runtime.tradingLock = true;
   try {
-    const opened = await page.evaluate(() => {
-      const mb = Array.from(document.querySelectorAll("button")).find(b => /^市场$|交易市场/.test((b.textContent || "").trim()) && !b.disabled);
-      if (mb) { mb.click(); return true; }
-      return false;
-    });
-    if (!opened) return false;
-    await page.waitForTimeout(800);
+    // 1) 若「交易」窗口尚未打开，点击城镇「市场」按钮
+    const alreadyOpen = await page.evaluate(() => !!document.querySelector('[role="dialog"][aria-label="交易"]:not([hidden])'));
+    if (!alreadyOpen) {
+      const opened = await page.evaluate(() => {
+        const mb = Array.from(document.querySelectorAll("button")).find(b => /^市场$|交易市场/.test((b.textContent || "").trim()) && !b.disabled);
+        if (mb) { mb.click(); return true; }
+        return false;
+      });
+      if (!opened) return false;
+      await page.waitForTimeout(800);
+    }
 
+    // 2) 切到「资源」顶栏
     await page.evaluate(() => {
       const dlg = document.querySelector('[role="dialog"][aria-label="交易"], .modal');
       if (!dlg) return;
@@ -937,16 +948,19 @@ async function executeResourceTradeDOM(ctx, assetName, side, amount) {
     });
     await page.waitForTimeout(650);
 
-    const picked = await page.evaluate((name) => {
-      const dlg = document.querySelector('[role="dialog"][aria-label="交易"], .modal');
-      if (!dlg) return false;
-      const hit = Array.from(dlg.querySelectorAll("button")).find(b => (b.textContent || "").includes(name));
+    // 3) 精准选中目标资源池 (data-cm="pool"[data-pool="<assetId>"])
+    const picked = await page.evaluate(({ id, name }) => {
+      const exact = id ? document.querySelector(`button[data-cm="pool"][data-pool="${id}"]`) : null;
+      if (exact) { exact.click(); return true; }
+      const all = Array.from(document.querySelectorAll('button[data-cm="pool"]'));
+      const hit = all.find(b => (b.getAttribute("title") === name) || (b.getAttribute("aria-label") === name) || (b.textContent || "").includes(name));
       if (hit) { hit.click(); return true; }
       return false;
-    }, assetName);
+    }, { id: assetId, name: assetName });
     if (!picked) { await closeWorkspaceModals(page); return false; }
     await page.waitForTimeout(550);
 
+    // 4) 切到「兑换」子页 + 选择「买入/卖出」方向
     await page.evaluate((s) => {
       const dlg = document.querySelector('[role="dialog"][aria-label="交易"], .modal');
       if (!dlg) return;
@@ -958,41 +972,50 @@ async function executeResourceTradeDOM(ctx, assetName, side, amount) {
     }, side);
     await page.waitForTimeout(450);
 
-    const submitted = await page.evaluate(({ s, amt }) => {
-      const dlg = document.querySelector('[role="dialog"][aria-label="交易"], .modal');
-      if (!dlg) return false;
-      const inp = dlg.querySelector('input[type="number"], input[inputmode="decimal"], input[placeholder*="数量"]');
+    // 5) 将「计价方式」(#cm-amount-asset) 设为按资源数量("resource")，在 #cm-amount 填入精确数量，点击「确认报价」(button[data-cm="quote"])
+    const submitted = await page.evaluate((amt) => {
+      const unitSel = document.querySelector("#cm-amount-asset");
+      if (unitSel && unitSel.value !== "resource") {
+        const resOpt = unitSel.querySelector('option[value="resource"]');
+        if (resOpt) {
+          unitSel.value = "resource";
+          unitSel.dispatchEvent(new Event("change", { bubbles: true }));
+        }
+      }
+      const inp = document.querySelector("#cm-amount");
       if (!inp) return false;
       inp.focus();
       inp.value = String(amt);
       inp.dispatchEvent(new Event("input", { bubbles: true }));
       inp.dispatchEvent(new Event("change", { bubbles: true }));
-      const actionRe = s === "buy" ? /确认买入|立即买入|购买|买入/ : /确认卖出|立即卖出|卖出|出售/;
-      const btn = dlg.querySelector('button[data-quick-confirm="true"]')
-        || Array.from(dlg.querySelectorAll("button")).find(b => !b.disabled && actionRe.test((b.textContent || "").trim()));
-      if (btn) { btn.click(); return true; }
+      const quoteBtn = document.querySelector('button[data-cm="quote"], button[data-quick-confirm="true"]');
+      if (quoteBtn && !quoteBtn.disabled) { quoteBtn.click(); return true; }
       return false;
-    }, { s: side, amt: amount });
+    }, amount);
     if (!submitted) { await closeWorkspaceModals(page); return false; }
-    await page.waitForTimeout(600);
+    await page.waitForTimeout(900);
 
+    // 6) 在二次确认弹窗 (.cm-final-review) 点击「确认交易」(button[data-market-review-confirm="true"])
     const confirmed = await page.evaluate(() => {
       const ok = document.querySelector('button[data-market-review-confirm="true"]')
         || Array.from(document.querySelectorAll("button")).find(b => !b.disabled && /^确认交易$|^确认购买$|^确认卖出$/.test((b.textContent || "").trim()));
-      if (ok) { ok.click(); return true; }
+      if (ok && !ok.disabled) { ok.click(); return true; }
       return false;
     });
-    await page.waitForTimeout(600);
+    await page.waitForTimeout(800);
     await closeWorkspaceModals(page);
     return confirmed;
   } catch (e) {
     await closeWorkspaceModals(page);
     return false;
+  } finally {
+    runtime.tradingLock = false;
   }
 }
 
 async function executeExchangeSnipeDOM(ctx, kind, itemName, maxPrice) {
-  const { page } = ctx;
+  const { page, runtime } = ctx;
+  runtime.tradingLock = true;
   const tabLabel = { equipment: "装备", gem: "宝石", blueprint: "图纸", skin: "皮肤" }[kind] || "宝石";
   try {
     const opened = await page.evaluate(() => {
@@ -1053,6 +1076,8 @@ async function executeExchangeSnipeDOM(ctx, kind, itemName, maxPrice) {
   } catch (e) {
     await closeWorkspaceModals(page);
     return false;
+  } finally {
+    runtime.tradingLock = false;
   }
 }
 
@@ -1182,6 +1207,100 @@ async function pollMarketData(ctx) {
       runtime.marketData.totalEstCopper = Math.round(totalEstCopper);
       if (bagSummary) runtime.marketData.bagSummary = bagSummary;
 
+      // v2.3 S1 可继承资产实时比价（金币 vs 电路能量 vs 自由市场最便宜宝石）
+      const enPool = byId["circuit-energy"] || matchPool(pools, "电路能量");
+      const enPrice = enPool ? (enPool.bestAsk > 0 ? Math.min(enPool.price || Infinity, enPool.bestAsk) : enPool.price) : 0;
+      const goldPrice = runtime.marketData.goldPool ? runtime.marketData.goldPool.price : 0;
+      // 正常汇率约 150 能量 ≈ 1 金币，算出买电路能量相对直接买金币的性价比倍数
+      const enVsGoldRatio = (enPrice > 0 && goldPrice > 0) ? (goldPrice / (enPrice * 150)) : 0;
+
+      // 顺手查一下自由市场最低价宝石（仅每 45s 查一次省请求）
+      if (now - (runtime._lastGemCheckAt || 0) > 45000) {
+        runtime._lastGemCheckAt = now;
+        const gemRes = await page.evaluate(async () => {
+          try {
+            const r = await fetch("/api/exchange?tab=market&page=1&kind=gem&currency=COPPER&sort=price-up", { credentials: "same-origin" });
+            if (!r.ok) return null;
+            return await r.json();
+          } catch (e) { return null; }
+        });
+        const gItems = (gemRes && (gemRes.items || gemRes.listings || gemRes.rows || gemRes.data)) || [];
+        if (Array.isArray(gItems) && gItems.length > 0) {
+          const g0 = gItems[0];
+          runtime._cheapestGem = {
+            name: String(g0.name || g0.itemName || (g0.item && g0.item.name) || "宝石"),
+            price: Number(g0.price || g0.unitPrice || g0.copperPrice || 0),
+          };
+        }
+      }
+
+      runtime.marketData.s1Compare = {
+        goldPrice: Math.round(goldPrice),
+        enPrice: Math.round(enPrice),
+        enVsGoldRatio: Number(enVsGoldRatio.toFixed(1)),
+        cheapestGem: runtime._cheapestGem || null,
+        recommend: enVsGoldRatio >= 1.5
+          ? `强烈推荐囤「电路能量」(${Math.round(enPrice)}铜/个，比直接换金币划算 ${enVsGoldRatio.toFixed(1)} 倍！)`
+          : "当前金币与电路能量比价接近，可按需配置",
+      };
+
+      // v2.3.3 自动 S1 保值引擎：
+      // 优先 ① 用手头多余铜钱先囤「电路能量」(高流动性，立即落袋)；
+      // 其次 ② 分批卖出带不走的高价材料(单次最多卖 25 个防吃穿小池子流动性；若池子流动性不足则该材料冷却 10 分钟，绝不卡死！)
+      if (cfg.marketOn && cfg.autoConvertEnergy && runtime.snap && runtime.snap.inTown && !runtime.snap.captchaOpen && now - (runtime._lastConvertAt || 0) > 25000) {
+        const keepCopper = Math.max(0, Number(cfg.convertKeepCopper ?? 1000));
+        const maxEnPrice = Math.max(100, Number(cfg.convertMaxEnPrice ?? 2500));
+        const curCopper = Number(runtime.marketData.copper || 0);
+        if (!runtime._matCooldowns) runtime._matCooldowns = {};
+
+        // 步骤 1（优先！）：铜钱足够买 ≥1 个电路能量且价格在安全上限内 → 立刻买入电路能量（100% 继承到 S1！）
+        let didAction = false;
+        if (enPrice > 0 && enPrice <= maxEnPrice) {
+          const spendable = curCopper - keepCopper;
+          const buyQty = Math.floor(spendable / (enPrice * 1.15));
+          if (buyQty >= 1) {
+            runtime._lastConvertAt = now;
+            const cappedQty = Math.min(buyQty, 15);
+            log(`⚡ [S1保值] 铜钱 ${Math.round(curCopper)} 充足，自动买入「电路能量」×${cappedQty}（单价 ${Math.round(enPrice)} 铜，带进 S1！）`);
+            const ok = await executeResourceTradeDOM(ctx, "circuit-energy", "电路能量", "buy", cappedQty);
+            if (ok) {
+              runtime.marketData.tradeCount++;
+              triggerBeep("已自动囤入电路能量");
+              log(`✅ [S1保值] 成功囤入「电路能量」×${cappedQty}！`);
+            } else {
+              log(`⚠ [S1保值] 买入电路能量未确认，已抓拍 logs/debug/ 供核对`, "WARN");
+              await captureDebug(ctx, "s1_buy_energy_fail");
+            }
+            didAction = true;
+          }
+        }
+
+        // 步骤 2：铜钱不够买能量时，若开启了自动卖材料，按单批 ≤25 个卖出高价值非继承材料变现铜钱
+        if (!didAction && cfg.autoSellMats) {
+          const protectRe = /gold|circuit-energy|fatigue|rescue|gem|jewel|relic|ring/i;
+          const sellCand = invList.find(it =>
+            !protectRe.test(it.id) &&
+            it.unitPrice >= 25 &&
+            it.estVal >= 150 &&
+            now - (runtime._matCooldowns[it.id] || 0) > 600000
+          );
+          if (sellCand) {
+            runtime._lastConvertAt = now;
+            const sellQty = Math.min(sellCand.qty, 25); // 单批最多卖 25 个，防小池子流动性不足
+            log(`💎 [S1保值] 自动卖出带不走的材料：${sellCand.name} ×${sellQty}/${sellCand.qty}（单价 ${sellCand.unitPrice} 铜）`);
+            const ok = await executeResourceTradeDOM(ctx, sellCand.id, sellCand.name, "sell", sellQty);
+            if (ok) {
+              runtime.marketData.tradeCount++;
+              log(`✅ [S1保值] 已卖出 ${sellCand.name} ×${sellQty}，铜钱到账准备换电路能量`);
+            } else {
+              runtime._matCooldowns[sellCand.id] = now; // 池子流动性不足则冷却 10 分钟，换下一个材料
+              log(`⚠ [S1保值] 卖出 ${sellCand.name} 未确认（可能池子深度不足），冷却 10 分钟换下一个`, "WARN");
+              await captureDebug(ctx, "s1_sell_mat_fail");
+            }
+          }
+        }
+      }
+
       runtime.marketData.lastStatus = `监控中（${pools.length} 种资源 · 仓库 ${invList.length} 项 · ${shortTs()}）`;
 
       if (cfg.marketOn && Array.isArray(cfg.tradeRules)) {
@@ -1208,7 +1327,7 @@ async function pollMarketData(ctx) {
             triggerBeep("市场价格命中");
           } else if (runtime.snap && runtime.snap.inTown && !runtime.snap.captchaOpen) {
             log(`💹 [实盘触发] 准备自动${rule.side === "buy" ? "买入" : "卖出"} ${p.name || p.id} ×${rule.amount}（${label}）`);
-            const ok = await executeResourceTradeDOM(ctx, p.name || p.id, rule.side, rule.amount);
+            const ok = await executeResourceTradeDOM(ctx, p.id, p.name || p.id, rule.side, rule.amount);
             if (ok) {
               rule.done = (rule.done || 0) + 1;
               runtime.marketData.tradeCount++;
@@ -1295,7 +1414,8 @@ async function handleApi(ctx, pathname, body) {
     runtime.captchaAlerted = false;
     log(runtime.running ? "▶ 手动启动自动挂机" : "■ 手动停止自动挂机");
   } else if (pathname === "/api/config") {
-    for (const k of Object.keys(DEFAULT_CFG)) {
+    const allowed = Object.keys(DEFAULT_CFG).concat(["autoConvertEnergy", "autoSellMats", "convertKeepCopper", "convertMaxEnPrice"]);
+    for (const k of allowed) {
       if (body[k] !== undefined) cfg[k] = body[k];
     }
     saveConfig();
