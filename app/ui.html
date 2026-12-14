@@ -155,6 +155,7 @@
         <label><input id="chk-salv" type="checkbox" /> 满包收白绿装</label>
         <label><input id="chk-beep" type="checkbox" /> 响铃提醒</label>
         <label><input id="chk-rec" type="checkbox" /> 维护自愈</label>
+        <label style="color:#ffd98a"><input id="chk-merch" type="checkbox" checked /> 没体力自动切经商</label>
       </div>
     </div>
 
@@ -211,6 +212,22 @@
       <div class="checks">
         <label style="color:#ffd98a"><input id="chk-s1-en" type="checkbox" /> 自动用多余铜钱囤「电路能量」</label>
         <label><input id="chk-s1-sell" type="checkbox" /> 顺带自动卖高价普通材料变现</label>
+      </div>
+    </div>
+
+    <div class="panel" style="border-color:#2e6b46;background:#121e17">
+      <div class="row">
+        <span style="font-weight:700;color:#9fe09a;font-size:12px">🏪 经商模式 · 300 池实时套利/高抛机会榜</span>
+        <span style="font-size:10.5px;color:#8ab896" id="v-arb-cnt">扫描中…</span>
+      </div>
+      <div class="row">
+        <label style="display:flex;align-items:center;gap:4px;cursor:pointer;color:#ffb9a8;font-size:11.5px">
+          <input id="chk-arb-live" type="checkbox" /> 实盘自动吃差价（单笔上限）
+        </label>
+        <input id="inp-arb-cap" type="number" value="1500" min="200" style="width:68px" title="单笔套利最大花费铜钱" />
+      </div>
+      <div id="v-arb-list" style="display:flex;flex-direction:column;gap:4px;max-height:130px;overflow-y:auto">
+        <div style="color:#7c9c85;font-size:11px">每 15 秒扫描全市场 300 池价差与暴涨持仓…</div>
       </div>
     </div>
 
@@ -341,6 +358,9 @@
         autoSellMats: $("chk-s1-sell").checked,
         convertKeepCopper: Math.max(0, parseInt($("inp-keep-cop").value, 10) || 0),
         convertMaxEnPrice: Math.max(100, parseInt($("inp-max-en").value, 10) || 2500),
+        autoMerchantOnNoFatigue: $("chk-merch").checked,
+        autoArbLive: $("chk-arb-live").checked,
+        arbMaxCopper: Math.max(200, parseInt($("inp-arb-cap").value, 10) || 1500),
       });
     }
 
@@ -359,6 +379,9 @@
     $("chk-s1-sell").addEventListener("change", pushCfg);
     $("inp-keep-cop").addEventListener("change", pushCfg);
     $("inp-max-en").addEventListener("change", pushCfg);
+    $("chk-merch").addEventListener("change", pushCfg);
+    $("chk-arb-live").addEventListener("change", pushCfg);
+    $("inp-arb-cap").addEventListener("change", pushCfg);
     $("btn-prep-now").addEventListener("click", () => post("/api/prepare-now"));
     $("btn-clear-fail").addEventListener("click", () => post("/api/clear-fails"));
     $("btn-shot").addEventListener("click", () => post("/api/debug-shot"));
@@ -511,6 +534,36 @@
           $("v-s1-cmp").innerHTML = `<div>电路能量 <b>${fmtNum(s1.enPrice)}</b> 铜 · 金币 <b>${fmtNum(s1.goldPrice)}</b> 铜${gemTxt}</div><div style="color:#9fe09a;font-weight:700">${s1.recommend}</div>`;
         }
 
+        // 渲染 300 池套利/高抛机会榜
+        const arbs = Array.isArray(mk.arbList) ? mk.arbList : [];
+        $("v-arb-cnt").textContent = `${arbs.length} 个机会`;
+        const arbBox = $("v-arb-list");
+        if (arbs.length) {
+          arbBox.innerHTML = "";
+          for (const a of arbs.slice(0, 10)) {
+            const row = document.createElement("div");
+            row.className = "inv-row";
+            const badge = a.kind === "SELL_HOLD" ? '<span class="tag live">持仓高抛</span>' : '<span class="tag sim">盘口套利</span>';
+            row.innerHTML = `
+              <div>
+                <div class="nm">${badge} ${a.name}</div>
+                <div class="sub">${a.note}</div>
+              </div>
+              <button>${a.kind === "SELL_HOLD" ? "去卖" : "去买"}</button>
+            `;
+            row.querySelector("button").onclick = () => {
+              $("m-type").value = a.kind === "SELL_HOLD" ? "res_sell" : "res_buy";
+              $("m-type").dispatchEvent(new Event("change"));
+              $("m-asset").value = a.id;
+              $("m-price").value = a.kind === "SELL_HOLD" ? a.sellPrice : a.buyPrice;
+              $("m-amt").value = a.kind === "SELL_HOLD" ? Math.min(25, a.qty || 1) : 1;
+            };
+            arbBox.appendChild(row);
+          }
+        } else {
+          arbBox.innerHTML = '<div style="color:#7c9c85;font-size:11px">暂无满足 ≥18% 价差的机会（持续扫盘中）</div>';
+        }
+
         if (mk.topPools && mk.topPools.length) {
           $("v-ticker").innerHTML = mk.topPools.map(p =>
             `<div>${p.name}：<b>${fmtNum(p.price)}</b> 铜（买 ${fmtNum(p.bestBid)} / 卖 ${fmtNum(p.bestAsk)}）</div>`
@@ -533,6 +586,9 @@
           $("chk-s1-sell").checked = !!d.cfg.autoSellMats;
           if (d.cfg.convertKeepCopper != null) $("inp-keep-cop").value = d.cfg.convertKeepCopper;
           if (d.cfg.convertMaxEnPrice != null) $("inp-max-en").value = d.cfg.convertMaxEnPrice;
+          $("chk-merch").checked = d.cfg.autoMerchantOnNoFatigue !== false;
+          $("chk-arb-live").checked = !!d.cfg.autoArbLive;
+          if (d.cfg.arbMaxCopper != null) $("inp-arb-cap").value = d.cfg.arbMaxCopper;
         }
 
         if (d.beepSeq > lastBeepSeq) {
