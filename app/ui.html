@@ -20,10 +20,10 @@
     .ver { font-size: 11px; color: #b89e74; background: #261e15; padding: 2px 6px; border-radius: 5px; font-weight: 500; }
     .fsm { font-size: 11px; color: #9bc995; background: rgba(70,160,90,.16); padding: 2px 7px; border-radius: 5px; }
 
-    .tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-bottom: 9px; }
+    .tabs { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 5px; margin-bottom: 9px; }
     .tab {
-      padding: 7px; border: 1px solid #473620; border-radius: 7px; background: #1e1812;
-      color: #b8a382; font-weight: 700; font-size: 12.5px; cursor: pointer;
+      padding: 7px 4px; border: 1px solid #473620; border-radius: 7px; background: #1e1812;
+      color: #b8a382; font-weight: 700; font-size: 12px; cursor: pointer;
     }
     .tab.active { background: #3b2a16; color: #ffd98a; border-color: #c2872e; }
     .pane { display: none; }
@@ -85,6 +85,17 @@
     .rule-btns button { padding: 2px 6px; font-size: 10.5px; border-radius: 4px; border: 1px solid #4c3a22; background: #261e15; color: #e2cfa9; cursor: pointer; }
 
     .ticker { font-size: 11px; color: #cbb693; max-height: 82px; overflow-y: auto; line-height: 1.5; }
+    .inv-list { display: flex; flex-direction: column; gap: 4px; max-height: 310px; overflow-y: auto; }
+    .inv-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 6px;
+      background: #17120d; border: 1px solid #352818; border-radius: 6px; padding: 5px 8px; font-size: 11.5px;
+    }
+    .inv-row .nm { color: #f3e2be; font-weight: 600; }
+    .inv-row .sub { font-size: 10.5px; color: #9c8a6c; }
+    .inv-row button {
+      padding: 2px 7px; font-size: 10.5px; border-radius: 4px; border: 1px solid #6b4b22;
+      background: #3a2915; color: #ffd98a; cursor: pointer;
+    }
     .logbox {
       margin-top: 8px; background: #0f0c09; border: 1px solid #302416; border-radius: 7px;
       padding: 7px; height: 175px; overflow-y: auto; font: 11px/1.5 Consolas, monospace;
@@ -101,7 +112,8 @@
 
   <div class="tabs">
     <button class="tab active" id="tab-dungeon">⚔ 自动刷本</button>
-    <button class="tab" id="tab-market">📈 自动买卖 (零验证)</button>
+    <button class="tab" id="tab-bag">🎒 仓库</button>
+    <button class="tab" id="tab-market">📈 自动买卖</button>
   </div>
 
   <!-- 页签 1：自动刷本 -->
@@ -154,7 +166,26 @@
     </div>
   </div>
 
-  <!-- 页签 2：24h 自动买卖 & 低价捡漏 -->
+  <!-- 页签 2：仓库/背包实时资产 -->
+  <div class="pane" id="pane-bag">
+    <div class="grid" style="margin-top:0">
+      <div class="card"><div class="k">铜钱 / 金币</div><div class="v" id="v-bag-bal">-</div></div>
+      <div class="card"><div class="k">仓库总估值 (含铜钱)</div><div class="v" id="v-bag-est">-</div></div>
+      <div class="card"><div class="k">背包装备数量</div><div class="v" id="v-bag-eq">-</div></div>
+      <div class="card"><div class="k">持有材料种类</div><div class="v" id="v-bag-kinds">-</div></div>
+    </div>
+    <div class="panel" style="gap:6px">
+      <div class="row">
+        <span style="font-weight:700;color:#f5c76e">仓库物品明细（按市场估值排序）</span>
+        <span style="font-size:10.5px;color:#9c8a6c" id="v-bag-ts">每15秒刷新</span>
+      </div>
+      <div class="inv-list" id="v-inv-list">
+        <div style="color:#8c7a5f;font-size:11.5px">等待读取仓库数据…</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 页签 3：24h 自动买卖 & 低价捡漏 -->
   <div class="pane" id="pane-market">
     <button class="bigbtn" id="btn-mkt-toggle">▶ 启动 24h 市场监控 / 自动买卖</button>
     <div class="status" id="v-mkt-status">未开启（站内买卖零钱包签名、零人机验证）</div>
@@ -234,11 +265,14 @@
     // 切页签
     function setTab(name) {
       $("tab-dungeon").classList.toggle("active", name === "dungeon");
+      $("tab-bag").classList.toggle("active", name === "bag");
       $("tab-market").classList.toggle("active", name === "market");
       $("pane-dungeon").classList.toggle("active", name === "dungeon");
+      $("pane-bag").classList.toggle("active", name === "bag");
       $("pane-market").classList.toggle("active", name === "market");
     }
     $("tab-dungeon").addEventListener("click", () => setTab("dungeon"));
+    $("tab-bag").addEventListener("click", () => setTab("bag"));
     $("tab-market").addEventListener("click", () => setTab("market"));
 
     $("m-type").addEventListener("change", () => {
@@ -393,8 +427,48 @@
         const failCnt = Object.keys(d.failedStages || {}).length;
         $("v-stage").textContent = (d.activeStageName || "-") + (failCnt ? ` (避开${failCnt}关)` : "");
 
-        // 市场页签渲染
+        // 仓库页签渲染
         const mk = d.marketData || {};
+        const inv = Array.isArray(mk.inventory) ? mk.inventory : [];
+        const bs = mk.bagSummary || {};
+        $("v-bag-bal").textContent = `${fmtNum(bs.copper != null ? bs.copper : mk.copper)} 铜 / ${bs.gold != null ? bs.gold : (mk.goldBalance == null ? "-" : mk.goldBalance)} 金`;
+        $("v-bag-est").textContent = mk.totalEstCopper ? (fmtNum(mk.totalEstCopper) + " 铜") : "-";
+        if (bs.byRar) {
+          const r = bs.byRar;
+          $("v-bag-eq").textContent = `${bs.equipTotal || 0} 件 (紫${r.epic || 0}/橙${r.legendary || 0}/红${r.limited || 0})`;
+        } else {
+          $("v-bag-eq").textContent = bs.equipTotal != null ? `${bs.equipTotal} 件` : "-";
+        }
+        $("v-bag-kinds").textContent = `${inv.length} 种`;
+        $("v-bag-ts").textContent = mk.updatedAt ? ("更新于 " + mk.updatedAt) : "每15秒刷新";
+        const invBox = $("v-inv-list");
+        if (inv.length) {
+          invBox.innerHTML = "";
+          for (const it of inv.slice(0, 60)) {
+            const row = document.createElement("div");
+            row.className = "inv-row";
+            row.innerHTML = `
+              <div>
+                <div class="nm">${it.name} <span style="color:#ffd98a">×${it.qty}</span></div>
+                <div class="sub">单价 ${fmtNum(it.unitPrice)} 铜 · 估值 ${fmtNum(it.estVal)} 铜</div>
+              </div>
+              <button>去卖</button>
+            `;
+            row.querySelector("button").onclick = () => {
+              setTab("market");
+              $("m-type").value = "res_sell";
+              $("m-type").dispatchEvent(new Event("change"));
+              $("m-asset").value = it.id;
+              if (it.unitPrice > 0) $("m-price").value = Math.round(it.unitPrice);
+              $("m-amt").value = it.qty;
+            };
+            invBox.appendChild(row);
+          }
+        } else {
+          invBox.innerHTML = '<div style="color:#8c7a5f;font-size:11.5px">暂无可交易材料库存（或等待 15 秒刷新）</div>';
+        }
+
+        // 市场页签渲染
         const mtb = $("btn-mkt-toggle");
         const mOn = !!(d.cfg && d.cfg.marketOn);
         mtb.textContent = mOn ? "■ 市场监控/自动交易运行中（点击停止）" : "▶ 启动 24h 市场监控 / 自动买卖";

@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.1.3";
+const VER = "2.2.0";
 
 function nowStr() {
   const d = new Date();
@@ -279,13 +279,13 @@ async function autoPrepareAndSalvage(ctx) {
     );
 
     const tabs = [
-      { go: "gear", btn: "#quick-prepare-equipment" },
-      { go: "skills", btn: "#quick-prepare-skills" },
-      { go: "career", btn: "#quick-prepare-talents" },
-      { go: "elements", btn: "#quick-prepare-elements" },
+      { go: "gear", btn: "#quick-prepare-equipment", label: "配装" },
+      { go: "skills", btn: "#quick-prepare-skills", label: "技能" },
+      { go: "career", btn: "#quick-prepare-talents", label: "天赋" },
+      { go: "elements", btn: "#quick-prepare-elements", label: "元素" },
     ];
 
-    let totalClicks = 0;
+    const counts = { 配装: 0, 技能: 0, 天赋: 0, 元素: 0 };
     if (cfg.autoPrepare && heroIds.length > 0) {
       for (const t of tabs) {
         const tabOk = await page.evaluate((go) => {
@@ -301,17 +301,29 @@ async function autoPrepareAndSalvage(ctx) {
             const hb = document.querySelector(`aside.ws-roster button[data-ws-hero="${id}"]`);
             if (hb) hb.click();
           }, hid);
-          await page.waitForTimeout(220);
+          await page.waitForTimeout(240);
           const did = await page.evaluate((sel) => {
             const b = document.querySelector(sel);
             if (b && !b.disabled) { b.click(); return true; }
             return false;
           }, t.btn);
-          if (did) totalClicks++;
-          await page.waitForTimeout(220);
+          if (did) counts[t.label]++;
+          await page.waitForTimeout(240);
+
+          // 天赋兜底：若点了「一键天赋」后仍有未分配天赋点(#career-point-count > 0)，自动点第一个可学的天赋节点（顺手完成「修习天赋 0.1金」！）
+          if (t.go === "career") {
+            const learned = await page.evaluate(() => {
+              const pt = parseInt((document.querySelector("#career-point-count")?.textContent || "0").trim(), 10) || 0;
+              if (pt <= 0) return false;
+              const nodeBtn = document.querySelector("#career-talents .career-node-actions button[data-career-learn]:not(:disabled)");
+              if (nodeBtn) { nodeBtn.click(); return true; }
+              return false;
+            });
+            if (learned) { counts.天赋++; await page.waitForTimeout(250); }
+          }
         }
       }
-      log(`🛠 全队 ${heroIds.length} 人自动整备完成（配装/技能/天赋/元素 共触发 ${totalClicks} 次）`);
+      log(`🛠 全队 ${heroIds.length} 人自动整备完成（配装:${counts.配装} · 技能:${counts.技能} · 天赋:${counts.天赋} · 元素:${counts.元素}）`);
     }
 
     if (cfg.autoSalvage) {
@@ -1101,7 +1113,76 @@ async function pollMarketData(ctx) {
         if (top.length >= 12) break;
       }
       runtime.marketData.topPools = top;
-      runtime.marketData.lastStatus = `监控中（${pools.length} 种资源 · 上次刷新 ${shortTs()}）`;
+
+      // v2.2 仓库/背包资产全量提取（所有持有数量 > 0 的材料、消耗品、能量等 + 实时市场估值！）
+      const rawHoldings = bal.assets || bal.materials || bal.items || resData.holdings || {};
+      const invList = [];
+      let totalEstCopper = Number(bal.copper) || 0;
+      const addItem = (id, qty, fallbackName) => {
+        const q = Number(qty) || 0;
+        if (q <= 0) return;
+        const p = byId[String(id)];
+        const unitPrice = p ? (p.price || p.bestBid || 0) : 0;
+        const estVal = Math.round(q * unitPrice);
+        totalEstCopper += estVal;
+        invList.push({
+          id: String(id),
+          name: (p && p.name) || fallbackName || String(id),
+          qty: q,
+          unitPrice: Math.round(unitPrice),
+          estVal,
+        });
+      };
+      if (Array.isArray(rawHoldings)) {
+        for (const h of rawHoldings) addItem(h.id || h.asset || h.key, h.qty ?? h.amount ?? h.count ?? h.balance, h.name);
+      } else if (rawHoldings && typeof rawHoldings === "object") {
+        for (const [k, v] of Object.entries(rawHoldings)) {
+          if (v && typeof v === "object") addItem(k, v.qty ?? v.amount ?? v.count ?? v.balance, v.name);
+          else addItem(k, v, k);
+        }
+      }
+      // 同步拉取 /api/town/profile 补充背包装备数、铜钱、金币、药水/图纸等
+      const prof = await page.evaluate(async () => {
+        try {
+          const r = await fetch("/api/town/profile", { credentials: "same-origin" });
+          if (!r.ok) return null;
+          return await r.json();
+        } catch (e) { return null; }
+      });
+      let bagSummary = null;
+      if (prof && typeof prof === "object") {
+        const pRoot = prof.profile || prof;
+        const equips = Array.isArray(pRoot.equipment) ? pRoot.equipment : (Array.isArray(pRoot.equipments) ? pRoot.equipments : (Array.isArray(pRoot.bag) ? pRoot.bag : []));
+        const byRar = { common: 0, fine: 0, rare: 0, epic: 0, legendary: 0, limited: 0 };
+        for (const eq of equips) {
+          const r = String(eq.rarity || "common").toLowerCase();
+          if (byRar[r] != null) byRar[r]++;
+        }
+        // 若 balance.assets 为空，尝试从 profile.materials / profile.inventory 补齐材料清单
+        if (invList.length === 0) {
+          const matSrc = pRoot.materials || pRoot.resources || pRoot.items || pRoot.inventory || {};
+          if (Array.isArray(matSrc)) {
+            for (const m of matSrc) addItem(m.id || m.key || m.asset, m.qty ?? m.count ?? m.amount, m.name);
+          } else if (matSrc && typeof matSrc === "object") {
+            for (const [k, v] of Object.entries(matSrc)) {
+              if (v && typeof v === "object") addItem(k, v.qty ?? v.count ?? v.amount, v.name);
+              else addItem(k, v, k);
+            }
+          }
+        }
+        bagSummary = {
+          equipTotal: equips.length,
+          byRar,
+          copper: pRoot.copper != null ? Number(pRoot.copper) : runtime.marketData.copper,
+          gold: pRoot.gold != null ? Number(pRoot.gold) : runtime.marketData.goldBalance,
+        };
+      }
+      invList.sort((a, b) => (b.estVal - a.estVal) || (b.qty - a.qty));
+      runtime.marketData.inventory = invList;
+      runtime.marketData.totalEstCopper = Math.round(totalEstCopper);
+      if (bagSummary) runtime.marketData.bagSummary = bagSummary;
+
+      runtime.marketData.lastStatus = `监控中（${pools.length} 种资源 · 仓库 ${invList.length} 项 · ${shortTs()}）`;
 
       if (cfg.marketOn && Array.isArray(cfg.tradeRules)) {
         for (const rule of cfg.tradeRules) {
