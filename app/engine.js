@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.9.4";
+const VER = "2.9.5";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -1851,8 +1851,10 @@ async function pollMarketData(ctx) {
       const isPreLaunch = now < S1_LAUNCH_MS;
       const isFinal5h = now >= S1_LIQUIDATE_MS && now < S1_LAUNCH_MS;
       runtime.marketData.s1Phase = isFinal5h
-        ? "⏳ 距 S1 开服不足 5 小时：已停止经商新开仓，仅清仓变现囤「电路能量」防砸手！"
-        : (isPreLaunch ? "🛡 测试服保值期：错价实盘仅买可继承「宝石」，12/17 15:00 起自动停买清仓" : "🚀 S1 正式服：全品类经商与错价捡漏已全面开放");
+        ? "⏳ [测试服最后5h] 已停新开仓，仅清仓变现囤「电路能量」防砸手！"
+        : (isPreLaunch
+          ? "🛡 [测试服保值期] 自动卖带不走材料→囤电路能量；错价仅买S1继承品；12/17 20:00开服自动切正式服模式"
+          : "🚀 [S1 正式服模式] 已自动关闭清档卖材料/强换能量（保留材料打造觉醒），全品类经商与错价捡漏已开放");
 
       // v2.7.0 交易窗口防冲突门禁：有体力推图/整备/选关期间绝不抢弹窗，仅在城镇空闲/经商模式/最后5小时清仓时执行 DOM 交易！
       const needFatNow = cfg.difficulty === "hard" ? Math.max(25, cfg.minFatigue) : cfg.minFatigue;
@@ -1946,8 +1948,9 @@ async function pollMarketData(ctx) {
         }
       }
 
-      // v2.5.1 自动 S1 保值引擎：最后 5 小时把保留铜钱自动降为 0，全力把所有铜钱与非继承材料全部清仓换成「电路能量」带进 S1！
-      if (!didArb && merchantActive && (cfg.autoConvertEnergy || isFinal5h) && canDomTrade && (!inDungeonPush || isFinal5h) && now - (runtime._lastConvertAt || 0) > 25000) {
+      // v2.9.5 严格区分测试服与正式服：仅在「测试服期间 (isPreLaunch: 12/17 20:00 前)」执行清档卖普通材料 & 强换电路能量！
+      // 一到 12/17 20:00 S1 正式服开服，立刻自动锁死停用，绝不把正式服冲级/打造/觉醒材料误卖掉！
+      if (isPreLaunch && !didArb && merchantActive && (cfg.autoConvertEnergy || isFinal5h) && canDomTrade && (!inDungeonPush || isFinal5h) && now - (runtime._lastConvertAt || 0) > 25000) {
         const keepCopper = isFinal5h ? 0 : Math.max(0, Number(cfg.convertKeepCopper ?? 1000));
         const maxEnPrice = Math.max(100, Number(cfg.convertMaxEnPrice ?? 2500));
         const curCopper = Number(runtime.marketData.copper || 0);
