@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.8.3";
+const VER = "2.8.4";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -620,28 +620,48 @@ async function autoClaimMail(ctx) {
     });
     if (!opened) return false;
     await page.waitForTimeout(900);
-    const claimed = await page.evaluate(() => {
-      const btns = Array.from(document.querySelectorAll("button"));
-      const claimBtn = btns.find(b => /一键领取/.test((b.textContent || "").trim()) && !b.disabled);
-      if (claimBtn) { claimBtn.click(); return true; }
-      return false;
-    });
-    if (claimed) {
-      log("📬 自动点击「一键领取」收取未读邮件！");
-      await page.waitForTimeout(700);
+
+    // v2.8.4: 邮箱「一键领取」([data-mail-claim-page]) 每次只领当前页，且领完会弹 .ew-mail-result 弹窗！循环领完所有页！
+    let pagesClaimed = 0;
+    for (let p = 0; p < 8; p++) {
+      const clicked = await page.evaluate(() => {
+        const btn = document.querySelector(".ew-mail [data-mail-claim-page]:not(:disabled)")
+          || Array.from(document.querySelectorAll(".ew-mail button, button")).find(b => /一键领取/.test((b.textContent || "").trim()) && !b.disabled);
+        if (btn) { btn.click(); return true; }
+        return false;
+      });
+      if (!clicked) break;
+      pagesClaimed++;
+      await page.waitForTimeout(1100);
+      // 关掉「领取结果」弹窗 (.ew-mail-result / .ew-mail-dialog-card)
+      await page.evaluate(() => {
+        const resBtns = Array.from(document.querySelectorAll(".ew-mail-result button, .ew-mail-dialog-card button"));
+        for (const b of resBtns) {
+          if (!b.disabled && /确定|确认|关闭|知道了|OK/i.test((b.textContent || "").trim())) {
+            b.click();
+            return;
+          }
+        }
+        if (resBtns[0] && !resBtns[0].disabled) resBtns[0].click();
+      });
+      await page.waitForTimeout(550);
     }
+    if (pagesClaimed > 0) {
+      log(`📬 邮箱自动连领 ${pagesClaimed} 页未领附件（已关闭结果弹窗）！`);
+    }
+
     await page.evaluate(() => {
-      const btns = Array.from(document.querySelectorAll("section.ew-mail button, button"));
+      const btns = Array.from(document.querySelectorAll("section.ew-mail button, .ew-mail button, button"));
       const readBtn = btns.find(b => /一键已读/.test((b.textContent || "").trim()) && !b.disabled);
       if (readBtn) readBtn.click();
     });
-    await page.waitForTimeout(500);
+    await page.waitForTimeout(450);
     await page.evaluate(() => {
       const closeBtn = document.querySelector('button[data-mail-close], [aria-label="关闭邮箱"], [aria-label="关闭窗口"], button[data-ws-go="close"]');
       if (closeBtn) closeBtn.click();
     });
     await page.waitForTimeout(400);
-    return claimed;
+    return pagesClaimed > 0;
   } catch (e) {
     return false;
   }
@@ -927,11 +947,13 @@ async function stepFSM(ctx) {
         return;
       }
 
-      if (cfg.autoMail && (s.mailUnread || runtime._forceMailOnce) && !s.mapOpen && now - runtime.lastMailCheckAt > 60000) {
+      const mailPeriodicDue = !runtime._mailV284Done || (now - (runtime.lastMailCheckAt || 0) > 600000);
+      if (cfg.autoMail && !s.mapOpen && ((s.mailUnread || runtime._forceMailOnce) && now - runtime.lastMailCheckAt > 60000 || mailPeriodicDue)) {
         runtime.fsm = "PREFLIGHT";
-        runtime.status = "📬 检测到未读邮件，正在一键领取…";
+        runtime.status = "📬 正在巡检邮箱并连领全部未领附件…";
         runtime.lastMailCheckAt = now;
         runtime._forceMailOnce = false;
+        runtime._mailV284Done = true;
         await autoClaimMail(ctx);
         return;
       }
