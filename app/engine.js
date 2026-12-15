@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.7.2";
+const VER = "2.8.0";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -297,37 +297,70 @@ async function autoPrepareAndSalvage(ctx) {
         .filter(Boolean)
     );
 
+    // v2.8.0 严格顺序：必须先「元素」→「配装」→「技能」→「天赋」，且每次点一键后必须点弹窗里的「确认操作」！
     const tabs = [
+      { go: "elements", btn: "#quick-prepare-elements", label: "元素" },
       { go: "gear", btn: "#quick-prepare-equipment", label: "配装" },
       { go: "skills", btn: "#quick-prepare-skills", label: "技能" },
       { go: "career", btn: "#quick-prepare-talents", label: "天赋" },
-      { go: "elements", btn: "#quick-prepare-elements", label: "元素" },
     ];
 
-    const counts = { 配装: 0, 技能: 0, 天赋: 0, 元素: 0 };
+    const dismissConfirmPopup = async (allowConfirm) => {
+      return await page.evaluate((okToConfirm) => {
+        const btns = Array.from(document.querySelectorAll("button")).filter(b => {
+          if (b.disabled || b.hidden) return false;
+          const st = window.getComputedStyle(b);
+          if (st.display === "none" || st.visibility === "hidden") return false;
+          const r = b.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        });
+        const confirmBtn = btns.find(b => /^确认操作$|^确认$|^确定$|^确认应用$/.test((b.textContent || "").trim()));
+        const cancelBtn = btns.find(b => /^取消$/.test((b.textContent || "").trim()));
+        if (confirmBtn && cancelBtn) {
+          // 如果弹窗标题提示「请先分配元素」或费用异常需要花金币，点取消避免误跳/误花；正常免费/铜币整备直接点「确认操作」！
+          const dlg = confirmBtn.closest('[role="dialog"], .modal, .dialog, div');
+          const txt = (dlg && dlg.textContent) || "";
+          if (okToConfirm && !/请先分配元素|需要消耗.*金币/.test(txt)) {
+            confirmBtn.click();
+            return "confirmed";
+          }
+          cancelBtn.click();
+          return "cancelled";
+        }
+        return "";
+      }, allowConfirm);
+    };
+
+    const counts = { 元素: 0, 配装: 0, 技能: 0, 天赋: 0 };
     if (cfg.autoPrepare && heroIds.length > 0) {
       for (const t of tabs) {
+        // 先清掉可能残留的二次确认弹窗，防止「界面切换未完成」
+        await dismissConfirmPopup(false);
         const tabOk = await page.evaluate((go) => {
           const el = document.querySelector(`.ws-tabs button[data-ws-go="${go}"]`);
           if (el && !el.disabled) { el.click(); return true; }
           return false;
         }, t.go);
         if (!tabOk) continue;
-        await page.waitForTimeout(350);
+        await page.waitForTimeout(600);
 
         for (const hid of heroIds) {
           await page.evaluate((id) => {
             const hb = document.querySelector(`aside.ws-roster button[data-ws-hero="${id}"]`);
             if (hb) hb.click();
           }, hid);
-          await page.waitForTimeout(240);
+          await page.waitForTimeout(350);
           const did = await page.evaluate((sel) => {
             const b = document.querySelector(sel);
             if (b && !b.disabled) { b.click(); return true; }
             return false;
           }, t.btn);
-          if (did) counts[t.label]++;
-          await page.waitForTimeout(240);
+          if (did) {
+            await page.waitForTimeout(350);
+            const popRes = await dismissConfirmPopup(true);
+            if (popRes !== "cancelled") counts[t.label]++;
+            await page.waitForTimeout(450);
+          }
 
           // 天赋兜底：若点了「一键天赋」后仍有未分配天赋点，循环点亮 #career-talents 内所有可学节点（顺手完成「修习天赋 0.1金」！）
           if (t.go === "career") {
@@ -349,28 +382,15 @@ async function autoPrepareAndSalvage(ctx) {
                 return "";
               });
               if (!learned) break;
-              counts.天赋++;
               await page.waitForTimeout(300);
-            }
-            if (counts.天赋 === 0 && hid === heroIds[0] && !ctx.runtime._careerDiagDone) {
-              ctx.runtime._careerDiagDone = true;
-              const diag = await page.evaluate(() => {
-                const pt = (document.querySelector("#career-point-count, .career-points")?.textContent || "").trim();
-                const qb = document.querySelector("#quick-prepare-talents");
-                const qbInfo = qb ? `${(qb.textContent || "").trim()}[disabled=${!!qb.disabled}]` : "missing";
-                const btns = Array.from(document.querySelectorAll("#career-talents button, #career-modal button"))
-                  .filter(b => !b.hidden && window.getComputedStyle(b).display !== "none")
-                  .slice(0, 12)
-                  .map(b => `${(b.textContent || "").trim()}${b.disabled ? "(禁用)" : ""}`);
-                return { pt, qbInfo, btns };
-              });
-              log(`🔍 [天赋诊断] 点数="${diag.pt}" · 一键="${diag.qbInfo}" · 按钮=${JSON.stringify(diag.btns)}`);
-              await captureDebug(ctx, "career_tab", "#career-modal");
+              await dismissConfirmPopup(true);
+              counts.天赋++;
+              await page.waitForTimeout(350);
             }
           }
         }
       }
-      log(`🛠 全队 ${heroIds.length} 人自动整备完成（配装:${counts.配装} · 技能:${counts.技能} · 天赋:${counts.天赋} · 元素:${counts.元素}）`);
+      log(`🛠 全队 ${heroIds.length} 人自动整备完成（元素:${counts.元素} · 配装:${counts.配装} · 技能:${counts.技能} · 天赋:${counts.天赋}）`);
     }
 
     if (cfg.autoSalvage) {
