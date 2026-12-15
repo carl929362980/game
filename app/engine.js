@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.8.0";
+const VER = "2.8.1";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -177,10 +177,11 @@ async function readPageSnapshot(page) {
 async function closeWorkspaceModals(page) {
   try {
     await page.evaluate(() => {
-      const btns = document.querySelectorAll('button[data-ws-go="close"][aria-label="关闭窗口"], button[data-mail-close], [aria-label="关闭邮箱"], [aria-label="关闭窗口"], [role="dialog"][aria-label="交易"] button[aria-label*="关闭"], [role="dialog"][aria-label="交易"] .ex-close, [role="dialog"][aria-label="交易"] header button');
+      const btns = document.querySelectorAll('button[data-ws-go="close"][aria-label="关闭窗口"], button[data-mail-close], button.close-modal, [aria-label="关闭邮箱"], [aria-label="关闭窗口"], [aria-label*="关闭"], [role="dialog"][aria-label="交易"] button[aria-label*="关闭"], [role="dialog"][aria-label="交易"] .ex-close, [role="dialog"][aria-label="交易"] header button');
       for (const b of btns) {
+        if (b.closest(".regional-map-modal")) continue;
         const t = (b.textContent || "").trim();
-        if (b.matches('[aria-label*="关闭"], [data-ws-go="close"], [data-mail-close], .ex-close') || t === "×" || t === "✕") {
+        if (b.matches('[aria-label*="关闭"], [data-ws-go="close"], [data-mail-close], .ex-close, .close-modal') || t === "×" || t === "✕") {
           try { b.click(); } catch (e) { }
         }
       }
@@ -532,6 +533,74 @@ async function autoCheckGuide(ctx) {
   }
 }
 
+async function autoClaimActivity(ctx) {
+  const { page, log } = ctx;
+  try {
+    const opened = await page.evaluate(() => {
+      const btns = Array.from(document.querySelectorAll("button"));
+      const ab = btns.find(b => {
+        const t = (b.textContent || b.getAttribute("aria-label") || "").replace(/\d+/g, "").trim();
+        return /^活动$/.test(t) && !b.disabled;
+      });
+      if (ab) { ab.click(); return true; }
+      return false;
+    });
+    if (!opened) return false;
+    await page.waitForTimeout(800);
+
+    // 逐个切换活动子页签，严格只点「免费领取 / 每日签到 / 一键领取」按钮，绝不碰抽奖/消费/花金币按钮！
+    const tabCount = await page.evaluate(() => {
+      const dlg = Array.from(document.querySelectorAll('[role="dialog"], .modal, .modal-backdrop:not([hidden])'))
+        .find(el => !el.hidden && /活动|赛季|签到|返场/.test(el.textContent || ""));
+      if (!dlg) return 0;
+      const tabs = dlg.querySelectorAll('nav button, [role="tab"]');
+      return tabs.length;
+    });
+
+    let claimed = 0;
+    const loops = Math.max(1, Math.min(8, tabCount || 1));
+    for (let i = 0; i < loops; i++) {
+      if (tabCount > 1) {
+        await page.evaluate((idx) => {
+          const dlg = Array.from(document.querySelectorAll('[role="dialog"], .modal, .modal-backdrop:not([hidden])'))
+            .find(el => !el.hidden && /活动|赛季|签到|返场/.test(el.textContent || ""));
+          if (!dlg) return;
+          const tabs = dlg.querySelectorAll('nav button, [role="tab"]');
+          if (tabs[idx] && !tabs[idx].disabled) tabs[idx].click();
+        }, i);
+        await page.waitForTimeout(450);
+      }
+      const hits = await page.evaluate(() => {
+        const dlg = Array.from(document.querySelectorAll('[role="dialog"], .modal, .modal-backdrop:not([hidden])'))
+          .find(el => !el.hidden && /活动|赛季|签到|返场/.test(el.textContent || ""));
+        if (!dlg) return 0;
+        let c = 0;
+        for (const b of dlg.querySelectorAll("button")) {
+          if (b.disabled || b.hidden) continue;
+          const txt = (b.textContent || "").trim();
+          if (/抽|购买|消费|金币|FAB|OKB|充值|兑换|支付|buy|draw/i.test(txt)) continue;
+          if (/^(领取|立即领取|免费领取|领取奖励|签到|每日签到|一键领取|确认领取)$/.test(txt)) {
+            b.click();
+            c++;
+          }
+        }
+        return c;
+      });
+      if (hits > 0) {
+        claimed += hits;
+        await page.waitForTimeout(450);
+      }
+    }
+
+    if (claimed > 0) log(`🎉 「活动」面板自动免费领取/签到 ${claimed} 项奖励！`);
+    await closeWorkspaceModals(page);
+    return true;
+  } catch (e) {
+    await closeWorkspaceModals(page);
+    return false;
+  }
+}
+
 async function autoClaimMail(ctx) {
   const { page, log } = ctx;
   try {
@@ -850,6 +919,16 @@ async function stepFSM(ctx) {
         runtime._guideV212Done = true;
         runtime._lastGuideCheckAt = now;
         await autoCheckGuide(ctx);
+        return;
+      }
+
+      // 进城自动巡检「活动」面板免费签到/领奖（每 30 分钟一次，绝不碰抽奖/消费按钮！）
+      if (!s.mapOpen && !s.resultOpen && (!runtime._activityV281Done || now - (runtime._lastActivityCheckAt || 0) > 1800000)) {
+        runtime.fsm = "PREFLIGHT";
+        runtime.status = "🎉 巡检「活动」面板免费签到与领奖…";
+        runtime._activityV281Done = true;
+        runtime._lastActivityCheckAt = now;
+        await autoClaimActivity(ctx);
         return;
       }
 
