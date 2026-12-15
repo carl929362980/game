@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.8.4";
+const VER = "2.9.0";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -141,6 +141,7 @@ async function readPageSnapshot(page) {
     }
 
     const heroLvs = [];
+    const heroHpPcts = [];
     const hudNodes = document.querySelectorAll(".player-card, #party-vitals .party-health");
     for (const h of hudNodes) {
       if (!isVis(h)) continue;
@@ -150,6 +151,12 @@ async function readPageSnapshot(page) {
       if (m) {
         const v = parseInt(m[1], 10);
         if (v >= 1 && v <= 99) heroLvs.push(v);
+      }
+      const hm = (h.innerText || "").match(/生命\s*(\d+)\s*\/\s*(\d+)|HP\s*(\d+)\s*\/\s*(\d+)/i);
+      if (hm) {
+        const curH = parseInt(hm[1] || hm[3] || "0", 10);
+        const maxH = parseInt(hm[2] || hm[4] || "0", 10);
+        if (maxH > 0) heroHpPcts.push(Math.round((curH / maxH) * 100));
       }
     }
 
@@ -170,7 +177,7 @@ async function readPageSnapshot(page) {
       resultOpen, resultText, resultButtons,
       returnSummaryOpen, returnSummaryTitle,
       mapOpen, unlockedStages, lastNodeCleared, selectedDungeonId, selectedStageName, currentDiff, startBtnInfo,
-      fatigue, fatigueMax, energy, heroLvs, disconnected, autoReconnecting,
+      fatigue, fatigueMax, energy, heroLvs, heroHpPcts, disconnected, autoReconnecting,
     };
   });
 }
@@ -758,6 +765,8 @@ async function stepFSM(ctx) {
     runtime.lastRoom = s.room;
 
     if (s.heroLvs && s.heroLvs.length > 0) {
+      const avgLvNow = Math.round((s.heroLvs.reduce((a, b) => a + b, 0) / s.heroLvs.length) * 10) / 10;
+      runtime.lastKnownAvgLv = avgLvNow;
       const maxLv = Math.max(...s.heroLvs);
       for (const mLv of [4, 8, 20, 30]) {
         if (maxLv >= mLv && !runtime.milestoneNotified["lv" + mLv]) {
@@ -851,9 +860,9 @@ async function stepFSM(ctx) {
             saveConfig();
             log("⚠ 困难本翻车！已自动降级为【普通难度】防烧整备包", "WARN");
           } else if (runtime.activeDungeonId) {
-            const avgLv = s.heroLvs.length ? Math.round(s.heroLvs.reduce((a, b) => a + b, 0) / s.heroLvs.length) : 0;
-            runtime.failedStages[runtime.activeDungeonId] = { at: nowStr(), failAtMs: now, winCountAtFail: runtime.winCount, avgLv, name: runtime.activeStageName };
-            log(`⚠ 关卡「${runtime.activeStageName || runtime.activeDungeonId}」挑战失败！暂避 3 局/30分钟，回城退回上一关稳刷升级`, "WARN");
+            const avgLv = s.heroLvs.length ? (Math.round((s.heroLvs.reduce((a, b) => a + b, 0) / s.heroLvs.length) * 10) / 10) : (runtime.lastKnownAvgLv || 0);
+            runtime.failedStages[runtime.activeDungeonId] = { at: nowStr(), failAtMs: now, winCountAtFail: runtime.winCount, failAvgLv: avgLv, name: runtime.activeStageName };
+            log(`⚠ 关卡「${runtime.activeStageName || runtime.activeDungeonId}」在均级 Lv.${avgLv || "?"} 挑战失败！锁定待升级后再冲，先退回上一关稳刷`, "WARN");
           }
           const clicked = await clickResultButton(ctx, s.resultButtons, "town");
           if (clicked) {
@@ -912,8 +921,9 @@ async function stepFSM(ctx) {
               saveConfig();
               log("⚠ 困难本汇总判定失败，自动降级为普通难度", "WARN");
             } else if (runtime.activeDungeonId) {
-              runtime.failedStages[runtime.activeDungeonId] = { at: nowStr(), failAtMs: now, winCountAtFail: runtime.winCount, name: runtime.activeStageName };
-              log(`⚠ 「${runtime.activeStageName || runtime.activeDungeonId}」挑战失败，暂避 3 局/30分钟并退回上一关稳刷`, "WARN");
+              const avgLv = runtime.lastKnownAvgLv || 0;
+              runtime.failedStages[runtime.activeDungeonId] = { at: nowStr(), failAtMs: now, winCountAtFail: runtime.winCount, failAvgLv: avgLv, name: runtime.activeStageName };
+              log(`⚠ 「${runtime.activeStageName || runtime.activeDungeonId}」在均级 Lv.${avgLv || "?"} 挑战失败！锁定待全队升级后再冲，先退回上一关稳刷`, "WARN");
             }
           } else {
             runtime.winCount++;
@@ -932,6 +942,30 @@ async function stepFSM(ctx) {
       const mm = String(Math.floor(elapsedSec / 60)).padStart(2, "0");
       const ss = String(elapsedSec % 60).padStart(2, "0");
       runtime.status = `⚔ 副本自动战斗中（房间 #${s.room} · ${runtime.activeStageName || ""} · ${mm}:${ss}）`;
+      // v2.9.0 15 秒零损耗防送头探测：进本 3~12 秒内若有人暴毙(HP=0)或主控血量<45%且全队均血<60%，立刻撤退全额退还 20 体力 + 2 电路能量！
+      if (elapsedSec >= 3 && elapsedSec <= 12 && s.heroHpPcts && s.heroHpPcts.length >= 2 && now - (runtime._lastBailoutAt || 0) > 20000) {
+        const hasDead = s.heroHpPcts.some(p => p <= 0);
+        const minHp = Math.min(...s.heroHpPcts);
+        const avgHp = Math.round(s.heroHpPcts.reduce((a, b) => a + b, 0) / s.heroHpPcts.length);
+        if (hasDead || (minHp < 45 && avgHp < 60)) {
+          runtime._lastBailoutAt = now;
+          const avgLv = runtime.lastKnownAvgLv || 0;
+          if (runtime.activeDungeonId) {
+            runtime.failedStages[runtime.activeDungeonId] = { at: nowStr(), failAtMs: now, winCountAtFail: runtime.winCount, failAvgLv: avgLv, name: runtime.activeStageName };
+          }
+          log(`🛡 [15秒零损耗撤退] 进本 ${elapsedSec}s 血线暴跌(最低 ${minHp}% / 均血 ${avgHp}%)，判定打不过！立刻撤回小镇全额退体力，待升 1 级再冲！`, "WARN");
+          await page.evaluate(async () => {
+            const retBtn = Array.from(document.querySelectorAll("button")).find(b => !b.disabled && /^返回小镇$|^撤回城镇$/.test((b.textContent || "").trim()));
+            if (retBtn) {
+              retBtn.click();
+              await new Promise(r => setTimeout(r, 350));
+              const okBtn = Array.from(document.querySelectorAll("button")).find(b => !b.disabled && /^确认回镇$|^确认返回$|^确认$/.test((b.textContent || "").trim()));
+              if (okBtn) okBtn.click();
+            }
+          });
+          return;
+        }
+      }
       if (elapsedSec > cfg.maxRunMinutes * 60) {
         await doRecover(ctx, `单局副本超时 ${cfg.maxRunMinutes} 分钟疑似卡死`);
       }
@@ -1086,13 +1120,16 @@ async function stepFSM(ctx) {
             return;
           }
         }
-        // v2.6.2: 自动解禁暂避关卡（稳刷赢满 3 局或过去 30 分钟后重新尝试冲关，不再永久卡在低级图！）
+        // v2.9.0 智能战力解禁：翻车过的关卡必须等「全队均级真正提升 ≥0.8 级」或「稳刷赢满 5 局且满 60 分钟(换装提战)」才再冲，彻底杜绝同级反复送 20 体力！
+        const curAvgLv = runtime.lastKnownAvgLv || 0;
         for (const [fid, info] of Object.entries(runtime.failedStages || {})) {
+          const failLv = Number(info && (info.failAvgLv ?? info.avgLv) || 0);
+          const leveledUp = curAvgLv > 0 && failLv > 0 && curAvgLv >= failLv + 0.8;
           const elapsed = info && info.failAtMs ? (now - info.failAtMs) : Infinity;
           const winsSince = info && Number.isFinite(info.winCountAtFail) ? (runtime.winCount - info.winCountAtFail) : 99;
-          if (winsSince >= 3 || elapsed >= 30 * 60 * 1000) {
+          if (leveledUp || (winsSince >= 5 && elapsed >= 60 * 60 * 1000)) {
             delete runtime.failedStages[fid];
-            log(`🔄 稳刷升级/冷却完成，重新解禁冲关「${(info && info.name) || ("#" + fid)}」(#${fid})！`);
+            log(`🔄 ${leveledUp ? `全队已从 Lv.${failLv} 升至 Lv.${curAvgLv}` : "稳刷 5 局换装提战完成"}，重新解禁冲关「${(info && info.name) || ("#" + fid)}」(#${fid})！`);
           }
         }
         let target = null;
