@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.9.1";
+const VER = "2.9.2";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -1969,11 +1969,12 @@ async function pollMarketData(ctx) {
         }
 
         if (!didAction && cfg.autoSellMats) {
-          // 严格保护：可继承资产 + 正在持仓的套利仓位 + 自用血蓝瓶(potion-health/potion-energy) 绝不误卖！
-          const protectRe = /gold|circuit-energy|fatigue|rescue|gem|jewel|relic|ring|potion-health|potion-energy/i;
+          // 严格保护：全部 S1 继承资产（金币/电路能量/体力卡/复活币/广播喇叭/宝石/皮肤/遗珍/刷宝戒指）+ 套利持仓 + 血蓝瓶 绝不误卖！
+          const protectRe = /gold|fab|okb|circuit-energy|fatigue|stamina|rescue|revive|speaker|horn|broadcast|megaphone|skin|gem|jewel|relic|ring|potion-health|potion-energy|金币|电路能量|体力|疲劳|复活|喇叭|皮肤|宝石|遗珍|戒指/i;
           const arbHeld = runtime._arbPositions || {};
           const sellCand = invList.find(it =>
             !protectRe.test(it.id) &&
+            !protectRe.test(it.name || "") &&
             !arbHeld[it.id] &&
             it.unitPrice >= 25 &&
             it.estVal >= 150 &&
