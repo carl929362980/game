@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.7.1";
+const VER = "2.7.2";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -329,19 +329,43 @@ async function autoPrepareAndSalvage(ctx) {
           if (did) counts[t.label]++;
           await page.waitForTimeout(240);
 
-          // 天赋兜底：若点了「一键天赋」后仍有未分配天赋点(#career-point-count > 0)，循环把可学天赋节点点满（顺手完成「修习天赋 0.1金」！）
+          // 天赋兜底：若点了「一键天赋」后仍有未分配天赋点，循环点亮 #career-talents 内所有可学节点（顺手完成「修习天赋 0.1金」！）
           if (t.go === "career") {
-            for (let k = 0; k < 5; k++) {
+            for (let k = 0; k < 6; k++) {
               const learned = await page.evaluate(() => {
-                const pt = parseInt((document.querySelector("#career-point-count")?.textContent || "0").trim(), 10) || 0;
-                if (pt <= 0) return false;
-                const nodeBtn = document.querySelector("#career-talents .career-node-actions button[data-career-learn]:not(:disabled)");
-                if (nodeBtn) { nodeBtn.click(); return true; }
-                return false;
+                const root = document.querySelector("#career-talents") || document.querySelector("#career-modal") || document;
+                const cand = Array.from(root.querySelectorAll("button")).find(b => {
+                  if (b.disabled || b.hidden) return false;
+                  const st = window.getComputedStyle(b);
+                  if (st.display === "none" || st.visibility === "hidden") return false;
+                  const r = b.getBoundingClientRect();
+                  if (r.width <= 0 || r.height <= 0) return false;
+                  const txt = (b.textContent || "").trim();
+                  if (/重置|遗忘|返还|reset|关闭|取消|选择职业|转职/i.test(txt)) return false;
+                  if (b.hasAttribute("data-career-learn") || b.hasAttribute("data-talent-learn") || b.hasAttribute("data-learn")) return true;
+                  return /^(学习|修习|点亮|升级|激活|\+1|习得)/.test(txt);
+                });
+                if (cand) { cand.click(); return (cand.textContent || "").trim() || "node"; }
+                return "";
               });
               if (!learned) break;
               counts.天赋++;
-              await page.waitForTimeout(250);
+              await page.waitForTimeout(300);
+            }
+            if (counts.天赋 === 0 && hid === heroIds[0] && !ctx.runtime._careerDiagDone) {
+              ctx.runtime._careerDiagDone = true;
+              const diag = await page.evaluate(() => {
+                const pt = (document.querySelector("#career-point-count, .career-points")?.textContent || "").trim();
+                const qb = document.querySelector("#quick-prepare-talents");
+                const qbInfo = qb ? `${(qb.textContent || "").trim()}[disabled=${!!qb.disabled}]` : "missing";
+                const btns = Array.from(document.querySelectorAll("#career-talents button, #career-modal button"))
+                  .filter(b => !b.hidden && window.getComputedStyle(b).display !== "none")
+                  .slice(0, 12)
+                  .map(b => `${(b.textContent || "").trim()}${b.disabled ? "(禁用)" : ""}`);
+                return { pt, qbInfo, btns };
+              });
+              log(`🔍 [天赋诊断] 点数="${diag.pt}" · 一键="${diag.qbInfo}" · 按钮=${JSON.stringify(diag.btns)}`);
+              await captureDebug(ctx, "career_tab", "#career-modal");
             }
           }
         }
