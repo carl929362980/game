@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.8.1";
+const VER = "2.8.2";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -489,33 +489,40 @@ async function autoCheckGuide(ctx) {
     });
     await page.waitForTimeout(500);
 
-    // 逐个点击所有已达标的「领取奖励」按钮（防并发漏领）
-    const claimableNames = await page.evaluate(() => {
+    // v2.8.2: 严格只点「领取奖励」(绝不点「去邮箱领取」，否则会提前关闭向导窗口漏领后面的项！)
+    const guideScan = await page.evaluate(() => {
       const rows = Array.from(document.querySelectorAll(".ew-guide-reward-row"));
-      const names = [];
+      const claimable = [];
+      let hasMailed = false;
       for (const r of rows) {
         const btn = r.querySelector("button");
-        if (btn && !btn.disabled && /领取奖励|领取/.test((btn.textContent || "").trim())) {
+        const bt = (btn && btn.textContent || "").trim();
+        if (btn && !btn.disabled && /^领取奖励$/.test(bt)) {
           const nm = (r.querySelector("strong")?.textContent || "").trim();
           const amt = (r.querySelector("b")?.textContent || "").trim();
-          names.push(nm + "(" + amt + ")");
+          claimable.push(nm + "(" + amt + ")");
+        } else if (btn && /去邮箱领取/.test(bt)) {
+          hasMailed = true;
         }
       }
-      return names;
+      return { claimable, hasMailed };
     });
 
-    for (let i = 0; i < claimableNames.length; i++) {
+    for (let i = 0; i < guideScan.claimable.length; i++) {
       await page.evaluate(() => {
         const btn = Array.from(document.querySelectorAll(".ew-guide-reward-row button"))
-          .find(b => !b.disabled && /领取奖励|领取/.test((b.textContent || "").trim()));
+          .find(b => !b.disabled && /^领取奖励$/.test((b.textContent || "").trim()));
         if (btn) btn.click();
       });
-      await page.waitForTimeout(450);
+      await page.waitForTimeout(1000);
     }
 
-    if (claimableNames.length > 0) {
-      log(`🎁 「启程奖励」自动领完 ${claimableNames.length} 项：${claimableNames.join("、")}！（马上自动去邮箱收金币）`);
-      runtime.lastMailCheckAt = 0; // 立刻触发邮箱收取金币
+    if (guideScan.claimable.length > 0 || guideScan.hasMailed) {
+      if (guideScan.claimable.length > 0) {
+        log(`🎁 「启程奖励」自动领完 ${guideScan.claimable.length} 项：${guideScan.claimable.join("、")}！（马上自动去邮箱收奖励）`);
+      }
+      runtime.lastMailCheckAt = 0; // 立刻触发邮箱收取
+      runtime._forceMailOnce = true;
     } else {
       const left = await page.evaluate(() =>
         Array.from(document.querySelectorAll(".ew-guide-reward-row"))
@@ -904,19 +911,20 @@ async function stepFSM(ctx) {
         return;
       }
 
-      if (cfg.autoMail && s.mailUnread && !s.mapOpen && now - runtime.lastMailCheckAt > 60000) {
+      if (cfg.autoMail && (s.mailUnread || runtime._forceMailOnce) && !s.mapOpen && now - runtime.lastMailCheckAt > 60000) {
         runtime.fsm = "PREFLIGHT";
         runtime.status = "📬 检测到未读邮件，正在一键领取…";
         runtime.lastMailCheckAt = now;
+        runtime._forceMailOnce = false;
         await autoClaimMail(ctx);
         return;
       }
 
-      // 进城自动巡检「游戏向导 → 启程奖励」（每 5 分钟一次，或在 v2.1.2 首次热更后立即执行一次！）
-      if (!s.mapOpen && !s.resultOpen && (!runtime._guideV212Done || now - (runtime._lastGuideCheckAt || 0) > 300000)) {
+      // 进城自动巡检「游戏向导 → 启程奖励」（每 5 分钟一次，或在 v2.8.2 首次热更后立即执行一次！）
+      if (!s.mapOpen && !s.resultOpen && (!runtime._guideV282Done || now - (runtime._lastGuideCheckAt || 0) > 300000)) {
         runtime.fsm = "PREFLIGHT";
-        runtime.status = "📘 巡检「游戏向导 → 启程奖励」领金币…";
-        runtime._guideV212Done = true;
+        runtime.status = "📘 巡检「游戏向导 → 启程奖励」领奖励…";
+        runtime._guideV282Done = true;
         runtime._lastGuideCheckAt = now;
         await autoCheckGuide(ctx);
         return;
@@ -995,7 +1003,7 @@ async function stepFSM(ctx) {
       }
 
       if (cfg.mode === "push" && s.unlockedStages.length > 0) {
-        // v2.7.0 跨章自动推进：若当前章节最后一关已通关，打开「世界大地图」检查是否已解锁更高章节并自动切入！
+        // v2.8.2 跨章自动推进：从高到低实测点选「世界大地图」各区域，以 #atlas-chapter 按钮真正可用为准，避免误点未解锁的 capital！
         if (s.lastNodeCleared && now - (runtime._lastChapterCheckAt || 0) > 120000) {
           runtime._lastChapterCheckAt = now;
           const moved = await page.evaluate(async () => {
@@ -1006,22 +1014,29 @@ async function stepFSM(ctx) {
             const atlas = document.querySelector("#world-atlas-modal:not([hidden])");
             if (!atlas) return null;
             const regions = Array.from(atlas.querySelectorAll("[data-region]")).filter(el => {
-              const cls = el.className || "";
-              return !el.disabled && !/locked|disabled/i.test(cls) && el.getAttribute("aria-disabled") !== "true";
+              const r = el.getBoundingClientRect();
+              return r.width > 0 && r.height > 0 && !el.disabled;
             });
             if (regions.length <= 1) return { switched: false };
             const cur = regions.find(el => /active|selected|current/i.test(el.className || "") || el.getAttribute("aria-pressed") === "true" || el.getAttribute("aria-current") === "true");
-            const highest = regions[regions.length - 1];
-            const enterBtn = atlas.querySelector("#atlas-chapter");
-            if (highest && highest !== cur) {
-              highest.click();
-              await new Promise(r => setTimeout(r, 400));
-              if (enterBtn && !enterBtn.disabled) {
+            const curIdx = cur ? regions.indexOf(cur) : 0;
+            // 从高章节往低章节逐个点击测试，找到第一个「高于当前章且 #atlas-chapter 按钮可点」的已解锁章节！
+            for (let i = regions.length - 1; i > curIdx; i--) {
+              const reg = regions[i];
+              reg.click();
+              await new Promise(r => setTimeout(r, 250));
+              const enterBtn = atlas.querySelector("#atlas-chapter");
+              const bt = (enterBtn && enterBtn.textContent || "").trim();
+              if (enterBtn && !enterBtn.disabled && !/未解锁|锁定|lock/i.test(bt)) {
+                const nm = reg.getAttribute("data-region") || (reg.textContent || "").trim();
                 enterBtn.click();
-                return { switched: true, region: highest.getAttribute("data-region") || highest.textContent.trim() };
+                await new Promise(r => setTimeout(r, 500));
+                return { switched: true, region: nm };
               }
             }
-            // 未解锁新章节时点回当前章或关闭大地图，避免停留在世界地图弹窗
+            // 未解锁更高章节时恢复选回当前章再关闭
+            if (cur) { cur.click(); await new Promise(r => setTimeout(r, 200)); }
+            const enterBtn = atlas.querySelector("#atlas-chapter");
             const closeBtn = atlas.querySelector("button.close-modal, [aria-label*='关闭']");
             if (enterBtn && !enterBtn.disabled) enterBtn.click();
             else if (closeBtn) closeBtn.click();
