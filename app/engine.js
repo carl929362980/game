@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.9.2";
+const VER = "2.9.3";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -1669,11 +1669,11 @@ async function pollMarketData(ctx) {
         }
       }
 
-      // ④ 自由市场「均价偏离 ≥40%」错价捡漏扫描（宝石 + 图纸，每 35 秒扫一次）
+      // ④ 自由市场「均价偏离 ≥38%」错价捡漏扫描（宝石 + 皮肤 + 装备[含遗珍/刷宝戒] + 图纸，每 35 秒扫一次，严格铜币计价）
       if (now - (runtime._lastDevScanAt || 0) > 35000) {
         runtime._lastDevScanAt = now;
         const devHits = [];
-        for (const kind of ["gem", "blueprint"]) {
+        for (const kind of ["gem", "skin", "equipment", "blueprint"]) {
           const ex = await page.evaluate(async (k) => {
             try {
               const r = await fetch(`/api/exchange?tab=market&page=1&kind=${k}&currency=COPPER&sort=price-up`, { credentials: "same-origin" });
@@ -1690,16 +1690,23 @@ async function pollMarketData(ctx) {
               if (refAvg > 0 && p0 <= refAvg * 0.62) {
                 const it0 = list[0];
                 const nm = String(it0.name || it0.itemName || (it0.item && it0.item.name) || kind);
+                const isRelicOrRing = kind === "equipment" && (
+                  it0.edition === "limited" || !!it0.relic ||
+                  !!(it0.item && (it0.item.edition === "limited" || it0.item.relic)) ||
+                  /遗珍|泳池|刷宝|幸运戒|relic|lucky/i.test(nm)
+                );
+                const s1Inheritable = (kind === "gem" || kind === "skin" || isRelicOrRing);
                 const disc = Math.round((1 - p0 / refAvg) * 100);
                 devHits.push({
                   kind: "SNIPE_DEV",
                   exKind: kind,
+                  s1Inheritable,
                   id: String(it0.id || it0.listingId || nm),
                   name: nm,
                   buyPrice: Math.round(p0),
                   sellPrice: Math.round(refAvg),
                   spreadPct: disc,
-                  note: `自由市场错价：仅 ${Math.round(p0)} 铜（低于均价 ${Math.round(refAvg)} 铜 -${disc}%！）`,
+                  note: `${s1Inheritable ? "[S1继承] " : ""}自由市场错价：仅 ${Math.round(p0)} 铜（低于均价 ${Math.round(refAvg)} 铜 -${disc}%！）`,
                 });
               }
             }
@@ -1887,10 +1894,10 @@ async function pollMarketData(ctx) {
         }
         // 开服前最后 5 小时严禁新开仓（防止材料砸手里！）
         if (!didArb && !isFinal5h && curCop - keepCop >= 300) {
-          // 寻找新错价捡漏单：测试服期间只允许实盘买「100%继承的宝石(gem)」，绝不买带不走的图纸/普通装！
+          // 寻找新错价捡漏单：测试服期间只允许实盘买「100%继承到 S1 的宝石/皮肤/遗珍装备/刷宝戒指」，绝不买带不走的图纸/普通装！
           const devCand = arbList.find(a =>
             a.kind === "SNIPE_DEV" &&
-            (!isPreLaunch || a.exKind === "gem") &&
+            (!isPreLaunch || a.s1Inheritable) &&
             a.buyPrice > 0 &&
             a.buyPrice <= Math.min(maxBudget, curCop - keepCop) &&
             now - (runtime._arbCooldowns["dev:" + a.id] || 0) > 600000
