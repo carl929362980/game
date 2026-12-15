@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.8.2";
+const VER = "2.8.3";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -159,7 +159,8 @@ async function readPageSnapshot(page) {
     const returnSummaryTitle = returnSummaryOpen ? ((retEl.querySelector("#br-return-title")?.textContent || "").trim()) : "";
 
     const bodyTxt = (body && body.innerText) ? body.innerText.slice(0, 1200) : "";
-    const disconnected = /连接已断开|网络异常|正在维护|服务器维护|重新连接|session expired/i.test(bodyTxt);
+    const autoReconnecting = /正在自动重新连接|正在恢复服务器确认的进度/.test(bodyTxt);
+    const disconnected = !autoReconnecting && /连接已断开|网络异常|正在维护|服务器维护|session expired/i.test(bodyTxt);
 
     return {
       closed: false,
@@ -169,7 +170,7 @@ async function readPageSnapshot(page) {
       resultOpen, resultText, resultButtons,
       returnSummaryOpen, returnSummaryTitle,
       mapOpen, unlockedStages, lastNodeCleared, selectedDungeonId, selectedStageName, currentDiff, startBtnInfo,
-      fatigue, fatigueMax, energy, heroLvs, disconnected,
+      fatigue, fatigueMax, energy, heroLvs, disconnected, autoReconnecting,
     };
   });
 }
@@ -765,6 +766,21 @@ async function stepFSM(ctx) {
       runtime.alertLevel = "normal";
       runtime.status = "⏳ 等待在游戏窗口完成扫码登录…";
       return;
+    }
+
+    if (s.autoReconnecting) {
+      if (!runtime.reconnectingSince) runtime.reconnectingSince = Date.now();
+      const waitSec = Math.floor((Date.now() - runtime.reconnectingSince) / 1000);
+      if (waitSec < 25) {
+        runtime.fsm = "RECOVER";
+        runtime.status = `⏳ 游戏自带断线重连中（${waitSec}s / 25s，等待自动恢复）…`;
+        return;
+      }
+      runtime.reconnectingSince = 0;
+      await doRecover(ctx, "游戏自带重连超时 25s，执行刷新重连");
+      return;
+    } else {
+      runtime.reconnectingSince = 0;
     }
 
     if (s.disconnected) {
