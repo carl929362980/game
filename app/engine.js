@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.9.0";
+const VER = "2.9.1";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -165,6 +165,10 @@ async function readPageSnapshot(page) {
     const returnSummaryOpen = !!(retEl && isVis(retEl));
     const returnSummaryTitle = returnSummaryOpen ? ((retEl.querySelector("#br-return-title")?.textContent || "").trim()) : "";
 
+    // 背包容量不足警告弹窗（「了解风险，继续出征」/「先整理背包」）
+    const bagFullBtn = Array.from(document.querySelectorAll("button")).find(b => isVis(b) && !b.disabled && /^了解风险，继续出征$/.test((b.textContent || "").trim()));
+    const bagFullOpen = !!bagFullBtn;
+
     const bodyTxt = (body && body.innerText) ? body.innerText.slice(0, 1200) : "";
     const autoReconnecting = /正在自动重新连接|正在恢复服务器确认的进度/.test(bodyTxt);
     const disconnected = !autoReconnecting && /连接已断开|网络异常|正在维护|服务器维护|session expired/i.test(bodyTxt);
@@ -175,7 +179,7 @@ async function readPageSnapshot(page) {
       playing, room, inTown, inDungeon, mailUnread,
       captchaOpen, captchaStage,
       resultOpen, resultText, resultButtons,
-      returnSummaryOpen, returnSummaryTitle,
+      returnSummaryOpen, returnSummaryTitle, bagFullOpen,
       mapOpen, unlockedStages, lastNodeCleared, selectedDungeonId, selectedStageName, currentDiff, startBtnInfo,
       fatigue, fatigueMax, energy, heroLvs, heroHpPcts, disconnected, autoReconnecting,
     };
@@ -402,55 +406,82 @@ async function autoPrepareAndSalvage(ctx) {
       log(`🛠 全队 ${heroIds.length} 人自动整备完成（元素:${counts.元素} · 配装:${counts.配装} · 技能:${counts.技能} · 天赋:${counts.天赋}）`);
     }
 
-    if (cfg.autoSalvage) {
+    if (cfg.autoSalvage || ctx.runtime._forceSalvageNow) {
+      ctx.runtime._forceSalvageNow = false;
       await page.evaluate(() => {
-        const el = document.querySelector('.ws-tabs button[data-ws-go="gear"]');
+        const el = document.querySelector('.ws-tabs button[data-ws-go="gear"], .ws-tabs button[data-ws-go="bag"]');
         if (el) el.click();
       });
-      await page.waitForTimeout(450);
+      await page.waitForTimeout(550);
 
-      const bagInfo = await page.evaluate(() => {
-        const el = document.querySelector("span.ew-warehouse-count");
-        if (!el) return null;
-        const m = (el.textContent || "").match(/(\d+)\s*\/\s*(\d+)/);
-        return m ? { used: parseInt(m[1], 10), max: parseInt(m[2], 10) } : null;
+      let bagInfo = await page.evaluate(() => {
+        const el = document.querySelector("span.ew-warehouse-count, .bag-capacity, .warehouse-count");
+        if (el) {
+          const m = (el.textContent || "").match(/(\d+)\s*\/\s*(\d+)/);
+          if (m) return { used: parseInt(m[1], 10), max: parseInt(m[2], 10) };
+        }
+        return null;
       });
+      // 若在「装备」页未找到批量回收按钮，尝试切到「行囊」页
+      const hasMultiHere = await page.evaluate(() => !!document.querySelector("#multi-sale-toggle"));
+      if (!hasMultiHere) {
+        await page.evaluate(() => {
+          const el = document.querySelector('.ws-tabs button[data-ws-go="bag"]');
+          if (el) el.click();
+        });
+        await page.waitForTimeout(550);
+        if (!bagInfo) {
+          bagInfo = await page.evaluate(() => {
+            const el = document.querySelector("span.ew-warehouse-count, .bag-capacity, .warehouse-count");
+            if (el) {
+              const m = (el.textContent || "").match(/(\d+)\s*\/\s*(\d+)/);
+              if (m) return { used: parseInt(m[1], 10), max: parseInt(m[2], 10) };
+            }
+            return null;
+          });
+        }
+      }
 
-      const dynThreshold = bagInfo ? Math.min(cfg.salvageThreshold || 240, Math.max(15, Math.floor(bagInfo.max * 0.75))) : (cfg.salvageThreshold || 240);
-      if (bagInfo && bagInfo.used >= dynThreshold) {
-        log(`🧹 背包已达 ${bagInfo.used}/${bagInfo.max}（≥${dynThreshold}），自动批量回收未穿戴白/绿垃圾装…`);
+      const dynThreshold = bagInfo ? Math.min(cfg.salvageThreshold || 240, Math.max(15, Math.floor(bagInfo.max * 0.72))) : 0;
+      const shouldSalvage = !bagInfo || bagInfo.used >= dynThreshold;
+      const includeBlue = !!(bagInfo && bagInfo.max > 0 && bagInfo.used >= Math.floor(bagInfo.max * 0.85));
+      if (shouldSalvage) {
+        log(`🧹 背包清理（${bagInfo ? `${bagInfo.used}/${bagInfo.max}` : "强制整理"}），自动批量回收未穿戴${includeBlue ? "白/绿/蓝" : "白/绿"}装…`);
         const enteredMulti = await page.evaluate(() => {
           const b = document.querySelector("#multi-sale-toggle");
           if (b && b.getAttribute("aria-pressed") !== "true") { b.click(); return true; }
           return !!(b && b.getAttribute("aria-pressed") === "true");
         });
         if (enteredMulti) {
-          await page.waitForTimeout(400);
-          const pickedCount = await page.evaluate(() => {
-            const items = Array.from(document.querySelectorAll("button.bag-item.ws-rarity-item"));
+          await page.waitForTimeout(450);
+          const pickedCount = await page.evaluate((withBlue) => {
+            const items = Array.from(document.querySelectorAll("button.bag-item.ws-rarity-item, button.bag-item"));
             let cnt = 0;
             for (const it of items) {
               const rar = it.getAttribute("data-rarity") || "";
-              const equipped = it.classList.contains("ws-item-equipped");
+              const equipped = it.classList.contains("ws-item-equipped") || /已装备/.test(it.textContent || "");
               const locked = it.getAttribute("data-item-locked") === "true";
-              if ((rar === "common" || rar === "fine") && !equipped && !locked) {
+              const okRar = rar === "common" || rar === "fine" || (withBlue && rar === "rare");
+              if (okRar && !equipped && !locked) {
                 if (it.getAttribute("data-equipment-selected") !== "true") it.click();
                 cnt++;
               }
             }
             return cnt;
-          });
-          await page.waitForTimeout(400);
+          }, includeBlue);
+          await page.waitForTimeout(450);
           if (pickedCount > 0) {
             const soldText = await page.evaluate(() => {
               const btns = Array.from(document.querySelectorAll("#multi-sale button, section#multi-sale button, button"));
-              const okBtn = btns.find(b => !b.disabled && /^回收\s*·\s*\d+/.test((b.textContent || "").trim()));
+              const okBtn = btns.find(b => !b.disabled && /^回收\s*·\s*\d+|^批量回收/.test((b.textContent || "").trim()));
               if (okBtn) { okBtn.click(); return (okBtn.textContent || "").trim(); }
               return "";
             });
             if (soldText) {
-              log(`💰 自动回收 ${pickedCount} 件白/绿装成功（${soldText}）`);
-              await page.waitForTimeout(500);
+              await page.waitForTimeout(400);
+              await dismissConfirmPopup(true);
+              log(`💰 自动回收 ${pickedCount} 件未穿戴装成功（${soldText}）`);
+              await page.waitForTimeout(550);
             }
           }
           await page.evaluate(() => {
@@ -934,6 +965,31 @@ async function stepFSM(ctx) {
       return;
     }
 
+    // ②-C 「背包容量不足」警告弹窗 → 优先点「先整理背包」立刻自动回收；若 90 秒内已清理仍满，则点「了解风险，继续出征」绝不卡死！
+    if (s.bagFullOpen) {
+      if (now - (runtime._lastBagFullSalvageAt || 0) > 90000) {
+        runtime._lastBagFullSalvageAt = now;
+        runtime._forceSalvageNow = true;
+        runtime.wantManualPrepare = true;
+        log("🧹 检测到「背包容量不足」弹窗，先点「先整理背包」自动清理白/绿/蓝垃圾装！");
+        await page.evaluate(() => {
+          const btn = Array.from(document.querySelectorAll("button")).find(b => !b.disabled && /^先整理背包$/.test((b.textContent || "").trim()));
+          if (btn) btn.click();
+        });
+        await page.waitForTimeout(700);
+        await autoPrepareAndSalvage(ctx);
+      } else {
+        log("⚠ 背包清理后仍有满格提示，自动点击「了解风险，继续出征」（溢出品暂存邮箱 100 格）");
+        await page.evaluate(() => {
+          const btn = Array.from(document.querySelectorAll("button")).find(b => !b.disabled && /^了解风险，继续出征$/.test((b.textContent || "").trim()));
+          if (btn) btn.click();
+        });
+        runtime.enteringUntil = now + 6000;
+      }
+      runtime.lastClickAt = now;
+      return;
+    }
+
     // ③ 副本战斗中
     if (s.inDungeon) {
       runtime.fsm = "IN_DUNGEON";
@@ -1075,48 +1131,46 @@ async function stepFSM(ctx) {
       }
 
       if (cfg.mode === "push" && s.unlockedStages.length > 0) {
-        // v2.8.2 跨章自动推进：从高到低实测点选「世界大地图」各区域，以 #atlas-chapter 按钮真正可用为准，避免误点未解锁的 capital！
+        // v2.9.1 跨章自动推进：显式排除 capital（主城/第1章枢纽），从高到低实测点选真正的更高章节（第2~10章），以 #atlas-chapter 可点且标题改变为准！
         if (s.lastNodeCleared && now - (runtime._lastChapterCheckAt || 0) > 120000) {
           runtime._lastChapterCheckAt = now;
           const moved = await page.evaluate(async () => {
+            const curTitle = (document.querySelector("#map-title")?.textContent || "").trim();
             const backBtn = document.querySelector("#chapter-world-back");
             if (!backBtn || backBtn.disabled) return null;
             backBtn.click();
             await new Promise(r => setTimeout(r, 600));
             const atlas = document.querySelector("#world-atlas-modal:not([hidden])");
             if (!atlas) return null;
-            const regions = Array.from(atlas.querySelectorAll("[data-region]")).filter(el => {
+            const allRegs = Array.from(atlas.querySelectorAll("[data-region]")).filter(el => {
               const r = el.getBoundingClientRect();
-              return r.width > 0 && r.height > 0 && !el.disabled;
+              const id = (el.getAttribute("data-region") || "").toLowerCase();
+              return r.width > 0 && r.height > 0 && !el.disabled && id !== "capital" && id !== "homeward" && id !== "wuchuan";
             });
-            if (regions.length <= 1) return { switched: false };
-            const cur = regions.find(el => /active|selected|current/i.test(el.className || "") || el.getAttribute("aria-pressed") === "true" || el.getAttribute("aria-current") === "true");
-            const curIdx = cur ? regions.indexOf(cur) : 0;
-            // 从高章节往低章节逐个点击测试，找到第一个「高于当前章且 #atlas-chapter 按钮可点」的已解锁章节！
-            for (let i = regions.length - 1; i > curIdx; i--) {
-              const reg = regions[i];
+            const regIds = allRegs.map(el => el.getAttribute("data-region") || "");
+            const cur = allRegs.find(el => /active|selected|current/i.test(el.className || "") || el.getAttribute("aria-pressed") === "true" || el.getAttribute("aria-current") === "true");
+            const curIdx = cur ? allRegs.indexOf(cur) : -1;
+            for (let i = allRegs.length - 1; i > curIdx; i--) {
+              const reg = allRegs[i];
               reg.click();
               await new Promise(r => setTimeout(r, 250));
               const enterBtn = atlas.querySelector("#atlas-chapter");
               const bt = (enterBtn && enterBtn.textContent || "").trim();
-              if (enterBtn && !enterBtn.disabled && !/未解锁|锁定|lock/i.test(bt)) {
+              const panelTitle = (atlas.querySelector("h2, h3, .atlas-title, .region-name")?.textContent || "").trim();
+              if (enterBtn && !enterBtn.disabled && !/未解锁|锁定|lock/i.test(bt) && (!curTitle || !panelTitle || !curTitle.includes(panelTitle))) {
                 const nm = reg.getAttribute("data-region") || (reg.textContent || "").trim();
                 enterBtn.click();
                 await new Promise(r => setTimeout(r, 500));
-                return { switched: true, region: nm };
+                return { switched: true, region: nm, all: regIds };
               }
             }
-            // 未解锁更高章节时恢复选回当前章再关闭
-            if (cur) { cur.click(); await new Promise(r => setTimeout(r, 200)); }
-            const enterBtn = atlas.querySelector("#atlas-chapter");
             const closeBtn = atlas.querySelector("button.close-modal, [aria-label*='关闭']");
-            if (enterBtn && !enterBtn.disabled) enterBtn.click();
-            else if (closeBtn) closeBtn.click();
-            return { switched: false };
+            if (closeBtn) closeBtn.click();
+            return { switched: false, all: regIds };
           });
           if (moved && moved.switched) {
             runtime.lastClickAt = now;
-            log(`🗺 当前章节已全部通关！自动通过「世界大地图」跨入新章节「${moved.region}」继续开荒！`);
+            log(`🗺 当前章节已全部通关！自动通过「世界大地图」跨入新章节「${moved.region}」继续开荒！（区域表: ${(moved.all || []).join(",")}）`);
             return;
           }
         }
