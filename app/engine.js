@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.6.2";
+const VER = "2.7.0";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -103,16 +103,22 @@ async function readPageSnapshot(page) {
     let selectedStageName = "";
     let currentDiff = "";
     let startBtnInfo = null;
+    let lastNodeCleared = false;
 
     if (mapOpen) {
       const nodes = Array.from(document.querySelectorAll("#map-cards button.regional-node"));
       for (const n of nodes) {
         const id = n.getAttribute("data-dungeon") || "";
-        const name = (n.getAttribute("aria-label") || n.textContent || "").replace(/·.*$/, "").trim();
+        const rawTxt = (n.getAttribute("aria-label") || n.textContent || "");
+        const name = rawTxt.replace(/·.*$/, "").trim();
         const unlocked = n.classList.contains("unlocked") && !n.disabled;
         const selected = n.classList.contains("selected") || n.getAttribute("aria-pressed") === "true";
-        if (unlocked && id) unlockedStages.push({ id, name, selected });
+        const cleared = n.classList.contains("cleared") || n.classList.contains("completed") || /✓|已通关/.test(rawTxt);
+        if (unlocked && id) unlockedStages.push({ id, name, selected, cleared });
         if (selected) { selectedDungeonId = id; selectedStageName = name; }
+      }
+      if (nodes.length > 0 && unlockedStages.length === nodes.length) {
+        lastNodeCleared = !!unlockedStages[unlockedStages.length - 1].cleared;
       }
       const diffSel = document.querySelector('#v457-preparation select[data-v457-difficulty="true"]');
       if (diffSel) currentDiff = diffSel.value || "";
@@ -135,7 +141,7 @@ async function readPageSnapshot(page) {
     }
 
     const heroLvs = [];
-    const hudNodes = document.querySelectorAll("#game-root .party-member, #game-root [data-hero-slot], #game-root .hero-card, #game-root .unit-badge");
+    const hudNodes = document.querySelectorAll(".player-card, #party-vitals .party-health, #game-root .party-member, #game-root [data-hero-slot]");
     for (const h of hudNodes) {
       if (!isVis(h)) continue;
       const m = (h.textContent || "").match(/Lv\.?\s*(\d+)/i);
@@ -157,7 +163,7 @@ async function readPageSnapshot(page) {
       captchaOpen, captchaStage,
       resultOpen, resultText, resultButtons,
       returnSummaryOpen, returnSummaryTitle,
-      mapOpen, unlockedStages, selectedDungeonId, selectedStageName, currentDiff, startBtnInfo,
+      mapOpen, unlockedStages, lastNodeCleared, selectedDungeonId, selectedStageName, currentDiff, startBtnInfo,
       fatigue, fatigueMax, energy, heroLvs, disconnected,
     };
   });
@@ -318,16 +324,20 @@ async function autoPrepareAndSalvage(ctx) {
           if (did) counts[t.label]++;
           await page.waitForTimeout(240);
 
-          // 天赋兜底：若点了「一键天赋」后仍有未分配天赋点(#career-point-count > 0)，自动点第一个可学的天赋节点（顺手完成「修习天赋 0.1金」！）
+          // 天赋兜底：若点了「一键天赋」后仍有未分配天赋点(#career-point-count > 0)，循环把可学天赋节点点满（顺手完成「修习天赋 0.1金」！）
           if (t.go === "career") {
-            const learned = await page.evaluate(() => {
-              const pt = parseInt((document.querySelector("#career-point-count")?.textContent || "0").trim(), 10) || 0;
-              if (pt <= 0) return false;
-              const nodeBtn = document.querySelector("#career-talents .career-node-actions button[data-career-learn]:not(:disabled)");
-              if (nodeBtn) { nodeBtn.click(); return true; }
-              return false;
-            });
-            if (learned) { counts.天赋++; await page.waitForTimeout(250); }
+            for (let k = 0; k < 5; k++) {
+              const learned = await page.evaluate(() => {
+                const pt = parseInt((document.querySelector("#career-point-count")?.textContent || "0").trim(), 10) || 0;
+                if (pt <= 0) return false;
+                const nodeBtn = document.querySelector("#career-talents .career-node-actions button[data-career-learn]:not(:disabled)");
+                if (nodeBtn) { nodeBtn.click(); return true; }
+                return false;
+              });
+              if (!learned) break;
+              counts.天赋++;
+              await page.waitForTimeout(250);
+            }
           }
         }
       }
@@ -348,8 +358,9 @@ async function autoPrepareAndSalvage(ctx) {
         return m ? { used: parseInt(m[1], 10), max: parseInt(m[2], 10) } : null;
       });
 
-      if (bagInfo && bagInfo.used >= cfg.salvageThreshold) {
-        log(`🧹 背包已达 ${bagInfo.used}/${bagInfo.max}（≥${cfg.salvageThreshold}），自动批量回收未穿戴白/绿垃圾装…`);
+      const dynThreshold = bagInfo ? Math.min(cfg.salvageThreshold || 240, Math.max(15, Math.floor(bagInfo.max * 0.75))) : (cfg.salvageThreshold || 240);
+      if (bagInfo && bagInfo.used >= dynThreshold) {
+        log(`🧹 背包已达 ${bagInfo.used}/${bagInfo.max}（≥${dynThreshold}），自动批量回收未穿戴白/绿垃圾装…`);
         const enteredMulti = await page.evaluate(() => {
           const b = document.querySelector("#multi-sale-toggle");
           if (b && b.getAttribute("aria-pressed") !== "true") { b.click(); return true; }
@@ -693,7 +704,8 @@ async function stepFSM(ctx) {
         } else {
           runtime.winCount++;
           const needFat = cfg.difficulty === "hard" ? 25 : cfg.minFatigue;
-          const targetAction = (s.fatigue !== null && s.fatigue < needFat)
+          const duePrep = (cfg.autoPrepare || cfg.autoSalvage) && (runtime.runCount - (runtime.lastPrepareRun || 0) >= Math.max(1, cfg.prepareEveryRuns || 3));
+          const targetAction = ((s.fatigue !== null && s.fatigue < needFat) || duePrep)
             ? "town"
             : (cfg.mode === "push" ? "next" : "retry");
           const clicked = await clickResultButton(ctx, s.resultButtons, targetAction);
@@ -855,6 +867,44 @@ async function stepFSM(ctx) {
       }
 
       if (cfg.mode === "push" && s.unlockedStages.length > 0) {
+        // v2.7.0 跨章自动推进：若当前章节最后一关已通关，打开「世界大地图」检查是否已解锁更高章节并自动切入！
+        if (s.lastNodeCleared && now - (runtime._lastChapterCheckAt || 0) > 120000) {
+          runtime._lastChapterCheckAt = now;
+          const moved = await page.evaluate(async () => {
+            const backBtn = document.querySelector("#chapter-world-back");
+            if (!backBtn || backBtn.disabled) return null;
+            backBtn.click();
+            await new Promise(r => setTimeout(r, 600));
+            const atlas = document.querySelector("#world-atlas-modal:not([hidden])");
+            if (!atlas) return null;
+            const regions = Array.from(atlas.querySelectorAll("[data-region]")).filter(el => {
+              const cls = el.className || "";
+              return !el.disabled && !/locked|disabled/i.test(cls) && el.getAttribute("aria-disabled") !== "true";
+            });
+            if (regions.length <= 1) return { switched: false };
+            const cur = regions.find(el => /active|selected|current/i.test(el.className || "") || el.getAttribute("aria-pressed") === "true" || el.getAttribute("aria-current") === "true");
+            const highest = regions[regions.length - 1];
+            const enterBtn = atlas.querySelector("#atlas-chapter");
+            if (highest && highest !== cur) {
+              highest.click();
+              await new Promise(r => setTimeout(r, 400));
+              if (enterBtn && !enterBtn.disabled) {
+                enterBtn.click();
+                return { switched: true, region: highest.getAttribute("data-region") || highest.textContent.trim() };
+              }
+            }
+            // 未解锁新章节时点回当前章或关闭大地图，避免停留在世界地图弹窗
+            const closeBtn = atlas.querySelector("button.close-modal, [aria-label*='关闭']");
+            if (enterBtn && !enterBtn.disabled) enterBtn.click();
+            else if (closeBtn) closeBtn.click();
+            return { switched: false };
+          });
+          if (moved && moved.switched) {
+            runtime.lastClickAt = now;
+            log(`🗺 当前章节已全部通关！自动通过「世界大地图」跨入新章节「${moved.region}」继续开荒！`);
+            return;
+          }
+        }
         // v2.6.2: 自动解禁暂避关卡（稳刷赢满 3 局或过去 30 分钟后重新尝试冲关，不再永久卡在低级图！）
         for (const [fid, info] of Object.entries(runtime.failedStages || {})) {
           const elapsed = info && info.failAtMs ? (now - info.failAtMs) : Infinity;
@@ -1524,9 +1574,14 @@ async function pollMarketData(ctx) {
         ? "⏳ 距 S1 开服不足 5 小时：已停止经商新开仓，仅清仓变现囤「电路能量」防砸手！"
         : (isPreLaunch ? "🛡 测试服保值期：错价实盘仅买可继承「宝石」，12/17 15:00 起自动停买清仓" : "🚀 S1 正式服：全品类经商与错价捡漏已全面开放");
 
-      // v2.5 实盘自动吃盘口套利 + 错价捡漏（严格单笔预算上限 + didArb 互斥防同秒重卖！）
+      // v2.7.0 交易窗口防冲突门禁：有体力推图/整备/选关期间绝不抢弹窗，仅在城镇空闲/经商模式/最后5小时清仓时执行 DOM 交易！
+      const needFatNow = cfg.difficulty === "hard" ? Math.max(25, cfg.minFatigue) : cfg.minFatigue;
+      const inDungeonPush = runtime.running && runtime.snap && (runtime.snap.fatigue === null || runtime.snap.fatigue >= needFatNow);
+      const canDomTrade = !!(runtime.snap && runtime.snap.inTown && !runtime.snap.mapOpen && !runtime.snap.captchaOpen && !runtime._tickBusy && now >= (runtime.enteringUntil || 0) && runtime.fsm !== "ENTERING" && runtime.fsm !== "PREPARE" && runtime.fsm !== "PREFLIGHT");
+
+      // v2.5 实盘自动吃盘口套利 + 错价捡漏（严格单笔预算上限 + didArb 互斥防同秒重卖 + 有体力推图时不抢窗！）
       let didArb = false;
-      if (merchantActive && cfg.autoArbLive && runtime.snap && runtime.snap.inTown && !runtime.snap.captchaOpen && now - (runtime._lastArbAt || 0) > 45000) {
+      if (merchantActive && cfg.autoArbLive && canDomTrade && (!inDungeonPush || isFinal5h) && now - (runtime._lastArbAt || 0) > 45000) {
         if (!runtime._arbCooldowns) runtime._arbCooldowns = {};
         if (!runtime._arbPositions) runtime._arbPositions = {};
         const maxBudget = Math.max(200, Number(cfg.arbMaxCopper ?? 1500));
@@ -1612,7 +1667,7 @@ async function pollMarketData(ctx) {
       }
 
       // v2.5.1 自动 S1 保值引擎：最后 5 小时把保留铜钱自动降为 0，全力把所有铜钱与非继承材料全部清仓换成「电路能量」带进 S1！
-      if (!didArb && merchantActive && (cfg.autoConvertEnergy || isFinal5h) && runtime.snap && runtime.snap.inTown && !runtime.snap.captchaOpen && now - (runtime._lastConvertAt || 0) > 25000) {
+      if (!didArb && merchantActive && (cfg.autoConvertEnergy || isFinal5h) && canDomTrade && (!inDungeonPush || isFinal5h) && now - (runtime._lastConvertAt || 0) > 25000) {
         const keepCopper = isFinal5h ? 0 : Math.max(0, Number(cfg.convertKeepCopper ?? 1000));
         const maxEnPrice = Math.max(100, Number(cfg.convertMaxEnPrice ?? 2500));
         const curCopper = Number(runtime.marketData.copper || 0);
