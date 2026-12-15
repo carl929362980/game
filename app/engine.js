@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.6.1";
+const VER = "2.6.2";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -680,8 +680,8 @@ async function stepFSM(ctx) {
             log("⚠ 困难本翻车！已自动降级为【普通难度】防烧整备包", "WARN");
           } else if (runtime.activeDungeonId) {
             const avgLv = s.heroLvs.length ? Math.round(s.heroLvs.reduce((a, b) => a + b, 0) / s.heroLvs.length) : 0;
-            runtime.failedStages[runtime.activeDungeonId] = { at: nowStr(), avgLv, name: runtime.activeStageName };
-            log(`⚠ 关卡「${runtime.activeStageName || runtime.activeDungeonId}」挑战失败！已标记暂不可冲，回城自动退回上一关稳刷升级`, "WARN");
+            runtime.failedStages[runtime.activeDungeonId] = { at: nowStr(), failAtMs: now, winCountAtFail: runtime.winCount, avgLv, name: runtime.activeStageName };
+            log(`⚠ 关卡「${runtime.activeStageName || runtime.activeDungeonId}」挑战失败！暂避 3 局/30分钟，回城退回上一关稳刷升级`, "WARN");
           }
           const clicked = await clickResultButton(ctx, s.resultButtons, "town");
           if (clicked) {
@@ -739,8 +739,8 @@ async function stepFSM(ctx) {
               saveConfig();
               log("⚠ 困难本汇总判定失败，自动降级为普通难度", "WARN");
             } else if (runtime.activeDungeonId) {
-              runtime.failedStages[runtime.activeDungeonId] = { at: nowStr(), name: runtime.activeStageName };
-              log(`⚠ 「${runtime.activeStageName || runtime.activeDungeonId}」挑战失败，已标记暂避并退回上一关稳刷`, "WARN");
+              runtime.failedStages[runtime.activeDungeonId] = { at: nowStr(), failAtMs: now, winCountAtFail: runtime.winCount, name: runtime.activeStageName };
+              log(`⚠ 「${runtime.activeStageName || runtime.activeDungeonId}」挑战失败，暂避 3 局/30分钟并退回上一关稳刷`, "WARN");
             }
           } else {
             runtime.winCount++;
@@ -855,6 +855,15 @@ async function stepFSM(ctx) {
       }
 
       if (cfg.mode === "push" && s.unlockedStages.length > 0) {
+        // v2.6.2: 自动解禁暂避关卡（稳刷赢满 3 局或过去 30 分钟后重新尝试冲关，不再永久卡在低级图！）
+        for (const [fid, info] of Object.entries(runtime.failedStages || {})) {
+          const elapsed = info && info.failAtMs ? (now - info.failAtMs) : Infinity;
+          const winsSince = info && Number.isFinite(info.winCountAtFail) ? (runtime.winCount - info.winCountAtFail) : 99;
+          if (winsSince >= 3 || elapsed >= 30 * 60 * 1000) {
+            delete runtime.failedStages[fid];
+            log(`🔄 稳刷升级/冷却完成，重新解禁冲关「${(info && info.name) || ("#" + fid)}」(#${fid})！`);
+          }
+        }
         let target = null;
         for (let i = s.unlockedStages.length - 1; i >= 0; i--) {
           const st = s.unlockedStages[i];
