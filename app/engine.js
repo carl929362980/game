@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.7.0";
+const VER = "2.7.1";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -141,11 +141,16 @@ async function readPageSnapshot(page) {
     }
 
     const heroLvs = [];
-    const hudNodes = document.querySelectorAll(".player-card, #party-vitals .party-health, #game-root .party-member, #game-root [data-hero-slot]");
+    const hudNodes = document.querySelectorAll(".player-card, #party-vitals .party-health");
     for (const h of hudNodes) {
       if (!isVis(h)) continue;
-      const m = (h.textContent || "").match(/Lv\.?\s*(\d+)/i);
-      if (m) heroLvs.push(parseInt(m[1], 10));
+      const lvEl = h.querySelector(".level, .lv, .hero-lv, [class*='level'], [class*='lv']");
+      const src = lvEl ? (lvEl.textContent || "") : (h.innerText || "");
+      const m = src.match(/Lv\.?\s*(\d{1,2})(?!\d)/i);
+      if (m) {
+        const v = parseInt(m[1], 10);
+        if (v >= 1 && v <= 99) heroLvs.push(v);
+      }
     }
 
     // 城镇回城汇总弹窗 (.br-return-overlay：「胜利/失败 · 本次出征汇总」)
