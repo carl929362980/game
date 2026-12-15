@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.9.3";
+const VER = "2.9.4";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -659,29 +659,30 @@ async function autoClaimMail(ctx) {
     if (!opened) return false;
     await page.waitForTimeout(900);
 
-    // v2.8.4: 邮箱「一键领取」([data-mail-claim-page]) 每次只领当前页，且领完会弹 .ew-mail-result 弹窗！循环领完所有页！
+    // v2.9.4: 只有真正弹出 .ew-mail-result 领取结果弹窗才计为有效领取并继续翻页，避免空邮箱空转 8 次！
     let pagesClaimed = 0;
     for (let p = 0; p < 8; p++) {
       const clicked = await page.evaluate(() => {
         const btn = document.querySelector(".ew-mail [data-mail-claim-page]:not(:disabled)")
-          || Array.from(document.querySelectorAll(".ew-mail button, button")).find(b => /一键领取/.test((b.textContent || "").trim()) && !b.disabled);
-        if (btn) { btn.click(); return true; }
+          || Array.from(document.querySelectorAll(".ew-mail button")).find(b => /一键领取/.test((b.textContent || "").trim()) && !b.disabled);
+        if (btn && btn.getAttribute("aria-disabled") !== "true" && !btn.classList.contains("disabled")) {
+          btn.click();
+          return true;
+        }
         return false;
       });
       if (!clicked) break;
-      pagesClaimed++;
-      await page.waitForTimeout(1100);
-      // 关掉「领取结果」弹窗 (.ew-mail-result / .ew-mail-dialog-card)
-      await page.evaluate(() => {
+      await page.waitForTimeout(1000);
+      // 检查是否弹出「领取结果」弹窗 (.ew-mail-result / .ew-mail-dialog-card)，有则关闭并继续下一页，无则直接结束！
+      const hadResult = await page.evaluate(() => {
         const resBtns = Array.from(document.querySelectorAll(".ew-mail-result button, .ew-mail-dialog-card button"));
-        for (const b of resBtns) {
-          if (!b.disabled && /确定|确认|关闭|知道了|OK/i.test((b.textContent || "").trim())) {
-            b.click();
-            return;
-          }
-        }
-        if (resBtns[0] && !resBtns[0].disabled) resBtns[0].click();
+        if (!resBtns.length) return false;
+        const ok = resBtns.find(b => !b.disabled && /确定|确认|关闭|知道了|OK/i.test((b.textContent || "").trim())) || resBtns[0];
+        if (ok && !ok.disabled) ok.click();
+        return true;
       });
+      if (!hadResult) break;
+      pagesClaimed++;
       await page.waitForTimeout(550);
     }
     if (pagesClaimed > 0) {
@@ -1983,13 +1984,13 @@ async function pollMarketData(ctx) {
             !protectRe.test(it.id) &&
             !protectRe.test(it.name || "") &&
             !arbHeld[it.id] &&
-            it.unitPrice >= 25 &&
-            it.estVal >= 150 &&
+            it.unitPrice >= 1 &&
+            it.estVal >= 80 &&
             now - (runtime._matCooldowns[it.id] || 0) > 600000
           );
           if (sellCand) {
             runtime._lastConvertAt = now;
-            const sellQty = Math.min(sellCand.qty, 25);
+            const sellQty = Math.min(sellCand.qty, 50);
             log(`💎 [S1保值] 自动卖出带不走的材料：${sellCand.name} ×${sellQty}/${sellCand.qty}（单价 ${sellCand.unitPrice} 铜）`);
             const ok = await executeResourceTradeDOM(ctx, sellCand.id, sellCand.name, "sell", sellQty);
             if (ok) {
