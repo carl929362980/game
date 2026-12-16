@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.9.7";
+const VER = "2.9.8";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -169,6 +169,10 @@ async function readPageSnapshot(page) {
     const bagFullBtn = Array.from(document.querySelectorAll("button")).find(b => isVis(b) && !b.disabled && /^了解风险，继续出征$/.test((b.textContent || "").trim()));
     const bagFullOpen = !!bagFullBtn;
 
+    // 电路能量不足警告弹窗（「直接购买」/「手动 + 队友 AI 继续出征」）
+    const energyLowBtn = Array.from(document.querySelectorAll("button")).find(b => isVis(b) && /^手动\s*\+\s*队友\s*AI\s*继续出征$|^直接购买$/.test((b.textContent || "").trim()));
+    const energyLowOpen = !!energyLowBtn && /电路能量不足/.test((document.body && document.body.innerText) || "");
+
     const bodyTxt = (body && body.innerText) ? body.innerText.slice(0, 1200) : "";
     const autoReconnecting = /正在自动重新连接|正在恢复服务器确认的进度/.test(bodyTxt);
     const disconnected = !autoReconnecting && /连接已断开|网络异常|正在维护|服务器维护|session expired/i.test(bodyTxt);
@@ -179,7 +183,7 @@ async function readPageSnapshot(page) {
       playing, room, inTown, inDungeon, mailUnread,
       captchaOpen, captchaStage,
       resultOpen, resultText, resultButtons,
-      returnSummaryOpen, returnSummaryTitle, bagFullOpen,
+      returnSummaryOpen, returnSummaryTitle, bagFullOpen, energyLowOpen,
       mapOpen, unlockedStages, lastNodeCleared, selectedDungeonId, selectedStageName, currentDiff, startBtnInfo,
       fatigue, fatigueMax, energy, heroLvs, heroHpPcts, disconnected, autoReconnecting,
     };
@@ -1048,6 +1052,40 @@ async function stepFSM(ctx) {
         runtime.enteringUntil = now + 6000;
       }
       runtime.lastClickAt = now;
+      return;
+    }
+
+    // ②-D 「电路能量不足」弹窗 → 有铜钱优先点「直接购买」补能量（全队满电路自动战斗+S1继承！），买不了再点「手动 + 队友 AI 继续出征」绝不卡死！
+    if (s.energyLowOpen) {
+      if (now - runtime.lastClickAt >= 1500) {
+        runtime.lastClickAt = now;
+        const res = await page.evaluate(() => {
+          const btns = Array.from(document.querySelectorAll("button")).filter(b => !b.hidden && window.getComputedStyle(b).display !== "none");
+          const buyBtn = btns.find(b => !b.disabled && /^直接购买$/.test((b.textContent || "").trim()));
+          if (buyBtn) {
+            buyBtn.click();
+            return "buy";
+          }
+          const aiBtn = btns.find(b => !b.disabled && /^手动\s*\+\s*队友\s*AI\s*继续出征$/.test((b.textContent || "").trim()));
+          if (aiBtn) {
+            aiBtn.click();
+            return "ai";
+          }
+          return "";
+        });
+        if (res === "buy") {
+          await page.waitForTimeout(500);
+          // 若点「直接购买」后有二次确认框，自动点确认
+          await page.evaluate(() => {
+            const c = Array.from(document.querySelectorAll("button")).find(b => !b.disabled && /^确认购买$|^确认交易$|^确认操作$|^确认$/.test((b.textContent || "").trim()));
+            if (c) c.click();
+          });
+          log("⚡ 检测到「电路能量不足」弹窗，已自动点击「直接购买」用铜钱补满电路能量！");
+        } else if (res === "ai") {
+          runtime.enteringUntil = now + 6000;
+          log("⚡ 检测到「电路能量不足」且铜钱不足，自动点击「手动 + 队友 AI 继续出征」不卡死！");
+        }
+      }
       return;
     }
 
