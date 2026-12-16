@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.9.8";
+const VER = "2.9.9";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -479,79 +479,80 @@ async function autoPrepareAndSalvage(ctx) {
         });
         if (enteredMulti) {
           await page.waitForTimeout(450);
-          // 优先点选「全部」分类并尽量隐藏已装备，避免单页只显示部分
+          // 先确保「全部」分类与「全部角色」选中
           await page.evaluate(() => {
             const allBtn = Array.from(document.querySelectorAll("#bag-filters button")).find(b => /^全部$/.test((b.textContent || "").trim()));
             if (allBtn && !allBtn.disabled) allBtn.click();
+            const hf = document.querySelector("#bag-hero-filter");
+            if (hf && hf.value !== "all") { hf.value = "all"; hf.dispatchEvent(new Event("change", { bubbles: true })); }
           });
           await page.waitForTimeout(350);
 
-          for (let batch = 0; batch < 4; batch++) {
-            const pickedCount = await page.evaluate(({ withBlue, withEpic }) => {
-              const items = Array.from(document.querySelectorAll("#bag-items button.bag-item, button.bag-item.ws-rarity-item"));
-              let cnt = 0, epicKept = 0;
-              for (const it of items) {
-                if (it.disabled || it.hidden) continue;
-                const rar = it.getAttribute("data-rarity") || "";
-                const txt = it.textContent || "";
-                const equipped = it.classList.contains("ws-item-equipped") || /已装备/.test(txt);
-                const locked = it.getAttribute("data-item-locked") === "true";
-                const bound = it.getAttribute("data-bound") === "true" || it.classList.contains("is-bound") || /绑定|自用/.test(txt);
-                if (equipped || locked || bound) continue;
-                let okRar = rar === "common" || rar === "fine" || (withBlue && rar === "rare");
-                if (!okRar && withEpic && rar === "epic") {
-                  if (epicKept < 15) { epicKept++; continue; }
-                  okRar = true;
-                }
-                if (okRar) {
-                  if (it.getAttribute("data-equipment-selected") !== "true" && !it.classList.contains("selected") && it.getAttribute("aria-pressed") !== "true") {
-                    it.click();
-                  }
-                  cnt++;
-                }
-              }
-              return cnt;
-            }, { withBlue: includeBlue, withEpic: needEpic });
-            await page.waitForTimeout(450);
-            if (pickedCount <= 0) break;
+          // v2.9.9 终极官方流程：按品质筛选 #bag-quality (普通/精良/稀有) → 点 #multi-sale-all (跨全部页一键全选可回收装，自动跳过已装备/锁定/绑定！) → 点右侧「回收 · N 铜钱」→ 点二次确认！
+          const rarities = includeBlue ? ["common", "fine", "rare"] : ["common", "fine"];
+          const rarLabel = { common: "白装", fine: "绿装", rare: "蓝装" };
+          let totalBatches = 0;
+          for (const rar of rarities) {
+            await dismissConfirmPopup(false);
+            const setOk = await page.evaluate((val) => {
+              const sel = document.querySelector("#bag-quality");
+              if (!sel) return false;
+              sel.value = val;
+              sel.dispatchEvent(new Event("change", { bubbles: true }));
+              return true;
+            }, rar);
+            if (!setOk) break;
+            await page.waitForTimeout(400);
 
-            // 严格优先找多选区的批量回收按钮（避开右侧单件详情里的「回收 · 1 铜钱」！）
-            const saleRes = await page.evaluate(() => {
-              const multiRoot = document.querySelector("#multi-sale, section#multi-sale, .multi-sale-bar, .ew-multi-sale");
-              const multiBtns = multiRoot ? Array.from(multiRoot.querySelectorAll("button")).filter(b => !b.disabled && !b.hidden) : [];
-              const multiPick = multiBtns.find(b => /回收|出售|确认/.test((b.textContent || "").trim()) && !/取消|关闭|退出/.test((b.textContent || "").trim()));
-              if (multiPick) {
-                multiPick.click();
-                return { clicked: (multiPick.textContent || "").trim(), fromMulti: true, btns: multiBtns.map(b => (b.textContent || "").trim()) };
-              }
-              // 兜底：找全页非 #bag-detail 区域内的批量回收按钮（排除「回收 · 1 铜钱」这种单件按钮）
-              const allBtns = Array.from(document.querySelectorAll("button")).filter(b => !b.disabled && !b.hidden && !b.closest("#bag-detail"));
-              const fb = allBtns.find(b => /批量回收|一键回收|确认回收|回收\s*\(\d+\)|回收\s*\d+\s*件|回收\s*·\s*\d{2,}/.test((b.textContent || "").trim()));
-              if (fb) {
-                fb.click();
-                return { clicked: (fb.textContent || "").trim(), fromMulti: false, btns: [] };
-              }
-              return { clicked: "", fromMulti: false, btns: multiBtns.map(b => (b.textContent || "").trim()) };
+            // 点击 #multi-sale-all（选择当前筛选全部页的可回收装备）
+            const selInfo = await page.evaluate(() => {
+              const btn = document.querySelector("#multi-sale-all");
+              if (!btn || btn.disabled) return { clicked: false, summary: "" };
+              btn.click();
+              return { clicked: true, summary: (document.querySelector("#multi-sale small")?.textContent || "").trim() };
             });
+            if (!selInfo.clicked) continue;
+            await page.waitForTimeout(450);
 
-            if (saleRes.clicked) {
-              await page.waitForTimeout(450);
+            const afterSummary = await page.evaluate(() => (document.querySelector("#multi-sale small")?.textContent || "").trim());
+            const mCnt = afterSummary.match(/已选\s*(\d+)/);
+            const picked = mCnt ? parseInt(mCnt[1], 10) : 0;
+            if (picked <= 0) continue;
+
+            // 点击右下角多选操作区的「回收 · N 铜钱」按钮
+            const soldText = await page.evaluate(() => {
+              const btns = Array.from(document.querySelectorAll("button")).filter(b => {
+                if (b.disabled || b.hidden) return false;
+                const st = window.getComputedStyle(b);
+                if (st.display === "none" || st.visibility === "hidden") return false;
+                const r = b.getBoundingClientRect();
+                return r.width > 0 && r.height > 0;
+              });
+              const okBtn = btns.find(b => /^回收\s*·\s*\d+/.test((b.textContent || "").trim()));
+              if (okBtn) { okBtn.click(); return (okBtn.textContent || "").trim(); }
+              return "";
+            });
+            if (soldText) {
+              await page.waitForTimeout(500);
               await dismissConfirmPopup(true);
-              log(`💰 [第${batch + 1}批] 批量回收 ${pickedCount} 件未穿戴可交易装（按钮: ${saleRes.clicked}）`);
-              await page.waitForTimeout(700);
-            } else {
-              if (!ctx.runtime._bagMultiDiagDone) {
-                ctx.runtime._bagMultiDiagDone = true;
-                log(`🔍 [回收诊断] 已选 ${pickedCount} 件但未找到批量回收按钮，multi区按钮=${JSON.stringify(saleRes.btns)}，已抓拍 logs/debug/`);
-                await captureDebug(ctx, "bag_multisale", "#inventory-panel");
-              }
-              break;
+              totalBatches++;
+              log(`💰 [按品质全页回收] ${rarLabel[rar] || rar} ×${picked} 件（${soldText}）！`);
+              await page.waitForTimeout(800);
             }
           }
+
+          // 恢复品质筛选为「全部品质」并退出多选模式
           await page.evaluate(() => {
+            const sel = document.querySelector("#bag-quality");
+            if (sel && sel.value !== "all") { sel.value = "all"; sel.dispatchEvent(new Event("change", { bubbles: true })); }
             const b = document.querySelector("#multi-sale-toggle");
             if (b && b.getAttribute("aria-pressed") === "true") b.click();
           });
+          await page.waitForTimeout(350);
+          if (totalBatches > 0) {
+            const afterBag = await page.evaluate(() => (document.querySelector("span.ew-warehouse-count")?.textContent || "").trim());
+            if (afterBag) log(`✅ 背包清理完成，当前容量：${afterBag}`);
+          }
         }
       }
     }
