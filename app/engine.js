@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.10.0";
+const VER = "2.10.1";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -2152,14 +2152,21 @@ async function pollMarketData(ctx) {
             log(`📈 [模拟提醒] 资源${rule.side === "buy" ? "低吸" : "止盈"}命中：${label}`);
             triggerBeep("市场价格命中");
           } else if (runtime.snap && runtime.snap.inTown && !runtime.snap.captchaOpen) {
-            log(`💹 [实盘触发] 准备自动${rule.side === "buy" ? "买入" : "卖出"} ${p.name || p.id} ×${rule.amount}（${label}）`);
-            const ok = await executeResourceTradeDOM(ctx, p.id, p.name || p.id, rule.side, rule.amount);
+            // v2.10.1 金币闪崩自动按可用铜钱缩放小数份（支持买 0.01+ 金币，防止铜钱不够买整 1 金币而错过 -99% 闪崩抄底！）
+            let execAmt = Number(rule.amount) || 1;
+            const curCopNow = Number(runtime.marketData.copper || 0);
+            if (rule.side === "buy" && p.id === "gold" && curCopNow > 0 && curCopNow < refPrice * execAmt * 1.18) {
+              const scaled = Math.floor((curCopNow / (refPrice * 1.20)) * 100) / 100;
+              if (scaled >= 0.01) execAmt = scaled;
+            }
+            log(`💹 [实盘触发] 准备自动${rule.side === "buy" ? "买入" : "卖出"} ${p.name || p.id} ×${execAmt}（${label}）`);
+            const ok = await executeResourceTradeDOM(ctx, p.id, p.name || p.id, rule.side, execAmt);
             if (ok) {
               rule.done = (rule.done || 0) + 1;
               runtime.marketData.tradeCount++;
               saveConfig();
               triggerBeep("自动成交");
-              log(`✅ [实盘成交] ${rule.side === "buy" ? "买入" : "卖出"} ${p.name || p.id} ×${rule.amount}（已执行 ${rule.done}/${rule.maxTimes}）`);
+              log(`✅ [实盘成交] ${rule.side === "buy" ? "买入" : "卖出"} ${p.name || p.id} ×${execAmt}（已执行 ${rule.done}/${rule.maxTimes}）`);
             } else {
               log(`⚠ [实盘未完成] ${p.name || p.id} 下单未确认，已抓拍 logs/debug/ 供核对`, "WARN");
               await captureDebug(ctx, "trade_resource_fail");
