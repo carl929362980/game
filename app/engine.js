@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.9.6";
+const VER = "2.9.7";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -475,39 +475,73 @@ async function autoPrepareAndSalvage(ctx) {
         });
         if (enteredMulti) {
           await page.waitForTimeout(450);
-          const pickedCount = await page.evaluate(({ withBlue, withEpic }) => {
-            const items = Array.from(document.querySelectorAll("button.bag-item.ws-rarity-item, button.bag-item"));
-            let cnt = 0, epicKept = 0;
-            for (const it of items) {
-              const rar = it.getAttribute("data-rarity") || "";
-              const equipped = it.classList.contains("ws-item-equipped") || /已装备/.test(it.textContent || "");
-              const locked = it.getAttribute("data-item-locked") === "true";
-              if (equipped || locked) continue;
-              let okRar = rar === "common" || rar === "fine" || (withBlue && rar === "rare");
-              if (!okRar && withEpic && rar === "epic") {
-                if (epicKept < 15) { epicKept++; continue; } // 至少保留前 15 件未穿紫装
-                okRar = true;
+          // 优先点选「全部」分类并尽量隐藏已装备，避免单页只显示部分
+          await page.evaluate(() => {
+            const allBtn = Array.from(document.querySelectorAll("#bag-filters button")).find(b => /^全部$/.test((b.textContent || "").trim()));
+            if (allBtn && !allBtn.disabled) allBtn.click();
+          });
+          await page.waitForTimeout(350);
+
+          for (let batch = 0; batch < 4; batch++) {
+            const pickedCount = await page.evaluate(({ withBlue, withEpic }) => {
+              const items = Array.from(document.querySelectorAll("#bag-items button.bag-item, button.bag-item.ws-rarity-item"));
+              let cnt = 0, epicKept = 0;
+              for (const it of items) {
+                if (it.disabled || it.hidden) continue;
+                const rar = it.getAttribute("data-rarity") || "";
+                const txt = it.textContent || "";
+                const equipped = it.classList.contains("ws-item-equipped") || /已装备/.test(txt);
+                const locked = it.getAttribute("data-item-locked") === "true";
+                const bound = it.getAttribute("data-bound") === "true" || it.classList.contains("is-bound") || /绑定|自用/.test(txt);
+                if (equipped || locked || bound) continue;
+                let okRar = rar === "common" || rar === "fine" || (withBlue && rar === "rare");
+                if (!okRar && withEpic && rar === "epic") {
+                  if (epicKept < 15) { epicKept++; continue; }
+                  okRar = true;
+                }
+                if (okRar) {
+                  if (it.getAttribute("data-equipment-selected") !== "true" && !it.classList.contains("selected") && it.getAttribute("aria-pressed") !== "true") {
+                    it.click();
+                  }
+                  cnt++;
+                }
               }
-              if (okRar) {
-                if (it.getAttribute("data-equipment-selected") !== "true") it.click();
-                cnt++;
+              return cnt;
+            }, { withBlue: includeBlue, withEpic: needEpic });
+            await page.waitForTimeout(450);
+            if (pickedCount <= 0) break;
+
+            // 严格优先找多选区的批量回收按钮（避开右侧单件详情里的「回收 · 1 铜钱」！）
+            const saleRes = await page.evaluate(() => {
+              const multiRoot = document.querySelector("#multi-sale, section#multi-sale, .multi-sale-bar, .ew-multi-sale");
+              const multiBtns = multiRoot ? Array.from(multiRoot.querySelectorAll("button")).filter(b => !b.disabled && !b.hidden) : [];
+              const multiPick = multiBtns.find(b => /回收|出售|确认/.test((b.textContent || "").trim()) && !/取消|关闭|退出/.test((b.textContent || "").trim()));
+              if (multiPick) {
+                multiPick.click();
+                return { clicked: (multiPick.textContent || "").trim(), fromMulti: true, btns: multiBtns.map(b => (b.textContent || "").trim()) };
               }
-            }
-            return cnt;
-          }, { withBlue: includeBlue, withEpic: needEpic });
-          await page.waitForTimeout(450);
-          if (pickedCount > 0) {
-            const soldText = await page.evaluate(() => {
-              const btns = Array.from(document.querySelectorAll("#multi-sale button, section#multi-sale button, button"));
-              const okBtn = btns.find(b => !b.disabled && /^回收\s*·\s*\d+|^批量回收/.test((b.textContent || "").trim()));
-              if (okBtn) { okBtn.click(); return (okBtn.textContent || "").trim(); }
-              return "";
+              // 兜底：找全页非 #bag-detail 区域内的批量回收按钮（排除「回收 · 1 铜钱」这种单件按钮）
+              const allBtns = Array.from(document.querySelectorAll("button")).filter(b => !b.disabled && !b.hidden && !b.closest("#bag-detail"));
+              const fb = allBtns.find(b => /批量回收|一键回收|确认回收|回收\s*\(\d+\)|回收\s*\d+\s*件|回收\s*·\s*\d{2,}/.test((b.textContent || "").trim()));
+              if (fb) {
+                fb.click();
+                return { clicked: (fb.textContent || "").trim(), fromMulti: false, btns: [] };
+              }
+              return { clicked: "", fromMulti: false, btns: multiBtns.map(b => (b.textContent || "").trim()) };
             });
-            if (soldText) {
-              await page.waitForTimeout(400);
+
+            if (saleRes.clicked) {
+              await page.waitForTimeout(450);
               await dismissConfirmPopup(true);
-              log(`💰 自动回收 ${pickedCount} 件未穿戴装成功（${soldText}）`);
-              await page.waitForTimeout(550);
+              log(`💰 [第${batch + 1}批] 批量回收 ${pickedCount} 件未穿戴可交易装（按钮: ${saleRes.clicked}）`);
+              await page.waitForTimeout(700);
+            } else {
+              if (!ctx.runtime._bagMultiDiagDone) {
+                ctx.runtime._bagMultiDiagDone = true;
+                log(`🔍 [回收诊断] 已选 ${pickedCount} 件但未找到批量回收按钮，multi区按钮=${JSON.stringify(saleRes.btns)}，已抓拍 logs/debug/`);
+                await captureDebug(ctx, "bag_multisale", "#inventory-panel");
+              }
+              break;
             }
           }
           await page.evaluate(() => {
