@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.9.5";
+const VER = "2.9.6";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -296,13 +296,16 @@ async function autoSetupPartyAndCircuit(ctx) {
 async function autoPrepareAndSalvage(ctx) {
   const { page, cfg, log } = ctx;
   try {
-    const opened = await page.evaluate(() => {
-      const b = document.querySelector('nav.ws-main-nav button[data-ws-go="party"]');
-      if (b && !b.disabled) { b.click(); return true; }
-      return false;
-    });
-    if (!opened) return false;
-    await page.waitForTimeout(650);
+    const alreadyWs = await page.evaluate(() => !!document.querySelector(".ws-tabs button[data-ws-go]"));
+    if (!alreadyWs) {
+      const opened = await page.evaluate(() => {
+        const b = document.querySelector('nav.ws-main-nav button[data-ws-go="party"]');
+        if (b && !b.disabled) { b.click(); return true; }
+        return false;
+      });
+      if (!opened) return false;
+      await page.waitForTimeout(650);
+    }
 
     const heroIds = await page.evaluate(() =>
       Array.from(document.querySelectorAll('aside.ws-roster button[data-ws-hero][data-member-role]:not([data-member-role="none"])'))
@@ -406,7 +409,8 @@ async function autoPrepareAndSalvage(ctx) {
       log(`🛠 全队 ${heroIds.length} 人自动整备完成（元素:${counts.元素} · 配装:${counts.配装} · 技能:${counts.技能} · 天赋:${counts.天赋}）`);
     }
 
-    if (cfg.autoSalvage || ctx.runtime._forceSalvageNow) {
+    const wasForced = !!ctx.runtime._forceSalvageNow;
+    if (cfg.autoSalvage || wasForced) {
       ctx.runtime._forceSalvageNow = false;
       await page.evaluate(() => {
         const el = document.querySelector('.ws-tabs button[data-ws-go="gear"], .ws-tabs button[data-ws-go="bag"]');
@@ -443,10 +447,27 @@ async function autoPrepareAndSalvage(ctx) {
       }
 
       const dynThreshold = bagInfo ? Math.min(cfg.salvageThreshold || 240, Math.max(15, Math.floor(bagInfo.max * 0.72))) : 0;
-      const shouldSalvage = !bagInfo || bagInfo.used >= dynThreshold;
-      const includeBlue = !!(bagInfo && bagInfo.max > 0 && bagInfo.used >= Math.floor(bagInfo.max * 0.85));
+      const shouldSalvage = wasForced || !bagInfo || bagInfo.used >= dynThreshold;
+      const includeBlue = wasForced || !bagInfo || (bagInfo.max > 0 && bagInfo.used >= Math.floor(bagInfo.max * 0.80));
       if (shouldSalvage) {
-        log(`🧹 背包清理（${bagInfo ? `${bagInfo.used}/${bagInfo.max}` : "强制整理"}），自动批量回收未穿戴${includeBlue ? "白/绿/蓝" : "白/绿"}装…`);
+        // 先统计背包内未穿戴装备的品质分布，精准看清是什么占满了格子！
+        const dist = await page.evaluate(() => {
+          const items = Array.from(document.querySelectorAll("button.bag-item.ws-rarity-item, button.bag-item"));
+          const d = { total: items.length, eq: 0, common: 0, fine: 0, rare: 0, epic: 0, other: 0 };
+          for (const it of items) {
+            const rar = it.getAttribute("data-rarity") || "";
+            const equipped = it.classList.contains("ws-item-equipped") || /已装备/.test(it.textContent || "");
+            if (equipped) { d.eq++; continue; }
+            if (rar === "common") d.common++;
+            else if (rar === "fine") d.fine++;
+            else if (rar === "rare") d.rare++;
+            else if (rar === "epic") d.epic++;
+            else d.other++;
+          }
+          return d;
+        });
+        const needEpic = wasForced && (dist.common + dist.fine + dist.rare < 10) && dist.epic > 20;
+        log(`🧹 背包清理（${bagInfo ? `${bagInfo.used}/${bagInfo.max}` : "强制整理"} · 共${dist.total}格：已穿${dist.eq}/白${dist.common}/绿${dist.fine}/蓝${dist.rare}/紫${dist.epic}/他${dist.other}），回收未穿戴${needEpic ? "白/绿/蓝/多余紫" : (includeBlue ? "白/绿/蓝" : "白/绿")}装…`);
         const enteredMulti = await page.evaluate(() => {
           const b = document.querySelector("#multi-sale-toggle");
           if (b && b.getAttribute("aria-pressed") !== "true") { b.click(); return true; }
@@ -454,21 +475,26 @@ async function autoPrepareAndSalvage(ctx) {
         });
         if (enteredMulti) {
           await page.waitForTimeout(450);
-          const pickedCount = await page.evaluate((withBlue) => {
+          const pickedCount = await page.evaluate(({ withBlue, withEpic }) => {
             const items = Array.from(document.querySelectorAll("button.bag-item.ws-rarity-item, button.bag-item"));
-            let cnt = 0;
+            let cnt = 0, epicKept = 0;
             for (const it of items) {
               const rar = it.getAttribute("data-rarity") || "";
               const equipped = it.classList.contains("ws-item-equipped") || /已装备/.test(it.textContent || "");
               const locked = it.getAttribute("data-item-locked") === "true";
-              const okRar = rar === "common" || rar === "fine" || (withBlue && rar === "rare");
-              if (okRar && !equipped && !locked) {
+              if (equipped || locked) continue;
+              let okRar = rar === "common" || rar === "fine" || (withBlue && rar === "rare");
+              if (!okRar && withEpic && rar === "epic") {
+                if (epicKept < 15) { epicKept++; continue; } // 至少保留前 15 件未穿紫装
+                okRar = true;
+              }
+              if (okRar) {
                 if (it.getAttribute("data-equipment-selected") !== "true") it.click();
                 cnt++;
               }
             }
             return cnt;
-          }, includeBlue);
+          }, { withBlue: includeBlue, withEpic: needEpic });
           await page.waitForTimeout(450);
           if (pickedCount > 0) {
             const soldText = await page.evaluate(() => {
