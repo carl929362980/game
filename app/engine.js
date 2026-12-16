@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.9.9";
+const VER = "2.10.0";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -334,7 +334,7 @@ async function autoPrepareAndSalvage(ctx) {
           const r = b.getBoundingClientRect();
           return r.width > 0 && r.height > 0;
         });
-        const confirmBtn = btns.find(b => /^确认操作$|^确认$|^确定$|^确认应用$/.test((b.textContent || "").trim()));
+        const confirmBtn = btns.find(b => /^(确认操作|确认回收|确认出售|确认交易|确认购买|确认应用|确认批量回收|确认|确定)$/.test((b.textContent || "").trim()));
         const cancelBtn = btns.find(b => /^取消$/.test((b.textContent || "").trim()));
         if (confirmBtn && cancelBtn) {
           // 如果弹窗标题提示「请先分配元素」或费用异常需要花金币，点取消避免误跳/误花；正常免费/铜币整备直接点「确认操作」！
@@ -494,15 +494,30 @@ async function autoPrepareAndSalvage(ctx) {
           let totalBatches = 0;
           for (const rar of rarities) {
             await dismissConfirmPopup(false);
-            const setOk = await page.evaluate((val) => {
+            // 先清空上次勾选
+            await page.evaluate(() => { const cl = document.querySelector("#multi-sale-clear"); if (cl && !cl.disabled) cl.click(); });
+            await page.waitForTimeout(200);
+            // 优先通过可见的「品质」选择器按钮切品质（兼容 select-picker.mjs），兜底直接改 #bag-quality
+            const setOk = await page.evaluate(async (val) => {
+              const qBtn = Array.from(document.querySelectorAll("#inventory-panel button, button"))
+                .find(b => !b.disabled && !b.hidden && /^(品质|全部品质|普通|精良|稀有|史诗|传说)/.test((b.textContent || "").trim()) && b.getBoundingClientRect().width > 0);
+              if (qBtn) {
+                qBtn.click();
+                await new Promise(r => setTimeout(r, 250));
+                const opt = document.querySelector(`.ew-select-picker button[role="option"][data-value="${val}"]`);
+                if (opt && !opt.disabled) { opt.click(); return true; }
+                const xBtn = document.querySelector('.ew-select-picker button[aria-label="取消"], .ew-select-picker header button');
+                if (xBtn) xBtn.click();
+              }
               const sel = document.querySelector("#bag-quality");
               if (!sel) return false;
               sel.value = val;
+              sel.dispatchEvent(new Event("input", { bubbles: true }));
               sel.dispatchEvent(new Event("change", { bubbles: true }));
               return true;
             }, rar);
             if (!setOk) break;
-            await page.waitForTimeout(400);
+            await page.waitForTimeout(450);
 
             // 点击 #multi-sale-all（选择当前筛选全部页的可回收装备）
             const selInfo = await page.evaluate(() => {
@@ -533,11 +548,15 @@ async function autoPrepareAndSalvage(ctx) {
               return "";
             });
             if (soldText) {
-              await page.waitForTimeout(500);
-              await dismissConfirmPopup(true);
+              await page.waitForTimeout(550);
+              const popRes = await dismissConfirmPopup(true);
+              if (!popRes && !ctx.runtime._recycleConfirmDiag) {
+                ctx.runtime._recycleConfirmDiag = true;
+                await captureDebug(ctx, "recycle_confirm_miss");
+              }
               totalBatches++;
-              log(`💰 [按品质全页回收] ${rarLabel[rar] || rar} ×${picked} 件（${soldText}）！`);
-              await page.waitForTimeout(800);
+              log(`💰 [按品质全页回收] ${rarLabel[rar] || rar} ×${picked} 件（${soldText} · 确认=${popRes || "无弹窗"}）！`);
+              await page.waitForTimeout(900);
             }
           }
 
