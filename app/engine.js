@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.10.6";
+const VER = "2.10.7";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -1111,11 +1111,11 @@ async function stepFSM(ctx) {
           const qtyVal = qtyInp ? parseInt(qtyInp.value || "0", 10) : 0;
           const canBuy = !!(buyBtn && !buyBtn.disabled && buyBtn.getAttribute("aria-disabled") !== "true" && !/铜钱不足|无法购买/.test(dlgTxt) && qtyVal >= 1);
           if (canBuy) {
-            // v2.10.5 防一把梭哈铜钱：每次按需最多只买 6 点电路能量（够打 3 局），保护正式服铜钱本金！
-            if (qtyInp && qtyVal > 6) {
+            // v2.10.7 每次按需最多买 10 点电路能量（够打 5 局，开服低价仅 ~730 铜，既不断档又不梭哈铜钱！）
+            if (qtyInp && qtyVal > 10) {
               const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")?.set;
-              if (setter) setter.call(qtyInp, "6");
-              else qtyInp.value = "6";
+              if (setter) setter.call(qtyInp, "10");
+              else qtyInp.value = "10";
               qtyInp.dispatchEvent(new Event("input", { bubbles: true }));
               qtyInp.dispatchEvent(new Event("change", { bubbles: true }));
             }
@@ -1139,6 +1139,7 @@ async function stepFSM(ctx) {
           log("⚡ 检测到「电路能量不足」弹窗，已自动点击「直接购买」用铜钱补满电路能量！");
         } else if (res === "ai") {
           runtime.enteringUntil = now + 6000;
+          runtime._enteredManualAt = now;
           log("⚡ 检测到「电路能量不足」且铜钱不足，自动点击「手动 + 队友 AI 继续出征」不卡死！");
         }
       }
@@ -1177,6 +1178,27 @@ async function stepFSM(ctx) {
           return;
         }
       }
+      // v2.10.7 若因没能量被迫进了「手动+队友AI」导致卡在副本原地不动，且有金币可应急换铜钱买能量 → 自动撤回小镇换 0.05 金买能量再全自动进本！
+      const isManualBtnVisible = await page.evaluate(() => {
+        const b = Array.from(document.querySelectorAll("button")).find(x => !x.hidden && window.getComputedStyle(x).display !== "none" && /^切换自动$|^开启电路$/.test((x.textContent || "").trim()));
+        return !!b;
+      });
+      if ((isManualBtnVisible || (runtime._enteredManualAt && now - runtime._enteredManualAt < 180000)) && elapsedSec >= 10 && Number(runtime.marketData.goldBalance || 0) >= 0.1 && !runtime._exitedManualOnce) {
+        runtime._exitedManualOnce = true;
+        runtime._enteredManualAt = 0;
+        log("🔄 检测到当前为手动模式原地不动，且账号有金币可低价买电路能量(现价 ~73铜/个)！先撤回小镇换 0.05 金买能量再全自动开刷！");
+        await page.evaluate(async () => {
+          const retBtn = Array.from(document.querySelectorAll("button")).find(b => !b.disabled && /^返回小镇$|^撤回城镇$/.test((b.textContent || "").trim()));
+          if (retBtn) {
+            retBtn.click();
+            await new Promise(r => setTimeout(r, 400));
+            const okBtn = Array.from(document.querySelectorAll("button")).find(b => !b.disabled && /^确认回镇$|^确认返回$|^确认$/.test((b.textContent || "").trim()));
+            if (okBtn) okBtn.click();
+          }
+        });
+        return;
+      }
+
       if (elapsedSec > cfg.maxRunMinutes * 60) {
         await doRecover(ctx, `单局副本超时 ${cfg.maxRunMinutes} 分钟疑似卡死`);
       }
@@ -1189,6 +1211,22 @@ async function stepFSM(ctx) {
         runtime.fsm = "ENTERING";
         runtime.alertLevel = "normal";
         runtime.status = "⏳ 已点击出征，等待进入副本…";
+        return;
+      }
+
+      // v2.10.7 S1 启动应急加油站：当电路能量 < 2 且铜钱 < 300 且金币 >= 0.1 时，自动卖出 0.05 金币换铜钱（30分钟最多1次），保证永远不断电路全自动冲级！
+      if (!s.mapOpen && !s.resultOpen && s.energy !== null && s.energy < 2 && Number(runtime.marketData.copper || 0) < 300 && Number(runtime.marketData.goldBalance || 0) >= 0.1 && now - (runtime._lastEmergencyGoldSellAt || 0) > 1800000) {
+        runtime._lastEmergencyGoldSellAt = now;
+        runtime.fsm = "PREFLIGHT";
+        runtime.status = "💰 能量与铜钱不足，自动卖 0.05 金币换启动铜钱买电路能量…";
+        log("💰 [应急启动] 当前电路能量不足且铜钱为 0，自动卖出 0.05 金币换铜钱买电路能量（开服能量仅 ~73 铜/个）！");
+        const ok = await executeResourceTradeDOM(ctx, "gold", "金币", "sell", 0.05);
+        if (ok) {
+          log("✅ [应急启动] 0.05 金币已换成铜钱！立刻买电路能量全自动开荒！");
+          runtime.lastMarketPollAt = 0;
+        } else {
+          log("⚠ [应急启动] 卖出 0.05 金币未确认，稍后重试", "WARN");
+        }
         return;
       }
 
