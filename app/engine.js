@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.10.1";
+const VER = "2.10.2";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -779,6 +779,29 @@ async function autoClaimMail(ctx) {
       if (readBtn) readBtn.click();
     });
     await page.waitForTimeout(450);
+
+    // v2.10.2: 领完已读后自动点「快速删除」清理已领/纯通知邮件（游戏承诺未领取附件不会被删除，最多连清 3 页）
+    let delPages = 0;
+    for (let d = 0; d < 3; d++) {
+      const delClicked = await page.evaluate(() => {
+        const btns = Array.from(document.querySelectorAll("section.ew-mail button, .ew-mail button"));
+        const db = btns.find(b => /^快速删除$/.test((b.textContent || "").trim()) && !b.disabled);
+        if (db && db.getAttribute("aria-disabled") !== "true") { db.click(); return true; }
+        return false;
+      });
+      if (!delClicked) break;
+      await page.waitForTimeout(550);
+      // 若弹出确认删除框则点确认；若直接删完也会自动刷新
+      await page.evaluate(() => {
+        const cBtns = Array.from(document.querySelectorAll(".ew-mail-dialog-card button, .ew-mail-result button"));
+        const ok = cBtns.find(b => !b.disabled && /^(确认删除|确认|确定|删除|知道了|关闭|OK)$/i.test((b.textContent || "").trim()));
+        if (ok) ok.click();
+      });
+      delPages++;
+      await page.waitForTimeout(550);
+    }
+    if (delPages > 0) log(`🗑 邮箱已自动「快速删除」清理已领/已读通知邮件（${delPages} 次）`);
+
     await page.evaluate(() => {
       const closeBtn = document.querySelector('button[data-mail-close], [aria-label="关闭邮箱"], [aria-label="关闭窗口"], button[data-ws-go="close"]');
       if (closeBtn) closeBtn.click();
