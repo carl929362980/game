@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.10.4";
+const VER = "2.10.5";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -1111,6 +1111,14 @@ async function stepFSM(ctx) {
           const qtyVal = qtyInp ? parseInt(qtyInp.value || "0", 10) : 1;
           const canBuy = !!(buyBtn && !buyBtn.disabled && buyBtn.getAttribute("aria-disabled") !== "true" && !/铜钱不足|无法购买/.test(dlgTxt) && qtyVal >= 1);
           if (canBuy) {
+            // v2.10.5 防一把梭哈铜钱：每次按需最多只买 6 点电路能量（够打 3 局），保护正式服铜钱本金！
+            if (qtyInp && qtyVal > 6) {
+              const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")?.set;
+              if (setter) setter.call(qtyInp, "6");
+              else qtyInp.value = "6";
+              qtyInp.dispatchEvent(new Event("input", { bubbles: true }));
+              qtyInp.dispatchEvent(new Event("change", { bubbles: true }));
+            }
             buyBtn.click();
             return "buy";
           }
