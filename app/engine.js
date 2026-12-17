@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.10.3";
+const VER = "2.10.4";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -1278,7 +1278,7 @@ async function stepFSM(ctx) {
       }
 
       if (cfg.mode === "push" && s.unlockedStages.length > 0) {
-        // v2.9.1 跨章自动推进：显式排除 capital（主城/第1章枢纽），从高到低实测点选真正的更高章节（第2~10章），以 #atlas-chapter 可点且标题改变为准！
+        // v2.10.4 跨章自动推进：按真实章节顺序 town(1)→flame(2)→frost(3)→wind(4)→moon(5)→star(6)→holy(7)→paladin(8)→forge(9) 精确切入下一章，避免误点未解锁的 forge！
         if (s.lastNodeCleared && now - (runtime._lastChapterCheckAt || 0) > 120000) {
           runtime._lastChapterCheckAt = now;
           const moved = await page.evaluate(async () => {
@@ -1289,35 +1289,43 @@ async function stepFSM(ctx) {
             await new Promise(r => setTimeout(r, 600));
             const atlas = document.querySelector("#world-atlas-modal:not([hidden])");
             if (!atlas) return null;
-            const allRegs = Array.from(atlas.querySelectorAll("[data-region]")).filter(el => {
-              const r = el.getBoundingClientRect();
-              const id = (el.getAttribute("data-region") || "").toLowerCase();
-              return r.width > 0 && r.height > 0 && !el.disabled && id !== "capital" && id !== "homeward" && id !== "wuchuan";
-            });
-            const regIds = allRegs.map(el => el.getAttribute("data-region") || "");
-            const cur = allRegs.find(el => /active|selected|current/i.test(el.className || "") || el.getAttribute("aria-pressed") === "true" || el.getAttribute("aria-current") === "true");
-            const curIdx = cur ? allRegs.indexOf(cur) : -1;
-            for (let i = allRegs.length - 1; i > curIdx; i--) {
-              const reg = allRegs[i];
+            const ORDER = ["town", "flame", "frost", "wind", "moon", "star", "holy", "paladin", "forge", "lastlight"];
+            const curIdx = /雾川|归航/.test(curTitle) ? 0
+              : /熔岩|炉灯|灰烬/.test(curTitle) ? 1
+              : /冰霜|雪炉|雪岭/.test(curTitle) ? 2
+              : /风之城|听岚|青燕/.test(curTitle) ? 3
+              : /月泊/.test(curTitle) ? 4
+              : /星栖/.test(curTitle) ? 5
+              : /鹿荫/.test(curTitle) ? 6
+              : /誓垒/.test(curTitle) ? 7
+              : /机轮/.test(curTitle) ? 8 : 0;
+            // 从下一章开始往后尝试（优先进入 curIdx + 1，确认点击 #atlas-chapter 后 #map-title 真的变化了！）
+            for (let idx = curIdx + 1; idx < ORDER.length; idx++) {
+              const targetId = ORDER[idx];
+              const reg = atlas.querySelector(`[data-region="${targetId}"]`);
+              if (!reg || reg.disabled) continue;
               reg.click();
-              await new Promise(r => setTimeout(r, 250));
+              await new Promise(r => setTimeout(r, 300));
               const enterBtn = atlas.querySelector("#atlas-chapter");
               const bt = (enterBtn && enterBtn.textContent || "").trim();
-              const panelTitle = (atlas.querySelector("h2, h3, .atlas-title, .region-name")?.textContent || "").trim();
-              if (enterBtn && !enterBtn.disabled && !/未解锁|锁定|lock/i.test(bt) && (!curTitle || !panelTitle || !curTitle.includes(panelTitle))) {
-                const nm = reg.getAttribute("data-region") || (reg.textContent || "").trim();
+              if (enterBtn && !enterBtn.disabled && !/未解锁|锁定|lock/i.test(bt)) {
                 enterBtn.click();
-                await new Promise(r => setTimeout(r, 500));
-                return { switched: true, region: nm, all: regIds };
+                await new Promise(r => setTimeout(r, 700));
+                const newTitle = (document.querySelector("#map-title")?.textContent || "").trim();
+                if (newTitle && newTitle !== curTitle) {
+                  return { switched: true, region: targetId, title: newTitle };
+                }
+                // 若没切过去说明该章实际未解锁，重新打开或停止继续往高章试
+                break;
               }
             }
             const closeBtn = atlas.querySelector("button.close-modal, [aria-label*='关闭']");
             if (closeBtn) closeBtn.click();
-            return { switched: false, all: regIds };
+            return { switched: false };
           });
           if (moved && moved.switched) {
             runtime.lastClickAt = now;
-            log(`🗺 当前章节已全部通关！自动通过「世界大地图」跨入新章节「${moved.region}」继续开荒！（区域表: ${(moved.all || []).join(",")}）`);
+            log(`🗺 当前章节已全部通关！成功跨入新章节「${moved.title || moved.region}」继续开荒！`);
             return;
           }
         }
