@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.10.5";
+const VER = "2.10.6";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -1105,10 +1105,10 @@ async function stepFSM(ctx) {
         const res = await page.evaluate(() => {
           const btns = Array.from(document.querySelectorAll("button")).filter(b => !b.hidden && window.getComputedStyle(b).display !== "none");
           const buyBtn = btns.find(b => /^直接购买$/.test((b.textContent || "").trim()));
-          const dlg = buyBtn ? (buyBtn.closest('[role="dialog"], .modal, div') || document.body) : document.body;
-          const dlgTxt = (dlg && dlg.innerText) || "";
-          const qtyInp = dlg ? dlg.querySelector('input[type="number"], input') : null;
-          const qtyVal = qtyInp ? parseInt(qtyInp.value || "0", 10) : 1;
+          const dlg = buyBtn ? (buyBtn.closest('[role="dialog"], .modal, section, form') || document.body) : document.body;
+          const dlgTxt = ((dlg && dlg.innerText) || "") + "\n" + ((document.body && document.body.innerText) || "");
+          const qtyInp = (dlg && dlg.querySelector('input[type="number"], input')) || document.querySelector('input[type="number"]');
+          const qtyVal = qtyInp ? parseInt(qtyInp.value || "0", 10) : 0;
           const canBuy = !!(buyBtn && !buyBtn.disabled && buyBtn.getAttribute("aria-disabled") !== "true" && !/铜钱不足|无法购买/.test(dlgTxt) && qtyVal >= 1);
           if (canBuy) {
             // v2.10.5 防一把梭哈铜钱：每次按需最多只买 6 点电路能量（够打 3 局），保护正式服铜钱本金！
@@ -1122,7 +1122,7 @@ async function stepFSM(ctx) {
             buyBtn.click();
             return "buy";
           }
-          const aiBtn = btns.find(b => !b.disabled && /^手动\s*\+\s*队友\s*AI\s*继续出征$/.test((b.textContent || "").trim()));
+          const aiBtn = btns.find(b => !b.disabled && /手动.*队友.*AI.*继续出征|继续出征/.test((b.textContent || "").trim()));
           if (aiBtn) {
             aiBtn.click();
             return "ai";
@@ -2195,13 +2195,18 @@ async function pollMarketData(ctx) {
           if (!rule.live) {
             log(`📈 [模拟提醒] 资源${rule.side === "buy" ? "低吸" : "止盈"}命中：${label}`);
             triggerBeep("市场价格命中");
-          } else if (runtime.snap && runtime.snap.inTown && !runtime.snap.captchaOpen) {
-            // v2.10.1 金币闪崩自动按可用铜钱缩放小数份（支持买 0.01+ 金币，防止铜钱不够买整 1 金币而错过 -99% 闪崩抄底！）
+          } else if (canDomTrade && (!inDungeonPush || isFinal5h)) {
+            // v2.10.6 余额门禁 + 防抢推图窗口：铜钱不足以买最小份时直接跳过，绝不空弹市场打断刷本！
             let execAmt = Number(rule.amount) || 1;
             const curCopNow = Number(runtime.marketData.copper || 0);
-            if (rule.side === "buy" && p.id === "gold" && curCopNow > 0 && curCopNow < refPrice * execAmt * 1.18) {
-              const scaled = Math.floor((curCopNow / (refPrice * 1.20)) * 100) / 100;
-              if (scaled >= 0.01) execAmt = scaled;
+            if (rule.side === "buy") {
+              const minNeed = p.id === "gold" ? (refPrice * 0.01 * 1.25) : (refPrice * 1.15);
+              if (curCopNow < minNeed) continue;
+              if (p.id === "gold" && curCopNow < refPrice * execAmt * 1.18) {
+                const scaled = Math.floor((curCopNow / (refPrice * 1.20)) * 100) / 100;
+                if (scaled >= 0.01) execAmt = scaled;
+                else continue;
+              }
             }
             log(`💹 [实盘触发] 准备自动${rule.side === "buy" ? "买入" : "卖出"} ${p.name || p.id} ×${execAmt}（${label}）`);
             const ok = await executeResourceTradeDOM(ctx, p.id, p.name || p.id, rule.side, execAmt);
