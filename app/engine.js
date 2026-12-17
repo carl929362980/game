@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.10.2";
+const VER = "2.10.3";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -1104,8 +1104,13 @@ async function stepFSM(ctx) {
         runtime.lastClickAt = now;
         const res = await page.evaluate(() => {
           const btns = Array.from(document.querySelectorAll("button")).filter(b => !b.hidden && window.getComputedStyle(b).display !== "none");
-          const buyBtn = btns.find(b => !b.disabled && /^直接购买$/.test((b.textContent || "").trim()));
-          if (buyBtn) {
+          const buyBtn = btns.find(b => /^直接购买$/.test((b.textContent || "").trim()));
+          const dlg = buyBtn ? (buyBtn.closest('[role="dialog"], .modal, div') || document.body) : document.body;
+          const dlgTxt = (dlg && dlg.innerText) || "";
+          const qtyInp = dlg ? dlg.querySelector('input[type="number"], input') : null;
+          const qtyVal = qtyInp ? parseInt(qtyInp.value || "0", 10) : 1;
+          const canBuy = !!(buyBtn && !buyBtn.disabled && buyBtn.getAttribute("aria-disabled") !== "true" && !/铜钱不足|无法购买/.test(dlgTxt) && qtyVal >= 1);
+          if (canBuy) {
             buyBtn.click();
             return "buy";
           }
