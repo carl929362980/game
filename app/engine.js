@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.19.1";
+const VER = "2.19.2";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -695,14 +695,19 @@ async function autoBuyAndUseFatigueCard(ctx) {
         return false;
       });
       if (!opened) return false;
-      await page.waitForTimeout(800);
+      await page.waitForTimeout(1300);
 
-      await page.evaluate(() => {
-        const st = document.querySelector('button[data-main="shop"]')
-          || Array.from(document.querySelectorAll("button")).find(b => !b.disabled && /^商城$/.test((b.textContent || "").trim()));
-        if (st) st.click();
-      });
-      await page.waitForTimeout(900);
+      for (let t = 0; t < 3; t++) {
+        const isShopActive = await page.evaluate(() => {
+          const st = document.querySelector('button[data-main="shop"]')
+            || Array.from(document.querySelectorAll("button")).find(b => !b.disabled && /^商城$/.test((b.textContent || "").trim()));
+          if (!st) return false;
+          if (!st.classList.contains("active")) st.click();
+          return st.classList.contains("active");
+        });
+        await page.waitForTimeout(1200);
+        if (isShopActive) break;
+      }
 
       const buyClicked = await page.evaluate(() => {
         const cards = Array.from(document.querySelectorAll("article, section, li, .shop-card, .store-item, div")).filter(el => {
@@ -1486,7 +1491,8 @@ async function stepFSM(ctx) {
 
       const needFat = cfg.difficulty === "hard" ? Math.max(25, cfg.minFatigue) : cfg.minFatigue;
       if (s.fatigue !== null && s.fatigue < needFat) {
-        // v2.19.0 永动机自动续体力卡：开启开关且金币 ≥ 0.30（留 ≥0.10 金压舱）且距上次买卡 ≥15 分钟，自动去商城用 0.2 金买卡并使用！
+        // v2.19.2 永动机自动续体力卡：开启开关且金币 ≥ 0.29（留 ≥0.10 金压舱）且距上次买卡 ≥15 分钟，自动去商城用 0.2 金买卡并使用！
+        if (runtime._fatCardVer !== VER) { runtime._fatCardVer = VER; runtime._lastFatigueCardAt = 0; }
         const curGoldBal = Number((runtime.marketData && runtime.marketData.goldBalance) || 0);
         if (cfg.autoBuyFatigueCard && !s.mapOpen && curGoldBal >= 0.29 && now - (runtime._lastFatigueCardAt || 0) > 900000) {
           runtime._lastFatigueCardAt = now;
