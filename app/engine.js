@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.10.8";
+const VER = "2.11.0";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -1865,8 +1865,8 @@ async function pollMarketData(ctx) {
             note: `盘口倒挂：卖一 ${Math.round(p.bestAsk)} → 买一 ${Math.round(p.bestBid)} (+${pct}%)`,
           });
         }
-        // ② 订单簿宽价差做市机会（买一/卖一差距 ≥35%，双边挂单仅 5%+5%=10% 费，可吃 ≥25% 做市毛利！）
-        if (p.bestBid >= 10 && p.bestAsk > p.bestBid * 1.35 && p.bestAsk <= 500000) {
+        // ② 订单簿宽价差做市机会（S1 正式服适配低物价：买一 ≥ 3 铜即可上榜！）
+        if (p.bestBid >= 3 && p.bestAsk > p.bestBid * 1.35 && p.bestAsk <= 500000) {
           const mmPct = Math.round(((p.bestAsk - p.bestBid) / p.bestBid) * 100) - 10;
           if (mmPct >= 25) {
             arbList.push({
@@ -2031,9 +2031,9 @@ async function pollMarketData(ctx) {
             : (Number.isFinite(bp.count) ? bp.count
             : (Number.isFinite(bp.entryCount) ? bp.entryCount : entries.length));
           const rid = bp.dungeon ?? bp.room ?? bp.roomId ?? bp.dungeonId ?? bp.mapId ?? "?";
-          const chLabel = (Number.isFinite(Number(rid)) && Number(rid) >= 1)
-            ? `第${Math.ceil(Number(rid) / 5)}章 #${rid}`
-            : `关卡#${rid}`;
+          const ridNum = Number(rid);
+          const chNum = (Number.isFinite(ridNum) && ridNum >= 1) ? (ridNum <= 8 ? 1 : Math.floor((ridNum - 9) / 4) + 2) : 0;
+          const chLabel = chNum >= 1 ? `第${chNum}章 #${rid}` : `关卡#${rid}`;
           const mName = String(bp.mapName || bp.stageName || bp.dungeonName || bp.title || bp.name || chLabel);
           if (poolAmt >= 300) {
             const estShare = Math.round(poolAmt / Math.max(1, Math.min(3, cnt + 1)));
@@ -2065,10 +2065,11 @@ async function pollMarketData(ctx) {
         }
       }
 
-      // ⑤ 我仓库里已持有且 24h 暴涨 ≥ 20% 的高价材料（适合经商高抛）
+      // ⑤ 我仓库里已持有且 24h 暴涨 ≥ 20% 的高价材料（S1 正式服门槛降为 ≥40 铜）
+      const minHoldVal = (now < S1_LAUNCH_MS) ? 150 : 40;
       for (const it of invList) {
         const p = byId[it.id];
-        if (p && p.change24h >= 20 && it.estVal >= 150) {
+        if (p && p.change24h >= 20 && it.estVal >= minHoldVal) {
           arbList.push({
             kind: "SELL_HOLD",
             id: it.id,
@@ -2108,9 +2109,11 @@ async function pollMarketData(ctx) {
       if (merchantActive && cfg.autoArbLive && canDomTrade && (!inDungeonPush || isFinal5h) && now - (runtime._lastArbAt || 0) > 45000) {
         if (!runtime._arbCooldowns) runtime._arbCooldowns = {};
         if (!runtime._arbPositions) runtime._arbPositions = {};
-        const maxBudget = Math.max(200, Number(cfg.arbMaxCopper ?? 1500));
+        const maxBudget = Math.max(100, Number(cfg.arbMaxCopper ?? (isPreLaunch ? 1500 : 500)));
         const curCop = Number(runtime.marketData.copper || 0);
-        const keepCop = Math.max(0, Number(cfg.convertKeepCopper ?? 1000));
+        // v2.11.0 正式服自适应物价：S1 铜钱购买力高 20~50 倍，保留备用金自动压到 ≤200 铜（够买2能量）、起投门槛降到 80 铜！
+        const keepCop = isPreLaunch ? Math.max(0, Number(cfg.convertKeepCopper ?? 1000)) : Math.min(200, Math.max(0, Number(cfg.convertKeepCopper ?? 200)));
+        const minSurplus = isPreLaunch ? 300 : 80;
 
         // 优先止盈已买套利仓位（最后 5 小时只要有持仓就直接清仓卖出，不死等 15% 防砸手里！）
         for (const [aid, pos] of Object.entries(runtime._arbPositions)) {
@@ -2138,7 +2141,7 @@ async function pollMarketData(ctx) {
           }
         }
         // 开服前最后 5 小时严禁新开仓（防止材料砸手里！）
-        if (!didArb && !isFinal5h && curCop - keepCop >= 300) {
+        if (!didArb && !isFinal5h && curCop - keepCop >= minSurplus) {
           // 寻找新错价捡漏单：测试服期间只允许实盘买「100%继承到 S1 的宝石/皮肤/遗珍装备/刷宝戒指」，绝不买带不走的图纸/普通装！
           const devCand = arbList.find(a =>
             a.kind === "SNIPE_DEV" &&
@@ -2163,7 +2166,7 @@ async function pollMarketData(ctx) {
           }
         }
         // 寻找新盘口套利低买单（开服前最后 5 小时彻底禁止新买！）
-        if (!didArb && !isFinal5h && curCop - keepCop >= 300) {
+        if (!didArb && !isFinal5h && curCop - keepCop >= minSurplus) {
           const cand = arbList.find(a =>
             (a.kind === "ARB" || a.kind === "BOOK") &&
             a.buyPrice > 0 &&
