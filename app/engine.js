@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.30.0";
+const VER = "2.31.0";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -2146,6 +2146,116 @@ async function executeExchangeSnipeDOM(ctx, kind, itemName, maxPrice) {
   }
 }
 
+// v2.31.0 全自动抢头矿建池（市场 → 资源 → 选中空池 → 做市 [data-tab="lp"] → 填入整备包数量+对应铜钱 → 确认建池，吃全服 10% 手续费！）
+async function executeSeedEmptyPoolDOM(ctx, assetId, assetName, assetQty, copperAmt) {
+  const { page, runtime } = ctx;
+  runtime.tradingLock = true;
+  try {
+    const alreadyOpen = await page.evaluate(() => !!document.querySelector('[role="dialog"][aria-label="交易"]:not([hidden])'));
+    if (!alreadyOpen) {
+      const opened = await page.evaluate(() => {
+        const mb = document.querySelector('button[data-ember-trade]:not(:disabled)')
+          || Array.from(document.querySelectorAll("button")).find(b => /^市场$|交易市场/.test((b.textContent || "").trim()) && !b.disabled);
+        if (mb) { mb.click(); return true; }
+        return false;
+      });
+      if (!opened) return false;
+      await page.waitForTimeout(800);
+    }
+
+    await page.evaluate(() => {
+      const dlg = document.querySelector('[role="dialog"][aria-label="交易"], .modal');
+      if (!dlg) return;
+      const t = Array.from(dlg.querySelectorAll("button")).find(b => /^资源$/.test((b.textContent || "").trim()));
+      if (t) t.click();
+    });
+    await page.waitForTimeout(650);
+
+    const picked = await page.evaluate(({ id, name }) => {
+      const exact = id ? document.querySelector(`button[data-cm="pool"][data-pool="${id}"]`) : null;
+      if (exact) { exact.click(); return true; }
+      const all = Array.from(document.querySelectorAll('button[data-cm="pool"]'));
+      const hit = all.find(b => (b.getAttribute("title") === name) || (b.getAttribute("aria-label") === name) || (b.textContent || "").includes(name));
+      if (hit) { hit.click(); return true; }
+      return false;
+    }, { id: assetId, name: assetName });
+    if (!picked) { await closeWorkspaceModals(page); return false; }
+    await page.waitForTimeout(550);
+
+    // 切到「做市」([data-cm="ticket-tab"][data-tab="lp"])
+    const lpOpened = await page.evaluate(() => {
+      const btn = document.querySelector('button[data-cm="ticket-tab"][data-tab="lp"], button[data-cm="mobile-ticket-tab"][data-tab="lp"]')
+        || Array.from(document.querySelectorAll("button")).find(b => !b.disabled && /^做市$|^流动性$/.test((b.textContent || "").trim()));
+      if (btn) { btn.click(); return true; }
+      return false;
+    });
+    if (!lpOpened) { await captureDebug(ctx, "seed_lp_tab_miss"); await closeWorkspaceModals(page); return false; }
+    await page.waitForTimeout(650);
+
+    // 填入资源数量与铜钱数量（根据标签/placeholder智能识别哪个是铜钱框、哪个是资源框）
+    const filled = await page.evaluate(({ qty, cop, name }) => {
+      const dlg = document.querySelector('[role="dialog"][aria-label="交易"], .modal') || document;
+      const inputs = Array.from(dlg.querySelectorAll('input[type="text"], input[type="number"], input[inputmode="decimal"]')).filter(el => {
+        const r = el.getBoundingClientRect();
+        return !el.disabled && !el.hidden && r.width > 30 && r.height > 14 && !/搜索|search/i.test((el.placeholder || "") + (el.getAttribute("aria-label") || ""));
+      });
+      if (inputs.length < 2) return { ok: false, count: inputs.length };
+      const setVal = (el, val) => {
+        el.focus();
+        const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")?.set;
+        if (setter) setter.call(el, String(val));
+        else el.value = String(val);
+        el.dispatchEvent(new Event("input", { bubbles: true }));
+        el.dispatchEvent(new Event("change", { bubbles: true }));
+      };
+      let copInp = inputs.find(i => /铜|copper/i.test((i.id || "") + (i.name || "") + (i.placeholder || "") + (i.closest("label")?.textContent || "") + (i.parentElement?.textContent || "")));
+      let resInp = inputs.find(i => i !== copInp && (new RegExp(name || "资源").test((i.placeholder || "") + (i.closest("label")?.textContent || "") + (i.parentElement?.textContent || "")) || true));
+      if (!copInp) { resInp = inputs[0]; copInp = inputs[1]; }
+      setVal(resInp, qty);
+      setVal(copInp, cop);
+      return { ok: true, count: inputs.length };
+    }, { qty: assetQty, cop: copperAmt, name: assetName });
+
+    if (!filled.ok) {
+      await captureDebug(ctx, "seed_lp_inputs");
+      await closeWorkspaceModals(page);
+      return false;
+    }
+    await page.waitForTimeout(450);
+
+    // 点「确认报价 / 添加流动性 / 建池」
+    const submitted = await page.evaluate(() => {
+      const dlg = document.querySelector('[role="dialog"][aria-label="交易"], .modal') || document;
+      const btn = dlg.querySelector('button[data-cm="quote"], button[data-cm="lp-add"], button[data-quick-confirm="true"]')
+        || Array.from(dlg.querySelectorAll("button")).find(b => !b.disabled && !b.hidden && /^(确认报价|添加流动性|注入流动性|创建底池|建池|确认添加)$/.test((b.textContent || "").trim()));
+      if (btn && !btn.disabled) { btn.click(); return true; }
+      return false;
+    });
+    if (!submitted) {
+      await captureDebug(ctx, "seed_lp_submit");
+      await closeWorkspaceModals(page);
+      return false;
+    }
+    await page.waitForTimeout(650);
+
+    // 二次确认
+    const confirmed = await page.evaluate(() => {
+      const ok = document.querySelector('button[data-market-review-confirm="true"], button[data-cm="confirm"]')
+        || Array.from(document.querySelectorAll("button")).find(b => !b.disabled && !b.hidden && /^(确认交易|确认添加|确认注入|确认建池|确认操作|确认|确定)$/.test((b.textContent || "").trim()));
+      if (ok) { ok.click(); return true; }
+      return false;
+    });
+    await page.waitForTimeout(1000);
+    await closeWorkspaceModals(page);
+    return confirmed;
+  } catch (e) {
+    await closeWorkspaceModals(page);
+    return false;
+  } finally {
+    runtime.tradingLock = false;
+  }
+}
+
 async function executeCraftArbDOM(ctx, recipeName, qty) {
   const { page, runtime, log } = ctx;
   runtime.tradingLock = true;
@@ -3079,6 +3189,56 @@ async function pollMarketData(ctx) {
               log(`✅ [S1利润锁金成功] 已把利润换回「金币」×${buyGoldAmt}（累计锁金 ${cfg.s1LockedGold} 金）！`);
             }
             didArb = true;
+          }
+        }
+
+        // 策略 0-LP（v2.31.0 全自动整备包抢头矿建池！趁 Ch.1~Ch.3 整备包全服空池，自动工坊合成→做市建头矿池，躺吃全服困难本玩家 10% 兑换手续费！）
+        if (!didArb && !isPreLaunch && canTownTrade && now - (runtime._lastSeedLpAt || 0) > 120000) {
+          if (!cfg.s1SeededPools) cfg.s1SeededPools = {};
+          const LP_KIT_TARGETS = [
+            { id: "expedition-kit-ch1", name: "雾川整备包", seedQty: 8, initPrice: 150 },
+            { id: "expedition-kit-ch2", name: "熔岩城整备包", seedQty: 6, initPrice: 250 },
+            { id: "expedition-kit-ch3", name: "冰霜城整备包", seedQty: 5, initPrice: 350 },
+          ];
+          for (const kt of LP_KIT_TARGETS) {
+            if (cfg.s1SeededPools[kt.id]) continue;
+            const kp = byId[kt.id];
+            if (!kp || kp.hasLiquidity) continue; // 必须还是空池才抢头矿！
+            const seedCopper = kt.seedQty * kt.initPrice;
+            if (curCop < seedCopper + 600) continue; // 建完池后至少保留 600 铜周转
+            if (now - (runtime._arbCooldowns["seedlp:" + kt.id] || 0) < 300000) continue;
+            runtime._lastSeedLpAt = now;
+            runtime._lastArbAt = now;
+            const heldK = invList.find(x => x.id === kt.id);
+            const haveQty = heldK ? heldK.qty : 0;
+            if (haveQty < kt.seedQty) {
+              const needMake = kt.seedQty - haveQty;
+              log(`🏗 [全自动抢头矿] 「${kt.name}」目前全服空池！先去工坊自动合成 ×${needMake}（准备按 ${kt.initPrice} 铜/个建头矿池吃 10% 手续费）…`);
+              const okMake = await executeCraftArbDOM(ctx, kt.name, needMake);
+              if (!okMake) {
+                runtime._arbCooldowns["seedlp:" + kt.id] = now;
+                log(`⚠ [抢头矿] 当前材料暂不够合成「${kt.name}」×${needMake}，5 分钟后再试`, "WARN");
+              } else {
+                log(`✅ [抢头矿备料完成] 已合成「${kt.name}」×${needMake}，下一轮立刻自动进「做市」建头矿池！`);
+                runtime.lastMarketPollAt = 0;
+              }
+              didArb = true;
+              break;
+            }
+            log(`🏆 [全自动抢头矿建池] 投入「${kt.name}」×${kt.seedQty} + ${seedCopper} 铜（初始定价 ${kt.initPrice} 铜/个），全自动建立头矿 LP 池！`);
+            const seeded = await executeSeedEmptyPoolDOM(ctx, kt.id, kt.name, kt.seedQty, seedCopper);
+            if (seeded) {
+              cfg.s1SeededPools[kt.id] = { at: nowStr(), qty: kt.seedQty, copper: seedCopper, initPrice: kt.initPrice };
+              saveConfig();
+              runtime.lastMarketPollAt = 0;
+              triggerBeep("整备包头矿建池成功");
+              log(`🎉 [头矿建池成功] 已自动抢建「${kt.name}」全服头矿池（初价 ${kt.initPrice} 铜），开始躺赚全服困难本 10% 兑换手续费！`);
+            } else {
+              runtime._arbCooldowns["seedlp:" + kt.id] = now;
+              log(`⚠ [抢头矿建池] 「${kt.name}」建池未确认（已抓拍 logs/debug/ 供核对），5 分钟后自动重试`, "WARN");
+            }
+            didArb = true;
+            break;
           }
         }
 
