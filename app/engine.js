@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.10.7";
+const VER = "2.10.8";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -1098,20 +1098,40 @@ async function stepFSM(ctx) {
       return;
     }
 
-    // ②-D 「电路能量不足」弹窗 → 有铜钱优先点「直接购买」补能量（全队满电路自动战斗+S1继承！），买不了再点「手动 + 队友 AI 继续出征」绝不卡死！
+    // ②-D 「电路能量不足」弹窗 → 先检查是否已有「确认交易」弹窗在最上层（防止点到背后「直接购买」死循环！），再按需最多买 10 点并轮询 3 秒点确认！
     if (s.energyLowOpen) {
-      if (now - runtime.lastClickAt >= 1500) {
+      if (now - (runtime._lastEnergyBuyAt || 0) >= 5000 && now - runtime.lastClickAt >= 1500) {
         runtime.lastClickAt = now;
-        const res = await page.evaluate(() => {
+        runtime._lastEnergyBuyAt = now;
+        // 1) 若「确认交易 / 确认购买」弹窗已经在最上层，直接先点确认！
+        const confirmedFirst = await page.evaluate(() => {
+          const c = Array.from(document.querySelectorAll("button")).find(b => {
+            if (b.disabled || b.hidden) return false;
+            const st = window.getComputedStyle(b);
+            if (st.display === "none" || st.visibility === "hidden") return false;
+            const r = b.getBoundingClientRect();
+            return r.width > 0 && r.height > 0 && /^(确认交易|确认购买|确认操作)$/.test((b.textContent || "").trim());
+          });
+          if (c) { c.click(); return (c.textContent || "").trim(); }
+          return "";
+        });
+        if (confirmedFirst) {
+          runtime._energyBuyFailStreak = 0;
+          await page.waitForTimeout(1200);
+          log(`✅ 自动点击「${confirmedFirst}」完成电路能量购买！`);
+          return;
+        }
+
+        const res = await page.evaluate((forceAi) => {
           const btns = Array.from(document.querySelectorAll("button")).filter(b => !b.hidden && window.getComputedStyle(b).display !== "none");
           const buyBtn = btns.find(b => /^直接购买$/.test((b.textContent || "").trim()));
           const dlg = buyBtn ? (buyBtn.closest('[role="dialog"], .modal, section, form') || document.body) : document.body;
           const dlgTxt = ((dlg && dlg.innerText) || "") + "\n" + ((document.body && document.body.innerText) || "");
           const qtyInp = (dlg && dlg.querySelector('input[type="number"], input')) || document.querySelector('input[type="number"]');
           const qtyVal = qtyInp ? parseInt(qtyInp.value || "0", 10) : 0;
-          const canBuy = !!(buyBtn && !buyBtn.disabled && buyBtn.getAttribute("aria-disabled") !== "true" && !/铜钱不足|无法购买/.test(dlgTxt) && qtyVal >= 1);
+          const canBuy = !forceAi && !!(buyBtn && !buyBtn.disabled && buyBtn.getAttribute("aria-disabled") !== "true" && !/铜钱不足|无法购买/.test(dlgTxt) && qtyVal >= 1);
           if (canBuy) {
-            // v2.10.7 每次按需最多买 10 点电路能量（够打 5 局，开服低价仅 ~730 铜，既不断档又不梭哈铜钱！）
+            // 每次按需最多买 10 点电路能量（够打 5 局，绝不梭哈铜钱！）
             if (qtyInp && qtyVal > 10) {
               const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")?.set;
               if (setter) setter.call(qtyInp, "10");
@@ -1128,22 +1148,44 @@ async function stepFSM(ctx) {
             return "ai";
           }
           return "";
-        });
+        }, (runtime._energyBuyFailStreak || 0) >= 3);
+
         if (res === "buy") {
-          await page.waitForTimeout(500);
-          // 若点「直接购买」后有二次确认框，自动点确认
-          await page.evaluate(() => {
-            const c = Array.from(document.querySelectorAll("button")).find(b => !b.disabled && /^确认购买$|^确认交易$|^确认操作$|^确认$/.test((b.textContent || "").trim()));
-            if (c) c.click();
-          });
-          log("⚡ 检测到「电路能量不足」弹窗，已自动点击「直接购买」用铜钱补满电路能量！");
+          // 轮询最多 3 秒等待「确认交易」弹窗出现并点击确认（防止服务器报价慢 600ms 漏点导致死循环！）
+          let confirmed = false;
+          for (let w = 0; w < 6; w++) {
+            await page.waitForTimeout(500);
+            const hit = await page.evaluate(() => {
+              const c = Array.from(document.querySelectorAll("button")).find(b => {
+                if (b.disabled || b.hidden) return false;
+                const st = window.getComputedStyle(b);
+                if (st.display === "none" || st.visibility === "hidden") return false;
+                const r = b.getBoundingClientRect();
+                return r.width > 0 && r.height > 0 && /^(确认购买|确认交易|确认操作|确认)$/.test((b.textContent || "").trim());
+              });
+              if (c) { c.click(); return true; }
+              return false;
+            });
+            if (hit) { confirmed = true; break; }
+          }
+          if (confirmed) {
+            runtime._energyBuyFailStreak = 0;
+            await page.waitForTimeout(1000);
+            log("⚡ 检测到「电路能量不足」弹窗，已自动点击「直接购买 → 确认交易」补满电路能量！");
+          } else {
+            runtime._energyBuyFailStreak = (runtime._energyBuyFailStreak || 0) + 1;
+            log(`⚠ 点击「直接购买」后 3s 未出现确认框（连续第 ${runtime._energyBuyFailStreak} 次），稍后重试或兜底`, "WARN");
+          }
         } else if (res === "ai") {
+          runtime._energyBuyFailStreak = 0;
           runtime.enteringUntil = now + 6000;
           runtime._enteredManualAt = now;
-          log("⚡ 检测到「电路能量不足」且铜钱不足，自动点击「手动 + 队友 AI 继续出征」不卡死！");
+          log("⚡ 检测到「电路能量不足」且无法购买，自动点击「手动 + 队友 AI 继续出征」不卡死！");
         }
       }
       return;
+    } else {
+      runtime._energyBuyFailStreak = 0;
     }
 
     // ③ 副本战斗中
