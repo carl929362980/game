@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.14.1";
+const VER = "2.14.2";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -2204,6 +2204,12 @@ async function pollMarketData(ctx) {
           if (cfg.s1EnergyWave && cfg.s1EnergyWave.qty > 0 && !cfg.s1WaveBasket["circuit-energy"]) {
             cfg.s1WaveBasket["circuit-energy"] = { qty: cfg.s1EnergyWave.qty, totalCost: cfg.s1EnergyWave.totalCost };
           }
+          // v2.14.2 药水紧跟大部队节奏（防过气砸手里！）：
+          // - 只要「蓝瓶·高阶 (potion-energy-40)」尚未建池且开服未满 72 小时 → 波段做「蓝瓶·基础」；
+          // - 一旦「蓝瓶·高阶」建池起量（或开服满 72 小时）→ 立刻停止新买「蓝瓶·基础」（只卖不买防接盘），自动切换潜伏「蓝瓶·高阶」！
+          const highPotPool = byId["potion-energy-40"];
+          const highPotActive = !!(highPotPool && highPotPool.hasLiquidity && highPotPool.price >= 50);
+          const pastBasicWindow = (now - S1_LAUNCH_MS) > 72 * 3600 * 1000;
           const WAVE_TARGETS = [
             { id: "circuit-energy", name: "电路能量", maxBuy: 180, maxBudget: 7500, batchMax: 12, tpMult: 1.9, keepMin: 4, reserveCop: 2000 },
             { id: "mat-ch1-ferry-heart", name: "渡灯心", maxBuy: 35, maxBudget: 600, batchMax: 10, tpMult: 1.65, keepMin: 0, reserveCop: 3500 },
@@ -2211,7 +2217,8 @@ async function pollMarketData(ctx) {
             { id: "alk-common-2", name: "硫火砂", maxBuy: 15, maxBudget: 600, batchMax: 25, tpMult: 1.8, keepMin: 0, reserveCop: 3500 },
             { id: "alk-essence-2", name: "赤硫精", maxBuy: 25, maxBudget: 600, batchMax: 15, tpMult: 1.8, keepMin: 0, reserveCop: 3500 },
             { id: "awakening-dust", name: "凝辉砂", maxBuy: 35, maxBudget: 800, batchMax: 15, tpMult: 1.8, keepMin: 0, reserveCop: 3500 },
-            { id: "potion-energy", name: "蓝瓶·基础", maxBuy: 40, maxBudget: 600, batchMax: 10, tpMult: 1.8, keepMin: 2, reserveCop: 3500 },
+            { id: "potion-energy", name: "蓝瓶·基础", maxBuy: (highPotActive || pastBasicWindow) ? 0 : 40, maxBudget: 600, batchMax: 10, tpMult: (highPotActive || pastBasicWindow) ? 1.15 : 1.8, keepMin: 2, reserveCop: 3500 },
+            { id: "potion-energy-40", name: "蓝瓶·高阶", maxBuy: highPotActive ? 160 : 0, maxBudget: 1200, batchMax: 8, tpMult: 1.8, keepMin: 2, reserveCop: 3500 },
           ];
           if (now - (runtime._lastWaveTradeAt || 0) > 100000) {
             // 先扫描所有波段仓是否到达翻倍/高倍止盈线
