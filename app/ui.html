@@ -199,19 +199,21 @@
     </div>
 
     <div class="panel" style="border-color:#7d5a24;background:#20180e">
-      <div style="font-weight:700;color:#ffd98a;font-size:12px">💎 S1 清档保值比价 & 自动囤「电路能量」</div>
-      <div id="v-s1-cmp" style="font-size:11.5px;color:#e6cfa5;line-height:1.5">正在计算比价…</div>
-      <div class="row">
-        <span>保留铜钱 / 能量最高买价</span>
-        <div style="display:flex;gap:4px;align-items:center">
-          <input id="inp-keep-cop" type="number" value="1000" min="0" style="width:66px" title="至少保留多少铜钱周转" />
-          <span>/</span>
-          <input id="inp-max-en" type="number" value="2500" min="100" style="width:66px" title="电路能量超过此铜价不买防接盘" />
+      <div style="font-weight:700;color:#ffd98a;font-size:12px" id="v-s1-title">🚀 S1 正式服经商滚雪球控制台</div>
+      <div id="v-s1-cmp" style="font-size:11.5px;color:#e6cfa5;line-height:1.5">正在加载 S1 实时行情…</div>
+      <div id="v-s1-prelaunch-box">
+        <div class="row">
+          <span>保留铜钱 / 能量最高买价</span>
+          <div style="display:flex;gap:4px;align-items:center">
+            <input id="inp-keep-cop" type="number" value="1000" min="0" style="width:66px" title="至少保留多少铜钱周转" />
+            <span>/</span>
+            <input id="inp-max-en" type="number" value="2500" min="100" style="width:66px" title="电路能量超过此铜价不买防接盘" />
+          </div>
         </div>
-      </div>
-      <div class="checks">
-        <label style="color:#ffd98a"><input id="chk-s1-en" type="checkbox" /> 自动用多余铜钱囤「电路能量」</label>
-        <label><input id="chk-s1-sell" type="checkbox" /> 顺带自动卖高价普通材料变现</label>
+        <div class="checks">
+          <label style="color:#ffd98a"><input id="chk-s1-en" type="checkbox" /> 自动用多余铜钱囤「电路能量」</label>
+          <label><input id="chk-s1-sell" type="checkbox" /> 顺带自动卖高价普通材料变现</label>
+        </div>
       </div>
     </div>
 
@@ -542,9 +544,17 @@
 
         const s1 = mk.s1Compare;
         if (s1) {
-          const gemTxt = s1.cheapestGem ? ` · 最便宜宝石 ${s1.cheapestGem.name} (${fmtNum(s1.cheapestGem.price)}铜)` : "";
-          const phaseLine = mk.s1Phase ? `<div style="color:#f5c76e;font-size:11px;margin-top:2px">${mk.s1Phase}</div>` : "";
-          $("v-s1-cmp").innerHTML = `<div>电路能量 <b>${fmtNum(s1.enPrice)}</b> 铜 · 金币 <b>${fmtNum(s1.goldPrice)}</b> 铜${gemTxt}</div><div style="color:#9fe09a;font-weight:700">${s1.recommend}</div>${phaseLine}`;
+          const isOff = !!s1.isS1Official;
+          const preBox = $("v-s1-prelaunch-box");
+          if (preBox) preBox.style.display = isOff ? "none" : "";
+          const titleEl = $("v-s1-title");
+          if (titleEl) titleEl.textContent = isOff ? "🚀 S1 正式服经商滚雪球控制台" : "💎 S1 清档保值比价 & 自动囤「电路能量」";
+          const gemTxt = s1.cheapestGem ? ` · 最低宝石 ${s1.cheapestGem.name} (${fmtNum(s1.cheapestGem.price)}铜)` : "";
+          const waveTxt = isOff
+            ? `<div style="color:#ffd98a;font-size:11px;margin-top:2px">本金状态：${s1.splitDone ? "✅ 0.3金本金已到位" : "⏳ 回城自动拆 0.3 金启动"} · 能量波段仓：<b>${s1.waveQty || 0}/60</b>${s1.waveAvg ? `（均价 ${s1.waveAvg}铜 → 止盈 ${s1.waveAvg * 2}铜）` : "（≤160铜自动分批建仓）"}</div>`
+            : "";
+          const phaseLine = mk.s1Phase ? `<div style="color:#b8a37e;font-size:10.5px;margin-top:2px">${mk.s1Phase}</div>` : "";
+          $("v-s1-cmp").innerHTML = `<div>电路能量 <b>${fmtNum(s1.enPrice)}</b> 铜 · 金币 <b>${fmtNum(s1.goldPrice)}</b> 铜${gemTxt}</div><div style="color:#9fe09a;font-weight:700">${s1.recommend}</div>${waveTxt}${phaseLine}`;
         }
 
         // 渲染 4 合一套利/做市/工坊/错价捡漏/高抛机会榜

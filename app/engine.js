@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.13.0";
+const VER = "2.13.1";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -1831,11 +1831,34 @@ async function pollMarketData(ctx) {
         }
       }
 
-      // 初始化经商盈亏账本
-      if (!runtime.marketData.ledger) {
+      // 初始化经商盈亏账本（进入 S1 正式服后自动清零旧测试服 133 笔账本，仅一次！）
+      if (!runtime.marketData.ledger || (now >= S1_LAUNCH_MS && !cfg.s1LedgerResetDone)) {
         runtime.marketData.ledger = { sellCopper: 0, buyCopper: 0, arbProfit: 0, boughtEnergy: 0 };
+        runtime.marketData.tradeCount = 0;
+        if (now >= S1_LAUNCH_MS && !cfg.s1LedgerResetDone) {
+          cfg.s1LedgerResetDone = true;
+          saveConfig();
+          log("📒 已自动归零测试服旧账本，开始独立统计 S1 正式服真实经商盈亏！");
+        }
       }
       const ledger = runtime.marketData.ledger;
+
+      // 实时刷新面板比价与 S1 波段仓状态（彻底消除测试服过时 2.36M 显示）
+      const ewSnap = cfg.s1EnergyWave || { qty: 0, totalCost: 0 };
+      runtime.marketData.s1Compare = {
+        enPrice: Math.round(enPrice),
+        goldPrice: Math.round(goldPrice),
+        cheapestGem: runtime._cheapestGem || null,
+        isS1Official: now >= S1_LAUNCH_MS,
+        splitDone: !!cfg.s1CapitalSplit03Done,
+        waveQty: ewSnap.qty || 0,
+        waveAvg: ewSnap.qty > 0 ? Math.round(ewSnap.totalCost / ewSnap.qty) : 0,
+        recommend: now >= S1_LAUNCH_MS
+          ? (enPrice > 0 && enPrice <= 160
+            ? `电路能量 ${Math.round(enPrice)} 铜（≤160 黄金坑，自动分批低吸吃翻倍主升浪！）`
+            : `电路能量 ${Math.round(enPrice)} 铜 · 金币 ${Math.round(goldPrice)} 铜（24h 扫盘套利中）`)
+          : `测试服清档保值：电路能量 ${Math.round(enPrice)} 铜`,
+      };
 
       // v2.12.0 全市场 300 池 + 波段插针抄底(DIP_BUY) + 空池头矿(LP_EMPTY) + 工坊合成 + 订单簿做市 + 自由市场错价捡漏 6 合一经商雷达
       if (!runtime._priceHist) runtime._priceHist = {};
