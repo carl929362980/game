@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.15.4";
+const VER = "2.16.0";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -1676,6 +1676,116 @@ async function executeExchangeSnipeDOM(ctx, kind, itemName, maxPrice) {
   }
 }
 
+async function executeCraftArbDOM(ctx, recipeName, qty) {
+  const { page, runtime, log } = ctx;
+  runtime.tradingLock = true;
+  try {
+    // 1) 打开「工坊」面板
+    const opened = await page.evaluate(() => {
+      const fb = Array.from(document.querySelectorAll("button")).find(b => !b.disabled && /^工坊$/.test((b.textContent || "").trim()))
+        || document.querySelector('nav.ws-main-nav button[data-ws-go="forge"]');
+      if (fb) { fb.click(); return true; }
+      return false;
+    });
+    if (!opened) return false;
+    await page.waitForTimeout(850);
+
+    // 2) 在工坊各分类页签 [data-forge-tab] 里寻找目标配方（血瓶·基础 / 蓝瓶·基础 等）
+    const findAndClickRecipe = async () => {
+      return await page.evaluate((target) => {
+        const btns = Array.from(document.querySelectorAll("button, li, .recipe-item, .forge-item")).filter(el => {
+          if (el.disabled || el.hidden) return false;
+          const st = window.getComputedStyle(el);
+          if (st.display === "none" || st.visibility === "hidden") return false;
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0 && (el.textContent || "").includes(target);
+        });
+        // 优先选更具体的子按钮/卡片
+        const hit = btns.find(el => (el.textContent || "").trim().length < 60) || btns[0];
+        if (hit) { hit.click(); return true; }
+        return false;
+      }, recipeName);
+    };
+
+    let foundRecipe = await findAndClickRecipe();
+    if (!foundRecipe) {
+      const tabCount = await page.evaluate(() => document.querySelectorAll("[data-forge-tab]").length);
+      for (let i = 0; i < Math.min(8, tabCount); i++) {
+        await page.evaluate((idx) => {
+          const tabs = document.querySelectorAll("[data-forge-tab]");
+          if (tabs[idx] && !tabs[idx].disabled) tabs[idx].click();
+        }, i);
+        await page.waitForTimeout(450);
+        foundRecipe = await findAndClickRecipe();
+        if (foundRecipe) break;
+      }
+    }
+    if (!foundRecipe) {
+      await captureDebug(ctx, "forge_craft_miss");
+      await closeWorkspaceModals(page);
+      return false;
+    }
+    await page.waitForTimeout(500);
+
+    // 3) 填入合成数量（绝不勾选「使用绑定库存」，保证成品 100% 可交易！）
+    await page.evaluate((wantQty) => {
+      const inps = Array.from(document.querySelectorAll('input[type="number"], input[name*="qty"], input[name*="count"]')).filter(el => {
+        const r = el.getBoundingClientRect();
+        return !el.disabled && !el.hidden && r.width > 0 && r.height > 0;
+      });
+      const inp = inps[0];
+      if (inp) {
+        const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")?.set;
+        if (setter) setter.call(inp, String(wantQty));
+        else inp.value = String(wantQty);
+        inp.dispatchEvent(new Event("input", { bubbles: true }));
+        inp.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+    }, qty);
+    await page.waitForTimeout(350);
+
+    // 4) 点击「制作 / 合成 / 炼制 / 开始制作」并确认弹窗
+    const craftClicked = await page.evaluate(() => {
+      const btns = Array.from(document.querySelectorAll("button")).filter(b => {
+        if (b.disabled || b.hidden) return false;
+        const st = window.getComputedStyle(b);
+        if (st.display === "none" || st.visibility === "hidden") return false;
+        const r = b.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      });
+      const cb = btns.find(b => /^(制作|合成|炼制|开始制作|确认制作|打造|合成\s*·)/.test((b.textContent || "").trim()));
+      if (cb) { cb.click(); return (cb.textContent || "").trim(); }
+      return "";
+    });
+    if (!craftClicked) {
+      await captureDebug(ctx, "forge_craft_btn_miss");
+      await closeWorkspaceModals(page);
+      return false;
+    }
+    await page.waitForTimeout(600);
+    // 若有二次确认框则点确认（若提示使用绑定材料则取消！）
+    await page.evaluate(() => {
+      const btns = Array.from(document.querySelectorAll("button")).filter(b => !b.disabled && !b.hidden && b.getBoundingClientRect().width > 0);
+      const confirmBtn = btns.find(b => /^(确认制作|确认合成|确认操作|确认|确定)$/.test((b.textContent || "").trim()));
+      const cancelBtn = btns.find(b => /^取消$/.test((b.textContent || "").trim()));
+      if (confirmBtn && cancelBtn) {
+        const dlg = confirmBtn.closest('[role="dialog"], .modal, section, div');
+        if (dlg && /绑定/.test(dlg.textContent || "")) cancelBtn.click();
+        else confirmBtn.click();
+      }
+    });
+    await page.waitForTimeout(900);
+    await closeWorkspaceModals(page);
+    return true;
+  } catch (e) {
+    log("⚠ 工坊自动合成异常：" + String(e.message || e), "WARN");
+    await closeWorkspaceModals(page);
+    return false;
+  } finally {
+    runtime.tradingLock = false;
+  }
+}
+
 async function pollMarketData(ctx) {
   const { page, cfg, runtime, log, saveConfig, triggerBeep } = ctx;
   if (!page || page.isClosed() || runtime.marketBusy) return;
@@ -2333,6 +2443,47 @@ async function pollMarketData(ctx) {
               log(`✅ [S1利润锁金成功] 已把利润换回「金币」×${buyGoldAmt}（累计锁金 ${cfg.s1LockedGold} 金）！`);
             }
             didArb = true;
+          }
+        }
+
+        // 策略 0-C（S1 工坊套利全自动实盘）：利用库存原料在工坊合成暴利药水（净利 ≥+35%），合成完立刻去市场卖出落袋（单批最多 5 瓶防砸穿浅池！）
+        if (!didArb && !isPreLaunch && now - (runtime._lastCraftArbAt || 0) > 150000) {
+          const craftCand = arbList.find(a => a.kind === "CRAFT" && a.spreadPct >= 35 && now - (runtime._arbCooldowns["craft:" + a.id] || 0) > 600000);
+          if (craftCand) {
+            const rec = CRAFT_RECIPES.find(r => r.outId === craftCand.id);
+            if (rec) {
+              let maxMake = 5;
+              for (const m of rec.mats) {
+                const heldM = invList.find(x => x.id === m.id);
+                const avail = heldM ? heldM.qty : 0;
+                maxMake = Math.min(maxMake, Math.floor(avail / m.qty));
+              }
+              if (maxMake >= 1 && curCop >= rec.fee * maxMake + 100) {
+                runtime._lastArbAt = now;
+                runtime._lastCraftArbAt = now;
+                log(`⚗ [工坊套利实盘] 发现暴利 ${rec.outName}（+${craftCand.spreadPct}%，现价 ${craftCand.sellPrice} 铜），用库存原料自动合成 ×${maxMake}！`);
+                const crafted = await executeCraftArbDOM(ctx, rec.outName, maxMake);
+                if (crafted) {
+                  await page.waitForTimeout(800);
+                  const sold = await executeResourceTradeDOM(ctx, rec.outId, rec.outName, "sell", maxMake);
+                  if (sold) {
+                    runtime.marketData.tradeCount++;
+                    const gross = Math.round(craftCand.sellPrice * maxMake * 0.90);
+                    const estNet = Math.round(gross - craftCand.buyPrice * maxMake);
+                    ledger.sellCopper += gross;
+                    ledger.arbProfit += estNet;
+                    triggerBeep("工坊套利落袋");
+                    log(`✅ [工坊套利落袋] 合成并卖出 ${rec.outName} ×${maxMake}，估算净赚 +${estNet} 铜！`);
+                  } else {
+                    log(`⚠ [工坊套利] 已合成 ${rec.outName} ×${maxMake}，但卖出未确认（留在仓库待后续止盈）`, "WARN");
+                  }
+                } else {
+                  runtime._arbCooldowns["craft:" + rec.outId] = now;
+                  log(`⚠ [工坊套利] 合成 ${rec.outName} 未确认，已抓拍 logs/debug/ 供核对（冷却 10 分钟）`, "WARN");
+                }
+                didArb = true;
+              }
+            }
           }
         }
 
