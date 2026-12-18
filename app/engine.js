@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.15.1";
+const VER = "2.15.2";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -2254,20 +2254,30 @@ async function pollMarketData(ctx) {
                 }
               }
             }
-            // 再扫描处于低位黄金坑且未满仓的波段标的（严守单标的预算上限与现金流保底！）
+            // v2.15.2 轮询均匀建仓：按「当前已投比例 totalCost/maxBudget 最低」排序，避免一直死买电路能量而错过药水/2章材料起飞前的低位潜伏！
             if (!didArb) {
-              for (const wt of WAVE_TARGETS) {
+              const sortedCands = WAVE_TARGETS
+                .filter(wt => {
+                  const p = byId[wt.id];
+                  if (!p || !p.hasLiquidity || p.price <= 0 || p.price > wt.maxBuy) return false;
+                  if (now - (runtime._arbCooldowns["wave:" + wt.id] || 0) < 300000) return false;
+                  const pos = cfg.s1WaveBasket[wt.id] || { qty: 0, totalCost: 0 };
+                  return (wt.maxBudget - pos.totalCost) >= p.price * 1.2 && curCop >= wt.reserveCop + p.price * 1.2;
+                })
+                .sort((a, b) => {
+                  const pa = (cfg.s1WaveBasket[a.id]?.totalCost || 0) / a.maxBudget;
+                  const pb = (cfg.s1WaveBasket[b.id]?.totalCost || 0) / b.maxBudget;
+                  return pa - pb;
+                });
+              for (const wt of sortedCands) {
                 const p = byId[wt.id];
-                if (!p || !p.hasLiquidity || p.price <= 0 || p.price > wt.maxBuy) continue;
-                if (now - (runtime._arbCooldowns["wave:" + wt.id] || 0) < 300000) continue;
                 const pos = cfg.s1WaveBasket[wt.id] || (cfg.s1WaveBasket[wt.id] = { qty: 0, totalCost: 0 });
                 const remainBudget = wt.maxBudget - pos.totalCost;
-                if (remainBudget < p.price * 1.2 || curCop < wt.reserveCop + p.price * 1.2) continue;
                 const buyQty = Math.min(wt.batchMax, Math.floor(Math.min(remainBudget, curCop - wt.reserveCop) / (p.price * 1.15)));
                 if (buyQty >= 1) {
                   runtime._lastArbAt = now;
                   runtime._lastWaveTradeAt = now;
-                  log(`📈 [S1波段潜伏] ${wt.name} 现价 ${Math.round(p.price)} 铜（≤${wt.maxBuy} 铜低位），分批低吸 ×${buyQty}（已投 ${Math.round(pos.totalCost)}/${wt.maxBudget} 铜）…`);
+                  log(`📈 [S1轮询潜伏] ${wt.name} 现价 ${Math.round(p.price)} 铜（≤${wt.maxBuy} 铜低位），分批低吸 ×${buyQty}（已投 ${Math.round(pos.totalCost)}/${wt.maxBudget} 铜）…`);
                   const ok = await executeResourceTradeDOM(ctx, wt.id, wt.name, "buy", buyQty);
                   if (ok) {
                     runtime.marketData.tradeCount++;
@@ -2278,7 +2288,7 @@ async function pollMarketData(ctx) {
                     pos.totalCost += spent;
                     if (wt.id === "circuit-energy") cfg.s1EnergyWave = { qty: pos.qty, totalCost: pos.totalCost };
                     saveConfig();
-                    log(`✅ [S1波段建仓成功] ${wt.name} ×${buyQty}（累计 ${pos.qty} 个，均价 ${Math.round(pos.totalCost / pos.qty)} 铜，目标 ${Math.round((pos.totalCost / pos.qty) * wt.tpMult)} 铜止盈）！`);
+                    log(`✅ [S1轮询建仓成功] ${wt.name} ×${buyQty}（累计 ${pos.qty} 个，均价 ${Math.round(pos.totalCost / pos.qty)} 铜，目标 ${Math.round((pos.totalCost / pos.qty) * wt.tpMult)} 铜止盈）！`);
                   } else {
                     runtime._arbCooldowns["wave:" + wt.id] = now;
                   }
