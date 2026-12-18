@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.19.3";
+const VER = "2.19.8";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -685,109 +685,128 @@ async function autoBuyAndUseFatigueCard(ctx) {
   const { page, runtime, log } = ctx;
   runtime.tradingLock = true;
   try {
-    // 1) 先检查背包是否已经有体力重置卡；没有就去「市场 → 商城」花 0.2 金买 1 张！
-    const inv = (runtime.marketData && Array.isArray(runtime.marketData.inventory)) ? runtime.marketData.inventory : [];
-    const hasCard = inv.some(x => (x.id === "fatigue-reset" || /体力重置卡|疲劳重置卡/.test(x.name || "")) && x.qty > 0);
-    if (!hasCard) {
-      const opened = await page.evaluate(() => {
-        const mb = Array.from(document.querySelectorAll("button")).find(b => !b.disabled && /^市场$|交易市场/.test((b.textContent || "").trim()));
-        if (mb) { mb.click(); return true; }
+    // v2.19.6: 精确操作「出征」(#mobile-depart) 面板内 [data-supply-row="fatigue"]：
+    //  1) 有库存卡 (×N > 0) → 直接点 button[data-fatigue-control="fatigue.reset"]「使用」免费恢复 600 体力！
+    //  2) 无库存卡且金币 ≥ 0.29 (留 ≥0.10 金压舱) → 点 button[data-v357-special-purchase="reset"]「购买」(0.20 金) → 再点「使用」恢复 600 体力！
+    const alreadyOpen = await page.evaluate(() => !!document.querySelector('[data-supply-row="fatigue"]'));
+    if (!alreadyOpen) {
+      const openedDepart = await page.evaluate(() => {
+        const b = document.querySelector("#mobile-depart");
+        if (b && !b.disabled) { b.click(); return true; }
         return false;
       });
-      if (!opened) return false;
-      await page.waitForTimeout(1300);
+      if (!openedDepart) return false;
+      await page.waitForTimeout(1000);
+    }
 
-      for (let t = 0; t < 3; t++) {
-        try {
-          const loc = page.locator('[role="dialog"][aria-label="交易"] button[data-main="shop"]:visible').first();
-          if (await loc.count()) await loc.click({ timeout: 3000 });
-        } catch (e) { }
-        await page.waitForTimeout(1200);
-        const isShopActive = await page.evaluate(() => {
-          const st = document.querySelector('[role="dialog"][aria-label="交易"] button[data-main="shop"]');
-          return !!(st && st.classList.contains("active"));
-        });
-        if (isShopActive) break;
-      }
+    const closeDepartModal = async () => {
+      await page.evaluate(() => {
+        const cb = document.querySelector(".regional-map-modal button.close-modal");
+        if (cb && !cb.disabled) cb.click();
+      });
+      await closeWorkspaceModals(page);
+    };
 
-      const buyClicked = await page.evaluate(() => {
-        const cards = Array.from(document.querySelectorAll("article, section, li, .shop-card, .store-item, div")).filter(el => {
-          const r = el.getBoundingClientRect();
-          const t = (el.textContent || "");
-          return r.width > 60 && r.height > 40 && r.width < 600 && /体力重置卡|疲劳重置卡/.test(t);
+    const info = await page.evaluate(() => {
+      const row = document.querySelector('[data-supply-row="fatigue"]');
+      if (!row) return null;
+      const cntTxt = (row.querySelector('.v457-supply-count')?.textContent || "").trim();
+      const m = cntTxt.match(/(\d+)/);
+      const count = m ? Number(m[1]) : 0;
+      const useBtn = row.querySelector('button[data-fatigue-control="fatigue.reset"]');
+      const buyBtn = row.querySelector('button[data-v357-special-purchase="reset"]');
+      const alreadyFull = !!(useBtn && useBtn.disabled && /已满|full/i.test(useBtn.getAttribute("title") || ""));
+      return {
+        count,
+        alreadyFull,
+        hasUse: !!(useBtn && !useBtn.disabled),
+        hasBuy: !!(buyBtn && !buyBtn.disabled),
+      };
+    });
+
+    if (!info) {
+      await captureDebug(ctx, "dungeon_fatigue_row_missing");
+      await closeDepartModal();
+      return false;
+    }
+
+    if (info.alreadyFull) {
+      // 小镇右上角 HUD 缓存未刷新，但服务端已确认「体力已满」(600/600)！给 35 秒放行窗口让状态机直接进本触发 HUD 同步
+      runtime._fatigueOverrideUntil = Date.now() + 35000;
+      await closeDepartModal();
+      log(`⚡ 服务端确认体力已满 600/600（库存剩余重置卡 ×${info.count}），绕过小镇旧缓存立刻出征推图！`);
+      return true;
+    }
+
+    const clickConfirm = async () => {
+      await page.waitForTimeout(650);
+      return await page.evaluate(() => {
+        const ok = Array.from(document.querySelectorAll("button")).find(b => {
+          if (b.disabled || b.hidden) return false;
+          const r = b.getBoundingClientRect();
+          if (r.width <= 0) return false;
+          const t = (b.textContent || "").trim();
+          return /^(确认使用|确认购买|确认支付|确认交易|确认操作|确认|确定)$/.test(t);
         });
-        cards.sort((a, b) => (a.textContent || "").length - (b.textContent || "").length);
-        for (const c of cards) {
-          const btn = Array.from(c.querySelectorAll("button")).find(b => !b.disabled && !b.hidden && /购买|0\.2|兑换/.test((b.textContent || "").trim()));
-          if (btn) { btn.click(); return (btn.textContent || "").trim(); }
-        }
+        if (ok) { ok.click(); return (ok.textContent || "").trim(); }
         return "";
       });
-      if (!buyClicked) {
-        await captureDebug(ctx, "shop_fatigue_card");
+    };
+
+    const curGoldBal = Number((runtime.marketData && runtime.marketData.goldBalance) || 0);
+    let boughtNow = false;
+
+    if (info.count <= 0) {
+      if (curGoldBal < 0.29 || !info.hasBuy) {
+        log(`⏸ 体力重置卡库存为 0 且金币 (${curGoldBal.toFixed(2)} < 0.29) 不足安全线，暂不购卡，切入经商模式`);
         await closeWorkspaceModals(page);
         return false;
       }
-      await page.waitForTimeout(700);
       await page.evaluate(() => {
-        const ok = Array.from(document.querySelectorAll("button")).find(b => !b.disabled && !b.hidden && b.getBoundingClientRect().width > 0 && /^(确认购买|确认交易|确认操作|确认|确定)$/.test((b.textContent || "").trim()));
-        if (ok) ok.click();
+        const btn = document.querySelector('[data-supply-row="fatigue"] button[data-v357-special-purchase="reset"]');
+        if (btn && !btn.disabled) btn.click();
       });
+      await clickConfirm();
       await page.waitForTimeout(1200);
-      log("🎫 已在「商城」自动用 0.2 金币买入 1 张「体力重置卡」！准备使用恢复 600 体力…");
-      await closeWorkspaceModals(page);
-      await page.waitForTimeout(500);
+      boughtNow = true;
+      log("🎫 已自动花费 0.20 金币系统购入 1 张「体力重置卡」！准备立即使用恢复 600 体力…");
     }
 
-    // 2) 打开「备战 → 行囊」找到「体力重置卡」点使用
-    const openedBag = await page.evaluate(() => {
-      const b = document.querySelector('nav.ws-main-nav button[data-ws-go="party"], nav.ws-main-nav button[data-ws-go="bag"]');
-      if (b && !b.disabled) { b.click(); return true; }
+    // 点「使用」恢复至 600/600 体力
+    const useClicked = await page.evaluate(() => {
+      const btn = document.querySelector('[data-supply-row="fatigue"] button[data-fatigue-control="fatigue.reset"]');
+      if (btn && !btn.disabled) { btn.click(); return true; }
       return false;
     });
-    if (!openedBag) return false;
-    await page.waitForTimeout(700);
+    if (!useClicked) {
+      await captureDebug(ctx, "dungeon_fatigue_use_miss");
+      await closeWorkspaceModals(page);
+      return false;
+    }
+    await clickConfirm();
+    await page.waitForTimeout(1300);
 
-    await page.evaluate(() => {
-      const tab = document.querySelector('.ws-tabs button[data-ws-go="bag"]')
-        || Array.from(document.querySelectorAll("button")).find(b => !b.disabled && /^行囊$|^背包$/.test((b.textContent || "").trim()));
-      if (tab) tab.click();
+    const afterInfo = await page.evaluate(() => {
+      const row = document.querySelector('[data-supply-row="fatigue"]');
+      const useBtn = row && row.querySelector('button[data-fatigue-control="fatigue.reset"]');
+      const fullByBtn = !!(useBtn && useBtn.disabled && /已满|full/i.test(useBtn.getAttribute("title") || ""));
+      const el = document.querySelector("#live-dungeon-fatigue") || document.body;
+      const m = (el.textContent || "").match(/体力\s*(\d+)\s*\/\s*(\d+)/);
+      return { fullByBtn, hudFat: m ? Number(m[1]) : null };
     });
-    await page.waitForTimeout(600);
 
-    const used = await page.evaluate(async () => {
-      const searchInp = Array.from(document.querySelectorAll('input[placeholder*="搜索"], input[type="search"]')).find(el => !el.disabled && el.getBoundingClientRect().width > 40);
-      if (searchInp) {
-        const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")?.set;
-        if (setter) setter.call(searchInp, "体力重置卡");
-        else searchInp.value = "体力重置卡";
-        searchInp.dispatchEvent(new Event("input", { bubbles: true }));
-        searchInp.dispatchEvent(new Event("change", { bubbles: true }));
-        await new Promise(r => setTimeout(r, 350));
-      }
-      const tiles = Array.from(document.querySelectorAll("button.bag-item, button.ws-rarity-item, button[data-item]")).filter(el => !el.disabled && el.getBoundingClientRect().width >= 28);
-      const hit = tiles.find(t => ((t.getAttribute("title") || "") + (t.getAttribute("aria-label") || "") + (t.textContent || "")).includes("体力重置卡")) || tiles[0];
-      if (!hit) return false;
-      hit.click();
-      await new Promise(r => setTimeout(r, 400));
-      const useBtn = Array.from(document.querySelectorAll("button")).find(b => !b.disabled && !b.hidden && b.getBoundingClientRect().width > 0 && /^(使用|立即使用|使用道具|使用 1 个)$/.test((b.textContent || "").trim()));
-      if (!useBtn) return false;
-      useBtn.click();
-      await new Promise(r => setTimeout(r, 500));
-      const c = Array.from(document.querySelectorAll("button")).find(b => !b.disabled && !b.hidden && b.getBoundingClientRect().width > 0 && /^(确认使用|确认操作|确认|确定)$/.test((b.textContent || "").trim()));
-      if (c) c.click();
+    await closeDepartModal();
+
+    if (afterInfo.fullByBtn || (afterInfo.hudFat !== null && afterInfo.hudFat >= 25)) {
+      runtime._fatigueOverrideUntil = Date.now() + 35000;
+      const src = boughtNow ? "0.20 金币新购" : `免费库存（原存 ×${info.count}，剩余 ×${Math.max(0, info.count - 1)}）`;
+      log(`⚡ 已自动使用「体力重置卡」(${src})！体力已恢复至 600/600，立刻满血继续推图冲级！`);
+      runtime.lastMarketPollAt = 0;
       return true;
-    });
-    await page.waitForTimeout(900);
-    if (!used) {
-      await captureDebug(ctx, "use_fatigue_card");
-      await closeWorkspaceModals(page);
-      return false;
     }
-    await closeWorkspaceModals(page);
-    log("⚡ 已自动使用「体力重置卡」！体力已重置回 600/600，立刻满血继续推图冲级！");
-    runtime.lastMarketPollAt = 0;
-    return true;
+
+    await captureDebug(ctx, "dungeon_fatigue_after");
+    return false;
   } catch (e) {
     log("⚠ 自动买/用体力重置卡异常：" + String(e.message || e), "WARN");
     await closeWorkspaceModals(page);
@@ -1491,14 +1510,14 @@ async function stepFSM(ctx) {
       }
 
       const needFat = cfg.difficulty === "hard" ? Math.max(25, cfg.minFatigue) : cfg.minFatigue;
-      if (s.fatigue !== null && s.fatigue < needFat) {
-        // v2.19.2 永动机自动续体力卡：开启开关且金币 ≥ 0.29（留 ≥0.10 金压舱）且距上次买卡 ≥15 分钟，自动去商城用 0.2 金买卡并使用！
+      const fatOverrideActive = now < (runtime._fatigueOverrideUntil || 0);
+      if (s.fatigue !== null && s.fatigue < needFat && !fatOverrideActive) {
+        // v2.19.8 永动机自动续体力卡：开启开关且距上次检查 ≥15 分钟，先免费用库存重置卡；无库存且金币 ≥ 0.29（留 ≥0.10 金压舱）再自动花 0.20 金买卡并使用！
         if (runtime._fatCardVer !== VER) { runtime._fatCardVer = VER; runtime._lastFatigueCardAt = 0; }
-        const curGoldBal = Number((runtime.marketData && runtime.marketData.goldBalance) || 0);
-        if (cfg.autoBuyFatigueCard && !s.mapOpen && curGoldBal >= 0.29 && now - (runtime._lastFatigueCardAt || 0) > 900000) {
+        if (cfg.autoBuyFatigueCard && now - (runtime._lastFatigueCardAt || 0) > 900000) {
           runtime._lastFatigueCardAt = now;
           runtime.fsm = "PREFLIGHT";
-          runtime.status = "🎫 体力已空，自动用 0.2 金买「体力重置卡」并恢复 600 体力…";
+          runtime.status = "🎫 体力已空，自动检查/购用「体力重置卡」恢复 600 体力…";
           const ok = await autoBuyAndUseFatigueCard(ctx);
           if (ok) return;
         }
