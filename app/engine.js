@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.19.8";
+const VER = "2.20.0";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -1721,7 +1721,8 @@ async function executeResourceTradeDOM(ctx, assetId, assetName, side, amount) {
     const alreadyOpen = await page.evaluate(() => !!document.querySelector('[role="dialog"][aria-label="交易"]:not([hidden])'));
     if (!alreadyOpen) {
       const opened = await page.evaluate(() => {
-        const mb = Array.from(document.querySelectorAll("button")).find(b => /^市场$|交易市场/.test((b.textContent || "").trim()) && !b.disabled);
+        const mb = document.querySelector('button[data-ember-trade]:not(:disabled)')
+          || Array.from(document.querySelectorAll("button")).find(b => /^市场$|交易市场/.test((b.textContent || "").trim()) && !b.disabled);
         if (mb) { mb.click(); return true; }
         return false;
       });
@@ -2490,10 +2491,14 @@ async function pollMarketData(ctx) {
           ? "🛡 [测试服保值期] 自动卖带不走材料→囤电路能量；错价仅买S1继承品；12/17 20:00开服自动切正式服模式"
           : "🚀 [S1 正式服模式] 已自动关闭清档卖材料/强换能量（保留材料打造觉醒），全品类经商与错价捡漏已开放");
 
-      // v2.7.0 交易窗口防冲突门禁：有体力推图/整备/选关期间绝不抢弹窗，仅在城镇空闲/经商模式/最后5小时清仓时执行 DOM 交易！
+      // v2.20.0 边打副本边经商（双通道安全门禁）：
+      //  - canTownTrade：城镇空闲/整备间隙 → 可做「工坊合成套利 + 全品类市场买卖」；
+      //  - canDungeonMarketTrade：副本战斗满 18 秒后且无结算/验证弹窗 → 可同步做「市场低买/高抛/波段/补原料」，4人AI照常打怪零耽误！
       const needFatNow = cfg.difficulty === "hard" ? Math.max(25, cfg.minFatigue) : cfg.minFatigue;
       const inDungeonPush = runtime.running && runtime.snap && (runtime.snap.fatigue === null || runtime.snap.fatigue >= needFatNow);
-      const canDomTrade = !!(runtime.snap && runtime.snap.inTown && !runtime.snap.mapOpen && !runtime.snap.captchaOpen && !runtime._tickBusy && now >= (runtime.enteringUntil || 0) && runtime.fsm !== "ENTERING" && runtime.fsm !== "PREPARE" && runtime.fsm !== "PREFLIGHT");
+      const canTownTrade = !!(runtime.snap && runtime.snap.inTown && !runtime.snap.mapOpen && !runtime.snap.captchaOpen && !runtime.snap.resultOpen && !runtime._tickBusy && now >= (runtime.enteringUntil || 0) && runtime.fsm !== "ENTERING" && runtime.fsm !== "PREPARE" && runtime.fsm !== "PREFLIGHT");
+      const canDungeonMarketTrade = !!(runtime.snap && runtime.snap.inDungeon && !runtime.snap.resultOpen && !runtime.snap.returnSummaryOpen && !runtime.snap.captchaOpen && !runtime._tickBusy && runtime.dungeonStartAt > 0 && (now - runtime.dungeonStartAt) >= 18000);
+      const canDomTrade = canTownTrade || canDungeonMarketTrade;
 
       // v2.13.0 一次性安全拆 0.3 金币做 S1 经商启动本金（持久化写入 cfg.s1CapitalSplit03Done，绝不重复卖金币！）
       if (!isPreLaunch && !cfg.s1CapitalSplit03Done && canDomTrade && Number(runtime.marketData.goldBalance || 0) >= 0.35 && now - (runtime._lastSplitTryAt || 0) > 30000) {
@@ -2682,7 +2687,7 @@ async function pollMarketData(ctx) {
                   if (canByThis === 0 && !missingMat) missingMat = { id: m.id, need: m.qty * 5 };
                 }
               }
-              if (maxMake >= 1 && curCop >= rec.fee * maxMake + 100) {
+              if (canTownTrade && maxMake >= 1 && curCop >= rec.fee * maxMake + 100) {
                 runtime._lastArbAt = now;
                 runtime._lastCraftArbAt = now;
                 log(`⚗ [工坊套利实盘] 发现暴利 ${rec.outName}（+${craftCand.spreadPct}%，现价 ${craftCand.sellPrice} 铜），用库存原料自动合成 ×${maxMake}！`);
