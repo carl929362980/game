@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.11.0";
+const VER = "2.12.0";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -1837,10 +1837,30 @@ async function pollMarketData(ctx) {
       }
       const ledger = runtime.marketData.ledger;
 
-      // v2.5 全市场 300 池 + 工坊合成 + 订单簿做市 + 自由市场错价捡漏 4 合一经商雷达
+      // v2.12.0 全市场 300 池 + 波段插针抄底(DIP_BUY) + 空池头矿(LP_EMPTY) + 工坊合成 + 订单簿做市 + 自由市场错价捡漏 6 合一经商雷达
+      if (!runtime._priceHist) runtime._priceHist = {};
       const arbList = [];
       for (const p of Object.values(byId)) {
         if (p.price < 1) continue;
+        // 维护每个活跃池近 ~10 分钟滚动均价（每 15s 采 1 点，最多保留 40 点），用于捕捉闪崩插针！
+        const hist = runtime._priceHist[p.id] || (runtime._priceHist[p.id] = []);
+        hist.push(p.price);
+        if (hist.length > 40) hist.shift();
+        if (hist.length >= 6 && p.hasLiquidity) {
+          const avgRecent = hist.slice(0, -1).reduce((a, b) => a + b, 0) / (hist.length - 1);
+          if (avgRecent > 0 && p.price <= avgRecent * 0.82) {
+            const dipPct = Math.round(((avgRecent - p.price) / avgRecent) * 100);
+            arbList.push({
+              kind: "DIP_BUY",
+              id: p.id,
+              name: p.name,
+              buyPrice: Math.round(p.price),
+              sellPrice: Math.round(avgRecent),
+              spreadPct: dipPct,
+              note: `短时插针 -${dipPct}%：现价 ${Math.round(p.price)} 铜 < 10分钟均价 ${Math.round(avgRecent)} 铜！`,
+            });
+          }
+        }
         // ① 跨盘口价差套利（卖一显著低于 AMM 池价 ≥18%，或买一 > 卖一 × 1.14）
         if (p.bestAsk > 0 && p.price > p.bestAsk * 1.18 && p.hasLiquidity) {
           const pct = Math.round(((p.price - p.bestAsk) / p.bestAsk) * 100);
@@ -1925,9 +1945,10 @@ async function pollMarketData(ctx) {
             } catch (e) { return null; }
           }, kind);
           const list = (ex && (ex.items || ex.listings || ex.rows || ex.data)) || [];
-          if (Array.isArray(list) && list.length >= 4) {
+          // v2.12.0 适配 S1 早期挂单稀少：最低仅需 3 笔同类挂单（1 笔错价 + 2 笔参考价）即可触发捡漏！
+          if (Array.isArray(list) && list.length >= 3) {
             const prices = list.slice(0, 6).map(x => Number(x.price || x.unitPrice || x.copperPrice || 0)).filter(v => v > 0);
-            if (prices.length >= 4) {
+            if (prices.length >= 3) {
               const p0 = prices[0];
               const refAvg = prices.slice(1, 5).reduce((a, b) => a + b, 0) / Math.min(4, prices.length - 1);
               if (refAvg > 0 && p0 <= refAvg * 0.62) {
@@ -2082,7 +2103,28 @@ async function pollMarketData(ctx) {
           });
         }
       }
-      const orderRank = { SNIPE_DEV: 0, FRAG_ARB: 1, ARB: 2, BOOK: 2, CRAFT: 3, BOOK_MM: 4, SELL_HOLD: 5 };
+      // ⑤-C S1 空池头矿雷达（仓库里已持有 ≥5 个，但全服市场尚未建池 price=0 的材料，可抢先建池吃 10% AMM 手续费！）
+      if (now >= S1_LAUNCH_MS) {
+        let lpAdded = 0;
+        for (const it of invList) {
+          if (lpAdded >= 4) break;
+          const p = byId[it.id];
+          if (p && (!p.hasLiquidity || p.price <= 0) && it.qty >= 5) {
+            arbList.push({
+              kind: "LP_EMPTY",
+              id: it.id,
+              name: it.name,
+              buyPrice: 0,
+              sellPrice: 0,
+              spreadPct: 10,
+              qty: it.qty,
+              note: `全服空池（已有 ×${it.qty}），可抢先加流动性(LP)吃全服 10% 兑换手续费！`,
+            });
+            lpAdded++;
+          }
+        }
+      }
+      const orderRank = { SNIPE_DEV: 0, DIP_BUY: 1, FRAG_ARB: 2, ARB: 3, BOOK: 3, CRAFT: 4, BOOK_MM: 5, SELL_HOLD: 6, LP_EMPTY: 7 };
       arbList.sort((a, b) => ((orderRank[a.kind] ?? 9) - (orderRank[b.kind] ?? 9)) || (b.spreadPct - a.spreadPct));
       runtime.marketData.arbList = arbList.slice(0, 20);
 
@@ -2115,16 +2157,21 @@ async function pollMarketData(ctx) {
         const keepCop = isPreLaunch ? Math.max(0, Number(cfg.convertKeepCopper ?? 1000)) : Math.min(200, Math.max(0, Number(cfg.convertKeepCopper ?? 200)));
         const minSurplus = isPreLaunch ? 300 : 80;
 
-        // 优先止盈已买套利仓位（最后 5 小时只要有持仓就直接清仓卖出，不死等 15% 防砸手里！）
+        // v2.12.0 智能仓位管理：+15% 止盈 / 曾涨 ≥12% 回撤 4% 移动止盈锁利 / 超 2 小时平本释放资金防套牢！
         for (const [aid, pos] of Object.entries(runtime._arbPositions)) {
           const p = byId[aid];
           const held = invList.find(x => x.id === aid);
           if (!held || held.qty <= 0) { delete runtime._arbPositions[aid]; continue; }
-          const canSell = isFinal5h || (p && p.price >= pos.buyPrice * 1.15);
+          if (p && p.price > (pos.peakPrice || pos.buyPrice)) pos.peakPrice = p.price;
+          const hitTP = p && p.price >= pos.buyPrice * 1.15;
+          const hitTrail = p && (pos.peakPrice || 0) >= pos.buyPrice * 1.12 && p.price <= pos.peakPrice * 0.96 && p.price >= pos.buyPrice * 1.07;
+          const hitTimeout = p && pos.at && (now - pos.at > 7200000) && p.price >= pos.buyPrice * 0.96;
+          const canSell = isFinal5h || hitTP || hitTrail || hitTimeout;
           if (p && canSell) {
             runtime._lastArbAt = now;
             const sq = Math.min(held.qty, pos.qty);
-            log(`🏪 [${isFinal5h ? "开服前清仓" : "经商止盈"}] 卖出套利仓位 ${p.name} ×${sq}（买价 ${pos.buyPrice} → 现价 ${Math.round(p.price)}）`);
+            const reason = isFinal5h ? "开服前清仓" : (hitTP ? "经商止盈" : (hitTrail ? "移动止盈锁利" : "超2h释放资金"));
+            log(`🏪 [${reason}] 卖出套利仓位 ${p.name} ×${sq}（买价 ${pos.buyPrice} → 现价 ${Math.round(p.price)}）`);
             const ok = await executeResourceTradeDOM(ctx, aid, p.name, "sell", sq);
             if (ok) {
               runtime.marketData.tradeCount++;
@@ -2165,13 +2212,13 @@ async function pollMarketData(ctx) {
             didArb = true;
           }
         }
-        // 寻找新盘口套利低买单（开服前最后 5 小时彻底禁止新买！）
+        // 寻找新盘口套利 / 短时插针低买单（严格扣除双边手续费后仍有 ≥10% 净预期才下单！）
         if (!didArb && !isFinal5h && curCop - keepCop >= minSurplus) {
           const cand = arbList.find(a =>
-            (a.kind === "ARB" || a.kind === "BOOK") &&
+            (a.kind === "ARB" || a.kind === "BOOK" || a.kind === "DIP_BUY") &&
             a.buyPrice > 0 &&
             a.buyPrice <= Math.min(maxBudget, curCop - keepCop) &&
-            a.spreadPct >= 22 &&
+            a.spreadPct >= (a.kind === "DIP_BUY" ? 20 : 22) &&
             now - (runtime._arbCooldowns[a.id] || 0) > 600000
           );
           if (cand) {

@@ -555,18 +555,20 @@
           arbBox.innerHTML = "";
           const badgeMap = {
             SNIPE_DEV: '<span class="tag live">错价捡漏</span>',
+            DIP_BUY: '<span class="tag live">插针抄底</span>',
             FRAG_ARB: '<span class="tag live">碎片合图</span>',
             ARB: '<span class="tag live">盘口套利</span>',
             BOOK: '<span class="tag live">盘口倒挂</span>',
             CRAFT: '<span class="tag sim">工坊套利</span>',
             BOOK_MM: '<span class="tag sim">做市价差</span>',
             SELL_HOLD: '<span class="tag sim">持仓高抛</span>',
+            LP_EMPTY: '<span class="tag sim">空池头矿</span>',
           };
           for (const a of arbs.slice(0, 12)) {
             const row = document.createElement("div");
             row.className = "inv-row";
             const badge = badgeMap[a.kind] || '<span class="tag sim">机会</span>';
-            const btnTxt = a.kind === "SELL_HOLD" ? "去卖" : (a.kind === "CRAFT" ? "看原料" : "去买");
+            const btnTxt = a.kind === "SELL_HOLD" ? "去卖" : (a.kind === "CRAFT" ? "看原料" : (a.kind === "LP_EMPTY" ? "建池" : "去买"));
             row.innerHTML = `
               <div>
                 <div class="nm">${badge} ${a.name}</div>
