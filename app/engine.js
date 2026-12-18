@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.17.0";
+const VER = "2.18.0";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -958,23 +958,41 @@ async function stepFSM(ctx) {
 
     const now = Date.now();
 
-    // ① 最高优先级护栏：人机验证弹窗（绝不触碰、立刻全局禁点+响铃）
+    // ① 最高优先级护栏：人机验证弹窗（绝不触碰、立刻全局禁点+响铃；超 5 分钟无人操作自动切「无人值守经商模式」，验证自然超时后不再反复出征，通宵经商赚钱！）
     if (s.captchaOpen) {
       runtime.fsm = "CAPTCHA_WAIT";
       runtime.alertLevel = "danger";
-      runtime.status = `⚠ 弹出人机验证 (${s.captchaStage})！请去游戏窗口手动点一下，通过后自动继续`;
+      if (!runtime.captchaSince) runtime.captchaSince = now;
+      const waitMin = Math.floor((now - runtime.captchaSince) / 60000);
       if (!runtime.captchaAlerted) {
         runtime.captchaAlerted = true;
         triggerBeep("人机验证");
         log(`⚠ 检测到出征前人机验证 (${s.captchaStage})，程序已全面停手等待人工通过`, "WARN");
       }
+      if (waitMin >= 5 && !runtime.afkMerchantMode) {
+        runtime.afkMerchantMode = true;
+        log("🌙 人机验证超 5 分钟无人操作：已切入「无人值守经商模式」，验证自然超时关闭后将暂停出征、通宵全自动经商赚钱（回来点停止→启动即恢复刷本）！");
+      }
+      runtime.status = runtime.afkMerchantMode
+        ? `🌙 验证已等 ${waitMin} 分钟（已挂起无人值守经商，验证自然关闭后自动转经商赚钱）`
+        : `⚠ 弹出人机验证 (${s.captchaStage} · 已等 ${waitMin}m)！手动滑一下自动继续，超 5 分钟无人操作将转经商`;
       return;
     } else if (runtime.captchaAlerted) {
       runtime.captchaAlerted = false;
+      runtime.captchaSince = 0;
       runtime.captchaClosedAt = now;
       runtime.alertLevel = "normal";
-      log("✅ 人机验证已通过，1.5 秒后恢复自动流程");
+      if (s.inDungeon) {
+        runtime.afkMerchantMode = false;
+        log("✅ 人机验证已人工通过并进入副本，恢复全自动刷本！");
+      } else if (runtime.afkMerchantMode) {
+        log("🌙 验证已超时退出且无人值守：已自动转入全天候「经商模式」赚钱，不再重复点出征！");
+      } else {
+        log("✅ 人机验证已通过，1.5 秒后恢复自动流程");
+      }
       return;
+    } else {
+      runtime.captchaSince = 0;
     }
     if (now - runtime.captchaClosedAt < 1500) return;
 
@@ -1319,6 +1337,22 @@ async function stepFSM(ctx) {
         runtime.wantManualPrepare = false;
         runtime.lastPrepareRun = runtime.runCount;
         await autoPrepareAndSalvage(ctx);
+        return;
+      }
+
+      // v2.18.0 无人值守经商模式（半夜验证超 5 分钟无人处理 → 暂停出征、关掉地图面板，全力通宵经商赚钱！）
+      if (runtime.afkMerchantMode) {
+        if (s.mapOpen) {
+          await page.evaluate(() => {
+            const cb = document.querySelector(".regional-map-modal button.close-modal");
+            if (cb && !cb.disabled) cb.click();
+          });
+          await page.waitForTimeout(300);
+        }
+        runtime.fsm = "MERCHANT_MODE";
+        runtime.alertLevel = "normal";
+        const arbCnt = (runtime.marketData && Array.isArray(runtime.marketData.arbList)) ? runtime.marketData.arbList.length : 0;
+        runtime.status = `🌙 无人值守通宵经商中（发现 ${arbCnt} 个机会 · 回来点停止→启动即可恢复刷本）`;
         return;
       }
 
@@ -2795,6 +2829,7 @@ async function handleApi(ctx, pathname, body) {
   const { cfg, runtime, log, saveConfig, DEFAULT_CFG, LOGS_DIR } = ctx;
   if (pathname === "/api/toggle") {
     runtime.running = !runtime.running;
+    runtime.afkMerchantMode = false;
     runtime.captchaAlerted = false;
     log(runtime.running ? "▶ 手动启动自动挂机" : "■ 手动停止自动挂机");
   } else if (pathname === "/api/config") {
