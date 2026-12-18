@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.18.2";
+const VER = "2.19.0";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -678,6 +678,116 @@ async function autoCheckGuide(ctx) {
   } catch (e) {
     await closeWorkspaceModals(page);
     return false;
+  }
+}
+
+async function autoBuyAndUseFatigueCard(ctx) {
+  const { page, runtime, log } = ctx;
+  runtime.tradingLock = true;
+  try {
+    // 1) 先检查背包是否已经有体力重置卡；没有就去「市场 → 商城」花 0.2 金买 1 张！
+    const inv = (runtime.marketData && Array.isArray(runtime.marketData.inventory)) ? runtime.marketData.inventory : [];
+    const hasCard = inv.some(x => (x.id === "fatigue-reset" || /体力重置卡|疲劳重置卡/.test(x.name || "")) && x.qty > 0);
+    if (!hasCard) {
+      const opened = await page.evaluate(() => {
+        const mb = Array.from(document.querySelectorAll("button")).find(b => !b.disabled && /^市场$|交易市场/.test((b.textContent || "").trim()));
+        if (mb) { mb.click(); return true; }
+        return false;
+      });
+      if (!opened) return false;
+      await page.waitForTimeout(800);
+
+      await page.evaluate(() => {
+        const st = document.querySelector('button[data-main="shop"]')
+          || Array.from(document.querySelectorAll("button")).find(b => !b.disabled && /^商城$/.test((b.textContent || "").trim()));
+        if (st) st.click();
+      });
+      await page.waitForTimeout(900);
+
+      const buyClicked = await page.evaluate(() => {
+        const cards = Array.from(document.querySelectorAll("article, section, li, .shop-card, .store-item, div")).filter(el => {
+          const r = el.getBoundingClientRect();
+          const t = (el.textContent || "");
+          return r.width > 60 && r.height > 40 && r.width < 600 && /体力重置卡|疲劳重置卡/.test(t);
+        });
+        cards.sort((a, b) => (a.textContent || "").length - (b.textContent || "").length);
+        for (const c of cards) {
+          const btn = Array.from(c.querySelectorAll("button")).find(b => !b.disabled && !b.hidden && /购买|0\.2|兑换/.test((b.textContent || "").trim()));
+          if (btn) { btn.click(); return (btn.textContent || "").trim(); }
+        }
+        return "";
+      });
+      if (!buyClicked) {
+        await captureDebug(ctx, "shop_fatigue_card");
+        await closeWorkspaceModals(page);
+        return false;
+      }
+      await page.waitForTimeout(700);
+      await page.evaluate(() => {
+        const ok = Array.from(document.querySelectorAll("button")).find(b => !b.disabled && !b.hidden && b.getBoundingClientRect().width > 0 && /^(确认购买|确认交易|确认操作|确认|确定)$/.test((b.textContent || "").trim()));
+        if (ok) ok.click();
+      });
+      await page.waitForTimeout(1200);
+      log("🎫 已在「商城」自动用 0.2 金币买入 1 张「体力重置卡」！准备使用恢复 600 体力…");
+      await closeWorkspaceModals(page);
+      await page.waitForTimeout(500);
+    }
+
+    // 2) 打开「备战 → 行囊」找到「体力重置卡」点使用
+    const openedBag = await page.evaluate(() => {
+      const b = document.querySelector('nav.ws-main-nav button[data-ws-go="party"], nav.ws-main-nav button[data-ws-go="bag"]');
+      if (b && !b.disabled) { b.click(); return true; }
+      return false;
+    });
+    if (!openedBag) return false;
+    await page.waitForTimeout(700);
+
+    await page.evaluate(() => {
+      const tab = document.querySelector('.ws-tabs button[data-ws-go="bag"]')
+        || Array.from(document.querySelectorAll("button")).find(b => !b.disabled && /^行囊$|^背包$/.test((b.textContent || "").trim()));
+      if (tab) tab.click();
+    });
+    await page.waitForTimeout(600);
+
+    const used = await page.evaluate(async () => {
+      const searchInp = Array.from(document.querySelectorAll('input[placeholder*="搜索"], input[type="search"]')).find(el => !el.disabled && el.getBoundingClientRect().width > 40);
+      if (searchInp) {
+        const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")?.set;
+        if (setter) setter.call(searchInp, "体力重置卡");
+        else searchInp.value = "体力重置卡";
+        searchInp.dispatchEvent(new Event("input", { bubbles: true }));
+        searchInp.dispatchEvent(new Event("change", { bubbles: true }));
+        await new Promise(r => setTimeout(r, 350));
+      }
+      const tiles = Array.from(document.querySelectorAll("button.bag-item, button.ws-rarity-item, button[data-item]")).filter(el => !el.disabled && el.getBoundingClientRect().width >= 28);
+      const hit = tiles.find(t => ((t.getAttribute("title") || "") + (t.getAttribute("aria-label") || "") + (t.textContent || "")).includes("体力重置卡")) || tiles[0];
+      if (!hit) return false;
+      hit.click();
+      await new Promise(r => setTimeout(r, 400));
+      const useBtn = Array.from(document.querySelectorAll("button")).find(b => !b.disabled && !b.hidden && b.getBoundingClientRect().width > 0 && /^(使用|立即使用|使用道具|使用 1 个)$/.test((b.textContent || "").trim()));
+      if (!useBtn) return false;
+      useBtn.click();
+      await new Promise(r => setTimeout(r, 500));
+      const c = Array.from(document.querySelectorAll("button")).find(b => !b.disabled && !b.hidden && b.getBoundingClientRect().width > 0 && /^(确认使用|确认操作|确认|确定)$/.test((b.textContent || "").trim()));
+      if (c) c.click();
+      return true;
+    });
+    await page.waitForTimeout(900);
+    if (!used) {
+      await captureDebug(ctx, "use_fatigue_card");
+      await closeWorkspaceModals(page);
+      return false;
+    }
+    await closeWorkspaceModals(page);
+    log("⚡ 已自动使用「体力重置卡」！体力已重置回 600/600，立刻满血继续推图冲级！");
+    runtime.lastMarketPollAt = 0;
+    return true;
+  } catch (e) {
+    log("⚠ 自动买/用体力重置卡异常：" + String(e.message || e), "WARN");
+    await closeWorkspaceModals(page);
+    return false;
+  } finally {
+    runtime.tradingLock = false;
   }
 }
 
@@ -1376,6 +1486,15 @@ async function stepFSM(ctx) {
 
       const needFat = cfg.difficulty === "hard" ? Math.max(25, cfg.minFatigue) : cfg.minFatigue;
       if (s.fatigue !== null && s.fatigue < needFat) {
+        // v2.19.0 永动机自动续体力卡：开启开关且金币 ≥ 0.30（留 ≥0.10 金压舱）且距上次买卡 ≥15 分钟，自动去商城用 0.2 金买卡并使用！
+        const curGoldBal = Number((runtime.marketData && runtime.marketData.goldBalance) || 0);
+        if (cfg.autoBuyFatigueCard && !s.mapOpen && curGoldBal >= 0.29 && now - (runtime._lastFatigueCardAt || 0) > 900000) {
+          runtime._lastFatigueCardAt = now;
+          runtime.fsm = "PREFLIGHT";
+          runtime.status = "🎫 体力已空，自动用 0.2 金买「体力重置卡」并恢复 600 体力…";
+          const ok = await autoBuyAndUseFatigueCard(ctx);
+          if (ok) return;
+        }
         // 即使在没体力的经商空档，只要手动点了「立即一键整备」也立刻执行（方便随时补点天赋/换装！）
         if (runtime.wantManualPrepare && !s.mapOpen) {
           runtime.fsm = "PREPARE";

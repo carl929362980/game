@@ -156,6 +156,7 @@
         <label><input id="chk-beep" type="checkbox" /> 响铃提醒</label>
         <label><input id="chk-rec" type="checkbox" /> 维护自愈</label>
         <label style="color:#ffd98a"><input id="chk-merch" type="checkbox" checked /> 没体力自动切经商</label>
+        <label style="color:#9fe09a"><input id="chk-buy-fat" type="checkbox" /> 没体力自动 0.2金买体力卡</label>
       </div>
     </div>
 
@@ -371,6 +372,7 @@
         convertKeepCopper: Math.max(0, parseInt($("inp-keep-cop").value, 10) || 0),
         convertMaxEnPrice: Math.max(100, parseInt($("inp-max-en").value, 10) || 2500),
         autoMerchantOnNoFatigue: $("chk-merch").checked,
+        autoBuyFatigueCard: $("chk-buy-fat").checked,
         autoArbLive: $("chk-arb-live").checked,
         arbMaxCopper: Math.max(200, parseInt($("inp-arb-cap").value, 10) || 1500),
       });
@@ -392,6 +394,7 @@
     $("inp-keep-cop").addEventListener("change", pushCfg);
     $("inp-max-en").addEventListener("change", pushCfg);
     $("chk-merch").addEventListener("change", pushCfg);
+    $("chk-buy-fat").addEventListener("change", pushCfg);
     $("chk-arb-live").addEventListener("change", pushCfg);
     $("inp-arb-cap").addEventListener("change", pushCfg);
     $("btn-prep-now").addEventListener("click", () => post("/api/prepare-now"));
@@ -652,6 +655,7 @@
           if (d.cfg.convertKeepCopper != null) $("inp-keep-cop").value = d.cfg.convertKeepCopper;
           if (d.cfg.convertMaxEnPrice != null) $("inp-max-en").value = d.cfg.convertMaxEnPrice;
           $("chk-merch").checked = d.cfg.autoMerchantOnNoFatigue !== false;
+          $("chk-buy-fat").checked = !!d.cfg.autoBuyFatigueCard;
           $("chk-arb-live").checked = !!d.cfg.autoArbLive;
           if (d.cfg.arbMaxCopper != null) $("inp-arb-cap").value = d.cfg.arbMaxCopper;
         }
