@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.15.0";
+const VER = "2.15.1";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -1870,7 +1870,7 @@ async function pollMarketData(ctx) {
         const hist = runtime._priceHist[p.id] || (runtime._priceHist[p.id] = []);
         hist.push(p.price);
         if (hist.length > 40) hist.shift();
-        if (hist.length >= 6 && p.hasLiquidity) {
+        if (hist.length >= 6 && p.hasLiquidity && p.change24h <= 30) {
           const avgRecent = hist.slice(0, -1).reduce((a, b) => a + b, 0) / (hist.length - 1);
           if (avgRecent > 0 && p.price <= avgRecent * 0.82) {
             const dipPct = Math.round(((avgRecent - p.price) / avgRecent) * 100);
