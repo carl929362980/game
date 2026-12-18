@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.23.0";
+const VER = "2.24.0";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -1834,7 +1834,8 @@ async function executeExchangeSnipeDOM(ctx, kind, itemName, maxPrice) {
   const tabLabel = { equipment: "装备", gem: "宝石", blueprint: "图纸", skin: "皮肤" }[kind] || "宝石";
   try {
     const opened = await page.evaluate(() => {
-      const mb = Array.from(document.querySelectorAll("button")).find(b => /^市场$|交易市场/.test((b.textContent || "").trim()) && !b.disabled);
+      const mb = document.querySelector('button[data-ember-trade]:not(:disabled)')
+        || Array.from(document.querySelectorAll("button")).find(b => /^市场$|交易市场/.test((b.textContent || "").trim()) && !b.disabled);
       if (mb) { mb.click(); return true; }
       return false;
     });
@@ -1847,7 +1848,24 @@ async function executeExchangeSnipeDOM(ctx, kind, itemName, maxPrice) {
       const t = Array.from(dlg.querySelectorAll("button")).find(b => (b.textContent || "").trim() === lbl);
       if (t) t.click();
     }, tabLabel);
-    await page.waitForTimeout(700);
+    await page.waitForTimeout(800);
+
+    // 若市场内有搜索框，优先输入目标物品名过滤，精准秒找挂单！
+    if (itemName) {
+      await page.evaluate((nm) => {
+        const dlg = document.querySelector('[role="dialog"][aria-label="交易"], .modal');
+        if (!dlg) return;
+        const inp = Array.from(dlg.querySelectorAll('input[type="search"], input[type="text"], input[placeholder*="搜索"]')).find(el => !el.disabled && el.getBoundingClientRect().width > 40);
+        if (inp) {
+          const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")?.set;
+          if (setter) setter.call(inp, nm);
+          else inp.value = nm;
+          inp.dispatchEvent(new Event("input", { bubbles: true }));
+          inp.dispatchEvent(new Event("change", { bubbles: true }));
+        }
+      }, itemName);
+      await page.waitForTimeout(550);
+    }
 
     const clickedItem = await page.evaluate(({ name, cap }) => {
       const dlg = document.querySelector('[role="dialog"][aria-label="交易"], .modal');
@@ -1872,7 +1890,7 @@ async function executeExchangeSnipeDOM(ctx, kind, itemName, maxPrice) {
     const bought = await page.evaluate(() => {
       const dlg = document.querySelector('[role="dialog"][aria-label="交易"], .modal');
       if (!dlg) return false;
-      const b = Array.from(dlg.querySelectorAll("button")).find(x => !x.disabled && /^购买$/.test((x.textContent || "").trim()));
+      const b = Array.from(dlg.querySelectorAll("button")).find(x => !x.disabled && /^(购买|立即购买|确认购买)$/.test((x.textContent || "").trim()));
       if (b) { b.click(); return true; }
       return false;
     });
@@ -2571,6 +2589,75 @@ async function pollMarketData(ctx) {
         const dynOrderBudget = Math.max(300, Math.min(maxBudget, Math.round(availCop * 0.40)));
         const keepCop = dynReserve;
         const minSurplus = isPreLaunch ? 300 : 120;
+
+        // 策略 0-GEAR（v2.24.0 冲级武装优先！自动扫装备市场买高性价比紫/橙武器与装备给全队提战，买完立刻触发一键配装+解禁冲关！）
+        if (runtime._gearBuyVer !== VER) { runtime._gearBuyVer = VER; runtime._lastGearBuyAt = 0; }
+        if (!didArb && !isPreLaunch && curCop >= 500 && now - (runtime._lastGearBuyAt || 0) > 120000) {
+          runtime._lastGearBuyAt = now;
+          const heroLvs = (runtime.snap && Array.isArray(runtime.snap.heroLvs) && runtime.snap.heroLvs.length > 0) ? runtime.snap.heroLvs : [];
+          const maxHeroLv = heroLvs.length > 0 ? Math.max(...heroLvs) : 12;
+          const eqPages = await page.evaluate(async () => {
+            const out = [];
+            for (const pg of [1, 2]) {
+              try {
+                const r = await fetch(`/api/exchange?tab=market&page=${pg}&kind=equipment&currency=COPPER&sort=price-up`, { credentials: "same-origin" });
+                if (!r.ok) continue;
+                const j = await r.json();
+                const list = j.items || j.listings || j.rows || j.data || [];
+                if (Array.isArray(list)) out.push(...list);
+              } catch (e) { }
+            }
+            return out;
+          });
+          if (Array.isArray(eqPages) && eqPages.length > 0) {
+            if (!cfg.s1GearBoughtLog) cfg.s1GearBoughtLog = [];
+            const recentBought = new Set(cfg.s1GearBoughtLog.filter(x => now - (x.at || 0) < 7200000).map(x => x.id));
+            const RAR_SCORE = { legendary: 4, mythic: 5, limited: 5, epic: 3, rare: 2, fine: 1, common: 0 };
+            const candidates = [];
+            for (const row of eqPages) {
+              const it = row.item || row;
+              const lid = String(row.id || row.listingId || it.id || "");
+              const nm = String(row.name || row.itemName || it.name || "");
+              const price = Number(row.price || row.unitPrice || row.copperPrice || 0);
+              const rar = String(it.rarity || row.rarity || "").toLowerCase();
+              const reqLv = Number(it.level || it.requiredLevel || it.reqLevel || row.level || 1);
+              const slot = String(it.slot || it.type || it.category || row.slot || "").toLowerCase();
+              const isWeapon = /weapon|sword|blade|dagger|bow|staff|spear|axe|wand|武器|剑|刀|刃|弓|杖|枪|斧/.test(slot + " " + nm);
+              const rScore = RAR_SCORE[rar] || 0;
+              if (!nm || price <= 0 || price > curCop - 300 || recentBought.has(lid)) continue;
+              if (reqLv > maxHeroLv + 1) continue; // 必须现在就能穿（或差1级）
+              // 性价比门槛：紫/橙武器 ≤1500/3000 铜，紫/橙防具 ≤900/2000 铜；高性价比蓝武器 (Lv≥6) ≤350 铜！
+              const cap = isWeapon
+                ? (rScore >= 4 ? 3000 : rScore === 3 ? 1500 : (rScore === 2 && reqLv >= 6 ? 350 : 0))
+                : (rScore >= 4 ? 2000 : rScore === 3 ? 900 : 0);
+              if (cap <= 0 || price > cap) continue;
+              candidates.push({ lid, nm, price, rar, reqLv, isWeapon, score: rScore * 100 + (isWeapon ? 60 : 0) + reqLv * 4 - price / 40 });
+            }
+            candidates.sort((a, b) => b.score - a.score);
+            const best = candidates[0];
+            if (best) {
+              runtime._lastArbAt = now;
+              log(`⚔ [冲级买装] 发现高性价比${best.isWeapon ? "武器" : "装备"}：${best.nm}（${best.rar} · Lv.${best.reqLv} · 仅 ${best.price} 铜），立刻买入提战追等级！`);
+              const ok = await executeExchangeSnipeDOM(ctx, "equipment", best.nm, Math.ceil(best.price * 1.05));
+              if (ok) {
+                runtime.marketData.tradeCount++;
+                ledger.buyCopper += best.price;
+                cfg.s1GearBoughtLog.push({ id: best.lid, nm: best.nm, price: best.price, at: now });
+                if (cfg.s1GearBoughtLog.length > 30) cfg.s1GearBoughtLog = cfg.s1GearBoughtLog.slice(-30);
+                // 买完装备立刻预约一键配装 + 清空卡关黑名单，回镇直接换装冲最高图！
+                runtime.wantManualPrepare = true;
+                cfg.failedStages = {};
+                saveConfig();
+                triggerBeep("已买新装备冲级");
+                log(`✅ [冲级买装成功] 已花 ${best.price} 铜买下「${best.nm}」！已预约回镇自动一键配装并解禁冲关！`);
+              } else {
+                runtime._arbCooldowns["gear:" + best.lid] = now;
+                log(`⚠ [冲级买装] 「${best.nm}」下单未确认（可能已被抢），下轮继续扫描`, "WARN");
+              }
+              didArb = true;
+            }
+          }
+        }
 
         // 策略 0（S1 多标的刚需波段篮子）：电路能量(主仓) + 第2章刚需(赤脉矿/硫火砂/赤硫精) + Lv.20觉醒三件套 + 渡灯心，低位分批潜伏、涨到目标倍数自动分批止盈！
         if (!isPreLaunch) {
