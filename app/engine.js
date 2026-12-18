@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.28.0";
+const VER = "2.29.0";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -173,6 +173,11 @@ async function readPageSnapshot(page) {
     const energyLowBtn = Array.from(document.querySelectorAll("button")).find(b => isVis(b) && /^手动\s*\+\s*队友\s*AI\s*继续出征$|^直接购买$/.test((b.textContent || "").trim()));
     const energyLowOpen = !!energyLowBtn && /电路能量不足/.test((document.body && document.body.innerText) || "");
 
+    // 困难副本「整备包不足」弹窗（「困难副本每场需要1个对应章节整备包，请先购买或到工坊合成」）
+    const fullBodyTxt = (document.body && document.body.innerText) || "";
+    const kitLowOpen = /整备包不足/.test(fullBodyTxt) && /对应章节整备包|工坊合成/.test(fullBodyTxt);
+    const mapTitle = (document.querySelector("#map-title")?.textContent || "").trim();
+
     const bodyTxt = (body && body.innerText) ? body.innerText.slice(0, 1200) : "";
     const autoReconnecting = /正在自动重新连接|正在恢复服务器确认的进度/.test(bodyTxt);
     const disconnected = !autoReconnecting && /连接已断开|网络异常|正在维护|服务器维护|session expired/i.test(bodyTxt);
@@ -183,7 +188,7 @@ async function readPageSnapshot(page) {
       playing, room, inTown, inDungeon, mailUnread,
       captchaOpen, captchaStage,
       resultOpen, resultText, resultButtons,
-      returnSummaryOpen, returnSummaryTitle, bagFullOpen, energyLowOpen,
+      returnSummaryOpen, returnSummaryTitle, bagFullOpen, energyLowOpen, kitLowOpen, mapTitle,
       mapOpen, unlockedStages, lastNodeCleared, selectedDungeonId, selectedStageName, currentDiff, startBtnInfo,
       fatigue, fatigueMax, energy, heroLvs, heroHpPcts, disconnected, autoReconnecting,
     };
@@ -1458,6 +1463,66 @@ async function stepFSM(ctx) {
       return;
     }
 
+    // ②-E 困难副本「整备包不足」弹窗 → 自动识别当前章节整备包，优先市场低价买 / 工坊自动合成 ×5；若材料不够合成则安全降回普通难度刷材料，绝不卡死！
+    if (s.kitLowOpen) {
+      if (now - (runtime._lastKitFixAt || 0) >= 8000) {
+        runtime._lastKitFixAt = now;
+        runtime.lastClickAt = now;
+        const hint = `${s.mapTitle || ""} ${s.selectedStageName || ""} ${runtime.activeStageName || ""}`;
+        const CHAPTER_KITS = [
+          { re: /归航|雾川|竹溪|镜湖|灯塔/, id: "expedition-kit-ch1", name: "雾川整备包" },
+          { re: /熔岩|赤脉|硫火|炎炉|烬/, id: "expedition-kit-ch2", name: "熔岩城整备包" },
+          { re: /冰霜|雪|霜|冻/, id: "expedition-kit-ch3", name: "冰霜城整备包" },
+          { re: /风之城|疾风|风/, id: "expedition-kit-ch4", name: "风之城整备包" },
+          { re: /胧月|月/, id: "expedition-kit-ch5", name: "胧月城整备包" },
+          { re: /观星|星/, id: "expedition-kit-ch6", name: "观星台地整备包" },
+          { re: /白鹿|圣庭/, id: "expedition-kit-ch7", name: "白鹿圣庭整备包" },
+          { re: /磐誓|王庭/, id: "expedition-kit-ch8", name: "磐誓王庭整备包" },
+          { re: /铜铃|机城/, id: "expedition-kit-ch9", name: "铜铃机城整备包" },
+          { re: /旧都|终/, id: "expedition-kit-ch10", name: "旧都整备包" },
+        ];
+        const kit = CHAPTER_KITS.find(k => k.re.test(hint)) || CHAPTER_KITS[0];
+        log(`🎒 检测到困难本「整备包不足」，自动尝试为当前章节补充「${kit.name}」…`);
+
+        // 先关闭「整备包不足」与出征面板
+        await page.evaluate(() => {
+          const closeBtns = Array.from(document.querySelectorAll("button")).filter(b => !b.disabled && !b.hidden && /^(取消|关闭|知道了|确定)$/.test((b.textContent || "").trim()));
+          for (const b of closeBtns) { try { b.click(); } catch (e) { } }
+          const cb = document.querySelector(".regional-map-modal button.close-modal");
+          if (cb && !cb.disabled) cb.click();
+        });
+        await page.waitForTimeout(500);
+
+        let kitGot = false;
+        // 方案 A：若市场有挂单/流动性且单价 ≤ 400 铜，直接买 5 个
+        const kp = runtime.marketData && runtime.marketData.poolsById && runtime.marketData.poolsById[kit.id];
+        if (kp && (kp.hasLiquidity || kp.bestAsk > 0)) {
+          const unitP = kp.bestAsk > 0 ? Math.min(kp.price || Infinity, kp.bestAsk) : kp.price;
+          if (unitP > 0 && unitP <= 400 && Number(runtime.marketData.copper || 0) >= unitP * 1.2) {
+            const buyN = Math.max(1, Math.min(5, Math.floor((Number(runtime.marketData.copper || 0) - 200) / (unitP * 1.15))));
+            if (buyN >= 1) {
+              kitGot = await executeResourceTradeDOM(ctx, kit.id, kit.name, "buy", buyN);
+              if (kitGot) log(`✅ [整备包补充] 已从市场购入「${kit.name}」×${buyN}，立刻继续冲困难本！`);
+            }
+          }
+        }
+        // 方案 B：市场没货时，去「工坊」直接搜索并自动合成 5 个（材料不够则尝试合成 1 个）！
+        if (!kitGot) {
+          kitGot = await executeCraftArbDOM(ctx, kit.name, 5);
+          if (!kitGot) kitGot = await executeCraftArbDOM(ctx, kit.name, 1);
+          if (kitGot) log(`✅ [整备包合成] 已在工坊自动合成「${kit.name}」，立刻继续冲困难本！`);
+        }
+        // 方案 C：买不到且材料不够合成时，安全降回普通难度先刷材料，20 分钟后再自动升困难！
+        if (!kitGot) {
+          cfg.difficulty = "normal";
+          runtime._hardFailAt = now - 600000; // 20 分钟后再尝试升困难
+          saveConfig();
+          log(`⚠ 市场无货且库存材料暂不够合成「${kit.name}」，先自动切回「普通」难度刷本攒材料，20 分钟后再试升困难！`, "WARN");
+        }
+      }
+      return;
+    }
+
     // ②-D 「电路能量不足」弹窗 → 先检查是否已有「确认交易」弹窗在最上层（防止点到背后「直接购买」死循环！），再按需最多买 10 点并轮询 3 秒点确认！
     if (s.energyLowOpen) {
       if (now - (runtime._lastEnergyBuyAt || 0) >= 5000 && now - runtime.lastClickAt >= 1500) {
@@ -2095,11 +2160,14 @@ async function executeCraftArbDOM(ctx, recipeName, qty) {
     if (!opened) return false;
     await page.waitForTimeout(850);
 
-    // 2) v2.16.1: 点「药剂」页签 → 在「搜索物品」框输入配方名 → 点第一个筛选出来的图标格子 → 校验右侧标题匹配！
-    await page.evaluate(() => {
-      const tab = Array.from(document.querySelectorAll("button")).find(b => !b.disabled && /^药剂$/.test((b.textContent || "").trim()));
+    // 2) v2.29.0: 药剂点「药剂」页签；整备包点「补给/道具/材料/全部」页签 → 在「搜索物品」框输入配方名 → 点匹配格子！
+    await page.evaluate((rn) => {
+      const isKit = /整备包/.test(rn || "");
+      const tab = isKit
+        ? Array.from(document.querySelectorAll("button")).find(b => !b.disabled && /^(补给|道具|消耗|材料|全部)$/.test((b.textContent || "").trim()))
+        : Array.from(document.querySelectorAll("button")).find(b => !b.disabled && /^药剂$/.test((b.textContent || "").trim()));
       if (tab) tab.click();
-    });
+    }, recipeName);
     await page.waitForTimeout(550);
 
     const pickedRecipe = await page.evaluate(async (target) => {
