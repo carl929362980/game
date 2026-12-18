@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.12.0";
+const VER = "2.13.0";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -2146,16 +2146,82 @@ async function pollMarketData(ctx) {
       const inDungeonPush = runtime.running && runtime.snap && (runtime.snap.fatigue === null || runtime.snap.fatigue >= needFatNow);
       const canDomTrade = !!(runtime.snap && runtime.snap.inTown && !runtime.snap.mapOpen && !runtime.snap.captchaOpen && !runtime._tickBusy && now >= (runtime.enteringUntil || 0) && runtime.fsm !== "ENTERING" && runtime.fsm !== "PREPARE" && runtime.fsm !== "PREFLIGHT");
 
-      // v2.5 实盘自动吃盘口套利 + 错价捡漏（严格单笔预算上限 + didArb 互斥防同秒重卖 + 有体力推图时不抢窗！）
+      // v2.13.0 一次性安全拆 0.3 金币做 S1 经商启动本金（持久化写入 cfg.s1CapitalSplit03Done，绝不重复卖金币！）
+      if (!isPreLaunch && !cfg.s1CapitalSplit03Done && canDomTrade && Number(runtime.marketData.goldBalance || 0) >= 0.35 && now - (runtime._lastSplitTryAt || 0) > 30000) {
+        runtime._lastSplitTryAt = now;
+        log("💰 [S1经商启动] 按指令一次性卖出 0.3 金币换取 ~15,000+ 铜钱经商滚雪球本金（保留 0.25 金压舱）…");
+        const ok = await executeResourceTradeDOM(ctx, "gold", "金币", "sell", 0.3);
+        if (ok) {
+          cfg.s1CapitalSplit03Done = true;
+          saveConfig();
+          runtime.lastMarketPollAt = 0;
+          triggerBeep("0.3金币本金已到账");
+          log("✅ [S1经商启动] 0.3 金币已成功换成铜钱本金！自动开启「低吸电路能量主升浪 + 错价秒拍 + 盘口套利」滚雪球！");
+        } else {
+          log("⚠ [S1经商启动] 卖出 0.3 金币未确认，30 秒后自动重试", "WARN");
+        }
+        return;
+      }
+
+      // v2.13.0 实盘自动经商滚雪球（在城镇空闲/推图间隙/经商模式均可无缝执行，严守 canDomTrade 防冲突！）
       let didArb = false;
-      if (merchantActive && cfg.autoArbLive && canDomTrade && (!inDungeonPush || isFinal5h) && now - (runtime._lastArbAt || 0) > 45000) {
+      if (merchantActive && cfg.autoArbLive && canDomTrade && now - (runtime._lastArbAt || 0) > 45000) {
         if (!runtime._arbCooldowns) runtime._arbCooldowns = {};
         if (!runtime._arbPositions) runtime._arbPositions = {};
-        const maxBudget = Math.max(100, Number(cfg.arbMaxCopper ?? (isPreLaunch ? 1500 : 500)));
+        const maxBudget = Math.max(100, Number(cfg.arbMaxCopper ?? (isPreLaunch ? 1500 : 2500)));
         const curCop = Number(runtime.marketData.copper || 0);
         // v2.11.0 正式服自适应物价：S1 铜钱购买力高 20~50 倍，保留备用金自动压到 ≤200 铜（够买2能量）、起投门槛降到 80 铜！
         const keepCop = isPreLaunch ? Math.max(0, Number(cfg.convertKeepCopper ?? 1000)) : Math.min(200, Math.max(0, Number(cfg.convertKeepCopper ?? 200)));
         const minSurplus = isPreLaunch ? 300 : 80;
+
+        // 策略 0（S1 主升浪压舱仓）：电路能量 ≤160 铜分批低吸（上限 60 个防滑点，单批 12 个、2 分钟冷却）；涨到成本 ×2.0 翻倍后自动分批止盈！
+        if (!isPreLaunch && enPrice > 0) {
+          if (!cfg.s1EnergyWave) cfg.s1EnergyWave = { qty: 0, totalCost: 0 };
+          const ew = cfg.s1EnergyWave;
+          const avgCost = ew.qty > 0 ? (ew.totalCost / ew.qty) : 0;
+          const heldEn = invList.find(x => x.id === "circuit-energy");
+          const heldQty = heldEn ? heldEn.qty : 0;
+          if (ew.qty > 0 && heldQty >= 5 && avgCost > 0 && enPrice >= avgCost * 2.0 && now - (runtime._lastWaveTradeAt || 0) > 120000) {
+            runtime._lastArbAt = now;
+            runtime._lastWaveTradeAt = now;
+            const sellQty = Math.min(15, heldQty - 4, ew.qty); // 永远留 ≥4 点自用刷本
+            if (sellQty >= 1) {
+              log(`🚀 [S1主升浪止盈] 电路能量涨至 ${Math.round(enPrice)} 铜（≥2倍成本 ${Math.round(avgCost)} 铜），分批止盈卖出 ×${sellQty}！`);
+              const ok = await executeResourceTradeDOM(ctx, "circuit-energy", "电路能量", "sell", sellQty);
+              if (ok) {
+                runtime.marketData.tradeCount++;
+                const gross = Math.round(enPrice * sellQty * 0.90);
+                ledger.sellCopper += gross;
+                ledger.arbProfit += Math.round(gross - avgCost * sellQty);
+                ew.totalCost = Math.max(0, ew.totalCost - avgCost * sellQty);
+                ew.qty = Math.max(0, ew.qty - sellQty);
+                saveConfig();
+                triggerBeep("主升浪翻倍止盈");
+                log(`✅ [S1主升浪止盈成功] 卖出电路能量 ×${sellQty}，净赚约 ${Math.round(gross - avgCost * sellQty)} 铜！`);
+              }
+              didArb = true;
+            }
+          } else if (enPrice <= 160 && ew.qty < 60 && curCop >= 3000 && now - (runtime._lastWaveTradeAt || 0) > 120000) {
+            const buyQty = Math.min(12, 60 - ew.qty, Math.floor((curCop - 1500) / (enPrice * 1.15)));
+            if (buyQty >= 1) {
+              runtime._lastArbAt = now;
+              runtime._lastWaveTradeAt = now;
+              log(`📈 [S1主升浪低吸] 电路能量现价 ${Math.round(enPrice)} 铜（≤160 铜黄金坑），分批建仓 ×${buyQty}（目标翻倍止盈，已囤 ${ew.qty}/60）…`);
+              const ok = await executeResourceTradeDOM(ctx, "circuit-energy", "电路能量", "buy", buyQty);
+              if (ok) {
+                runtime.marketData.tradeCount++;
+                const spent = Math.round(enPrice * buyQty * 1.10);
+                ledger.buyCopper += spent;
+                ledger.boughtEnergy += buyQty;
+                ew.qty += buyQty;
+                ew.totalCost += spent;
+                saveConfig();
+                log(`✅ [S1主升浪建仓成功] 已低吸电路能量 ×${buyQty}（累计波段仓 ${ew.qty}/60，均价 ${Math.round(ew.totalCost / ew.qty)} 铜）！`);
+              }
+              didArb = true;
+            }
+          }
+        }
 
         // v2.12.0 智能仓位管理：+15% 止盈 / 曾涨 ≥12% 回撤 4% 移动止盈锁利 / 超 2 小时平本释放资金防套牢！
         for (const [aid, pos] of Object.entries(runtime._arbPositions)) {
