@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.22.0";
+const VER = "2.23.0";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -753,13 +753,35 @@ async function autoBuyAndUseFatigueCard(ctx) {
       });
     };
 
-    const curGoldBal = Number((runtime.marketData && runtime.marketData.goldBalance) || 0);
+    let curGoldBal = Number((runtime.marketData && runtime.marketData.goldBalance) || 0);
     let boughtNow = false;
 
     if (info.count <= 0) {
-      if (curGoldBal < 0.29 || !info.hasBuy) {
-        log(`⏸ 体力重置卡库存为 0 且金币 (${curGoldBal.toFixed(2)} < 0.29) 不足安全线，暂不购卡，切入经商模式`);
-        await closeWorkspaceModals(page);
+      // v2.23.0 左脚踩右脚飞轮：金币不留底压舱（≥0.20金立刻买体力卡冲级！）；若金币 < 0.20 但经商铜钱够补齐差额（留 ≥1,500 铜继续滚雪球），立刻自动买金→买体力卡无缝续冲！
+      if (curGoldBal < 0.20) {
+        const curCopNow = Number((runtime.marketData && runtime.marketData.copper) || 0);
+        const gpNow = Number((runtime.marketData && runtime.marketData.goldPool && runtime.marketData.goldPool.price) || 0);
+        const needGold = Math.max(0.02, Math.ceil((0.205 - curGoldBal) * 100) / 100);
+        if (gpNow > 0 && curCopNow >= needGold * gpNow * 1.15 + 1500) {
+          log(`🔄 [左脚踩右脚] 金币 (${curGoldBal.toFixed(2)} < 0.20) 不够买体力卡，但经商铜钱充足 (${Math.round(curCopNow)} 铜)，自动换购 ${needGold} 金币续买体力卡冲级！`);
+          await closeDepartModal();
+          const boughtGold = await executeResourceTradeDOM(ctx, "gold", "金币", "buy", needGold);
+          if (boughtGold) {
+            curGoldBal += needGold;
+            runtime.lastMarketPollAt = 0;
+            await page.waitForTimeout(800);
+            const reopened = await page.evaluate(() => {
+              const b = document.querySelector("#mobile-depart");
+              if (b && !b.disabled) { b.click(); return true; }
+              return false;
+            });
+            if (reopened) await page.waitForTimeout(1000);
+          }
+        }
+      }
+      if (curGoldBal < 0.20 || !info.hasBuy) {
+        log(`⏸ 体力重置卡库存为 0 且金币 (${curGoldBal.toFixed(2)} < 0.20) 暂不够买卡，切入经商模式先赚铜换金！`);
+        await closeDepartModal();
         return false;
       }
       await page.evaluate(() => {
@@ -769,7 +791,7 @@ async function autoBuyAndUseFatigueCard(ctx) {
       await clickConfirm();
       await page.waitForTimeout(1200);
       boughtNow = true;
-      log("🎫 已自动花费 0.20 金币系统购入 1 张「体力重置卡」！准备立即使用恢复 600 体力…");
+      log("🎫 [左脚踩右脚] 已自动花费 0.20 金币购入 1 张「体力重置卡」！准备立即使用恢复 600 体力冲级…");
     }
 
     // 点「使用」恢复至 600/600 体力
@@ -2687,10 +2709,9 @@ async function pollMarketData(ctx) {
           }
         }
 
-        // 策略 0-B（v2.22.0 动态锁金防通胀）：按实时金币价格自动算锁金线，不再卡死固定铜钱！
-        // 只要现金能买 ≥0.03 金且买完后仍留足动态周转本金(≥3,500 铜或总资产的 25%)，自动把超额利润滚回真实金币！
-        const lockKeepCop = Math.max(3500, Math.min(12000, Math.round(totalEst * 0.25)));
-        const minLockTrigger = Math.max(lockKeepCop + 2500, Math.round(goldPrice * 0.08));
+        // 策略 0-B（v2.23.0 左脚踩右脚加速换金）：经商赚到铜钱后，留足 2,500 铜（或总资产 20%）继续钱生钱，超出部分尽快自动换成金币，随时供给 0.20 金体力卡冲级！
+        const lockKeepCop = Math.max(2500, Math.min(10000, Math.round(totalEst * 0.20)));
+        const minLockTrigger = Math.max(lockKeepCop + 2000, Math.round(goldPrice * 0.05));
         if (!didArb && !isPreLaunch && goldPrice > 0 && curCop >= minLockTrigger && now - (runtime._lastGoldLockAt || 0) > 240000) {
           const excess = curCop - lockKeepCop;
           const buyGoldAmt = Math.min(0.30, Math.floor((excess / (goldPrice * 1.15)) * 100) / 100);
