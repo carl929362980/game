@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.25.0";
+const VER = "2.26.0";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -1248,10 +1248,12 @@ async function stepFSM(ctx) {
           runtime.lastClickAt = now;
           if (isFail) {
             runtime.failCount++;
+            runtime._normalWinStreak = 0;
             if (cfg.difficulty === "hard") {
               cfg.difficulty = "normal";
+              runtime._hardFailAt = now;
               saveConfig();
-              log("⚠ 困难本汇总判定失败，自动降级为普通难度", "WARN");
+              log("⚠ 困难本汇总判定失败，自动降级为普通难度（30分钟后再试升困难）", "WARN");
             } else if (runtime.activeDungeonId) {
               const avgLv = runtime.lastKnownAvgLv || 0;
               runtime.failedStages[runtime.activeDungeonId] = { at: nowStr(), failAtMs: now, winCountAtFail: runtime.winCount, failAvgLv: avgLv, name: runtime.activeStageName };
@@ -1259,6 +1261,17 @@ async function stepFSM(ctx) {
             }
           } else {
             runtime.winCount++;
+            // v2.26.0 智能自动升「困难」吃双倍经验/铜钱：当下一关暂时打不过、在当前稳刷关普通模式已连胜 ≥2 局且距上次困难翻车超 30 分钟，自动升「困难」试打！
+            if (cfg.difficulty === "normal") {
+              runtime._normalWinStreak = (runtime._normalWinStreak || 0) + 1;
+              const hasBlockedNext = Object.keys(runtime.failedStages || {}).length > 0;
+              if (hasBlockedNext && runtime._normalWinStreak >= 2 && now - (runtime._hardFailAt || 0) > 1800000) {
+                cfg.difficulty = "hard";
+                runtime._normalWinStreak = 0;
+                saveConfig();
+                log("🔥 [智能升困难] 当前稳刷关普通模式已连胜，自动升档试打「困难模式」吃高倍经验与铜钱！（打不过会自动降回普通）");
+              }
+            }
           }
           log(`✅ 自动关闭「${s.returnSummaryTitle || "出征汇总"}」弹窗（累计 ${runtime.winCount}胜/${runtime.failCount}败）`);
         }
@@ -2951,8 +2964,9 @@ async function pollMarketData(ctx) {
           );
           if (cand) {
             runtime._lastArbAt = now;
-            // v2.22.0 取消死板 Math.min(5) 上限：按动态单笔预算自动计算抄底数量（最高 50 个），有暴利就吃满仓位钱生钱！
-            const qty = Math.max(1, Math.min(50, Math.floor(dynOrderBudget / (cand.buyPrice * 1.1))));
+            // v2.26.0 防小池子滑点拒单：低价小池子(≤10铜)单笔上限 10 个、高价池上限 15 个（之前 ×50 超过 AMM 池滑点上限导致连续未确认！）
+            const maxCap = cand.buyPrice <= 10 ? 10 : 15;
+            const qty = Math.max(1, Math.min(maxCap, Math.floor(dynOrderBudget / (cand.buyPrice * 1.1))));
             log(`🏪 [经商抄底] 发现套利：${cand.name} ${cand.note}，尝试低买 ×${qty}`);
             const ok = await executeResourceTradeDOM(ctx, cand.id, cand.name, "buy", qty);
             if (ok) {
