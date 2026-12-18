@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.13.1";
+const VER = "2.14.0";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -2197,51 +2197,86 @@ async function pollMarketData(ctx) {
         const keepCop = isPreLaunch ? Math.max(0, Number(cfg.convertKeepCopper ?? 1000)) : Math.min(200, Math.max(0, Number(cfg.convertKeepCopper ?? 200)));
         const minSurplus = isPreLaunch ? 300 : 80;
 
-        // 策略 0（S1 主升浪压舱仓）：电路能量 ≤160 铜分批低吸（上限 60 个防滑点，单批 12 个、2 分钟冷却）；涨到成本 ×2.0 翻倍后自动分批止盈！
-        if (!isPreLaunch && enPrice > 0) {
-          if (!cfg.s1EnergyWave) cfg.s1EnergyWave = { qty: 0, totalCost: 0 };
-          const ew = cfg.s1EnergyWave;
-          const avgCost = ew.qty > 0 ? (ew.totalCost / ew.qty) : 0;
-          const heldEn = invList.find(x => x.id === "circuit-energy");
-          const heldQty = heldEn ? heldEn.qty : 0;
-          if (ew.qty > 0 && heldQty >= 5 && avgCost > 0 && enPrice >= avgCost * 2.0 && now - (runtime._lastWaveTradeAt || 0) > 120000) {
-            runtime._lastArbAt = now;
-            runtime._lastWaveTradeAt = now;
-            const sellQty = Math.min(15, heldQty - 4, ew.qty); // 永远留 ≥4 点自用刷本
-            if (sellQty >= 1) {
-              log(`🚀 [S1主升浪止盈] 电路能量涨至 ${Math.round(enPrice)} 铜（≥2倍成本 ${Math.round(avgCost)} 铜），分批止盈卖出 ×${sellQty}！`);
-              const ok = await executeResourceTradeDOM(ctx, "circuit-energy", "电路能量", "sell", sellQty);
-              if (ok) {
-                runtime.marketData.tradeCount++;
-                const gross = Math.round(enPrice * sellQty * 0.90);
-                ledger.sellCopper += gross;
-                ledger.arbProfit += Math.round(gross - avgCost * sellQty);
-                ew.totalCost = Math.max(0, ew.totalCost - avgCost * sellQty);
-                ew.qty = Math.max(0, ew.qty - sellQty);
-                saveConfig();
-                triggerBeep("主升浪翻倍止盈");
-                log(`✅ [S1主升浪止盈成功] 卖出电路能量 ×${sellQty}，净赚约 ${Math.round(gross - avgCost * sellQty)} 铜！`);
+        // 策略 0（S1 多标的刚需波段篮子）：电路能量(主仓) + 第2章刚需(赤脉矿/硫火砂/赤硫精) + Lv.20觉醒三件套 + 渡灯心，低位分批潜伏、涨到目标倍数自动分批止盈！
+        if (!isPreLaunch) {
+          if (!cfg.s1WaveBasket) cfg.s1WaveBasket = {};
+          // 兼容迁移旧版 s1EnergyWave 数据
+          if (cfg.s1EnergyWave && cfg.s1EnergyWave.qty > 0 && !cfg.s1WaveBasket["circuit-energy"]) {
+            cfg.s1WaveBasket["circuit-energy"] = { qty: cfg.s1EnergyWave.qty, totalCost: cfg.s1EnergyWave.totalCost };
+          }
+          const WAVE_TARGETS = [
+            { id: "circuit-energy", name: "电路能量", maxBuy: 180, maxBudget: 7500, batchMax: 12, tpMult: 1.9, keepMin: 4, reserveCop: 2000 },
+            { id: "mat-ch1-ferry-heart", name: "渡灯心", maxBuy: 35, maxBudget: 600, batchMax: 10, tpMult: 1.65, keepMin: 0, reserveCop: 3500 },
+            { id: "mat-ch2-ember-ore", name: "赤脉矿", maxBuy: 15, maxBudget: 600, batchMax: 25, tpMult: 1.8, keepMin: 0, reserveCop: 3500 },
+            { id: "alk-common-2", name: "硫火砂", maxBuy: 15, maxBudget: 600, batchMax: 25, tpMult: 1.8, keepMin: 0, reserveCop: 3500 },
+            { id: "alk-essence-2", name: "赤硫精", maxBuy: 25, maxBudget: 600, batchMax: 15, tpMult: 1.8, keepMin: 0, reserveCop: 3500 },
+            { id: "awakening-dust", name: "凝辉砂", maxBuy: 35, maxBudget: 800, batchMax: 15, tpMult: 1.8, keepMin: 0, reserveCop: 3500 },
+          ];
+          if (now - (runtime._lastWaveTradeAt || 0) > 100000) {
+            // 先扫描所有波段仓是否到达翻倍/高倍止盈线
+            for (const wt of WAVE_TARGETS) {
+              const p = byId[wt.id];
+              const pos = cfg.s1WaveBasket[wt.id];
+              if (!p || !p.hasLiquidity || p.price <= 0 || !pos || pos.qty <= 0) continue;
+              const avgCost = pos.totalCost / pos.qty;
+              const heldItem = invList.find(x => x.id === wt.id);
+              const heldQty = heldItem ? heldItem.qty : 0;
+              if (heldQty > wt.keepMin && avgCost > 0 && p.price >= avgCost * wt.tpMult) {
+                const sellQty = Math.min(wt.batchMax, heldQty - wt.keepMin, pos.qty);
+                if (sellQty >= 1) {
+                  runtime._lastArbAt = now;
+                  runtime._lastWaveTradeAt = now;
+                  log(`🚀 [S1波段止盈] ${wt.name} 涨至 ${Math.round(p.price)} 铜（≥${wt.tpMult}×成本 ${Math.round(avgCost)} 铜），分批止盈 ×${sellQty}！`);
+                  const ok = await executeResourceTradeDOM(ctx, wt.id, wt.name, "sell", sellQty);
+                  if (ok) {
+                    runtime.marketData.tradeCount++;
+                    const gross = Math.round(p.price * sellQty * 0.90);
+                    ledger.sellCopper += gross;
+                    ledger.arbProfit += Math.round(gross - avgCost * sellQty);
+                    pos.totalCost = Math.max(0, pos.totalCost - avgCost * sellQty);
+                    pos.qty = Math.max(0, pos.qty - sellQty);
+                    if (wt.id === "circuit-energy") cfg.s1EnergyWave = { qty: pos.qty, totalCost: pos.totalCost };
+                    saveConfig();
+                    triggerBeep("S1波段止盈");
+                    log(`✅ [S1波段止盈成功] ${wt.name} ×${sellQty} 落袋，净赚约 ${Math.round(gross - avgCost * sellQty)} 铜！`);
+                  }
+                  didArb = true;
+                  break;
+                }
               }
-              didArb = true;
             }
-          } else if (enPrice <= 160 && ew.qty < 60 && curCop >= 3000 && now - (runtime._lastWaveTradeAt || 0) > 120000) {
-            const buyQty = Math.min(12, 60 - ew.qty, Math.floor((curCop - 1500) / (enPrice * 1.15)));
-            if (buyQty >= 1) {
-              runtime._lastArbAt = now;
-              runtime._lastWaveTradeAt = now;
-              log(`📈 [S1主升浪低吸] 电路能量现价 ${Math.round(enPrice)} 铜（≤160 铜黄金坑），分批建仓 ×${buyQty}（目标翻倍止盈，已囤 ${ew.qty}/60）…`);
-              const ok = await executeResourceTradeDOM(ctx, "circuit-energy", "电路能量", "buy", buyQty);
-              if (ok) {
-                runtime.marketData.tradeCount++;
-                const spent = Math.round(enPrice * buyQty * 1.10);
-                ledger.buyCopper += spent;
-                ledger.boughtEnergy += buyQty;
-                ew.qty += buyQty;
-                ew.totalCost += spent;
-                saveConfig();
-                log(`✅ [S1主升浪建仓成功] 已低吸电路能量 ×${buyQty}（累计波段仓 ${ew.qty}/60，均价 ${Math.round(ew.totalCost / ew.qty)} 铜）！`);
+            // 再扫描处于低位黄金坑且未满仓的波段标的（严守单标的预算上限与现金流保底！）
+            if (!didArb) {
+              for (const wt of WAVE_TARGETS) {
+                const p = byId[wt.id];
+                if (!p || !p.hasLiquidity || p.price <= 0 || p.price > wt.maxBuy) continue;
+                if (now - (runtime._arbCooldowns["wave:" + wt.id] || 0) < 300000) continue;
+                const pos = cfg.s1WaveBasket[wt.id] || (cfg.s1WaveBasket[wt.id] = { qty: 0, totalCost: 0 });
+                const remainBudget = wt.maxBudget - pos.totalCost;
+                if (remainBudget < p.price * 1.2 || curCop < wt.reserveCop + p.price * 1.2) continue;
+                const buyQty = Math.min(wt.batchMax, Math.floor(Math.min(remainBudget, curCop - wt.reserveCop) / (p.price * 1.15)));
+                if (buyQty >= 1) {
+                  runtime._lastArbAt = now;
+                  runtime._lastWaveTradeAt = now;
+                  log(`📈 [S1波段潜伏] ${wt.name} 现价 ${Math.round(p.price)} 铜（≤${wt.maxBuy} 铜低位），分批低吸 ×${buyQty}（已投 ${Math.round(pos.totalCost)}/${wt.maxBudget} 铜）…`);
+                  const ok = await executeResourceTradeDOM(ctx, wt.id, wt.name, "buy", buyQty);
+                  if (ok) {
+                    runtime.marketData.tradeCount++;
+                    const spent = Math.round(p.price * buyQty * 1.10);
+                    ledger.buyCopper += spent;
+                    if (wt.id === "circuit-energy") ledger.boughtEnergy += buyQty;
+                    pos.qty += buyQty;
+                    pos.totalCost += spent;
+                    if (wt.id === "circuit-energy") cfg.s1EnergyWave = { qty: pos.qty, totalCost: pos.totalCost };
+                    saveConfig();
+                    log(`✅ [S1波段建仓成功] ${wt.name} ×${buyQty}（累计 ${pos.qty} 个，均价 ${Math.round(pos.totalCost / pos.qty)} 铜，目标 ${Math.round((pos.totalCost / pos.qty) * wt.tpMult)} 铜止盈）！`);
+                  } else {
+                    runtime._arbCooldowns["wave:" + wt.id] = now;
+                  }
+                  didArb = true;
+                  break;
+                }
               }
-              didArb = true;
             }
           }
         }
