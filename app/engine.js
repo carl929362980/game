@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.26.1";
+const VER = "2.27.0";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -456,6 +456,73 @@ async function autoPrepareAndSalvage(ctx) {
         }
       }
       log(`🛠 全队 ${heroIds.length} 人自动整备完成（元素:${counts.元素} · 配装:${counts.配装} · 技能:${counts.技能} · 天赋:${counts.天赋}）`);
+
+      // v2.27.0 自动给主 C「胧」(heroId=3) 强化武器至 +5（严格仅花铜币 ≤1500、不碰金币遗珍、不超 +5 防掉级！）
+      const curCopEnh = Number((ctx.runtime.marketData && ctx.runtime.marketData.copper) || 0);
+      if (curCopEnh >= 800 && Date.now() - (ctx.runtime._lastEnhanceAt || 0) > 600000) {
+        ctx.runtime._lastEnhanceAt = Date.now();
+        try {
+          await page.evaluate(() => {
+            const gTab = document.querySelector('.ws-tabs button[data-ws-go="gear"]');
+            if (gTab && !gTab.disabled) gTab.click();
+          });
+          await page.waitForTimeout(550);
+          const selLong = await page.evaluate(() => {
+            const hb = document.querySelector('aside.ws-roster button[data-ws-hero="3"]')
+              || Array.from(document.querySelectorAll('aside.ws-roster button')).find(b => /胧/.test((b.getAttribute("title") || "") + (b.textContent || "")));
+            if (hb) { hb.click(); return true; }
+            return false;
+          });
+          if (selLong) {
+            await page.waitForTimeout(450);
+            const clickedWep = await page.evaluate(() => {
+              const slot = document.querySelector('[data-slot="weapon"], [data-equip-slot="weapon"], button[aria-label*="武器"], button[title*="武器"]')
+                || Array.from(document.querySelectorAll('.equipped-slot, .gear-slot, .ws-slot, button')).find(el => {
+                  const r = el.getBoundingClientRect();
+                  if (r.width < 24 || r.height < 24 || r.width > 220) return false;
+                  return /武器|主手/.test((el.getAttribute("aria-label") || "") + (el.getAttribute("title") || "") + (el.textContent || ""));
+                });
+              if (slot) { slot.click(); return true; }
+              return false;
+            });
+            if (clickedWep) {
+              await page.waitForTimeout(500);
+              await page.evaluate(() => {
+                const fTab = Array.from(document.querySelectorAll('button, [role="tab"]')).find(b => !b.disabled && /^强化$/.test((b.textContent || "").trim()));
+                if (fTab) fTab.click();
+              });
+              await page.waitForTimeout(450);
+              let enhDone = 0;
+              for (let step = 0; step < 3; step++) {
+                const check = await page.evaluate(() => {
+                  const box = document.querySelector('#forge-inline') || document.querySelector('.item-detail, .gear-detail, .ws-detail') || document.body;
+                  const txt = (box.textContent || "").replace(/\s+/g, " ");
+                  // 绝不碰金币强化（遗珍装备），且已有强化 ≥ +5 即停手防掉级！
+                  if (/金币|gold/i.test(txt) && !/铜币|铜钱/.test(txt)) return { ok: false, reason: "gold_only" };
+                  const lvM = txt.match(/强化\s*\+(\d+)\s*→\s*\+(\d+)/) || txt.match(/\+(\d+)/);
+                  const curLv = lvM ? parseInt(lvM[1], 10) : 0;
+                  if (curLv >= 5) return { ok: false, reason: "max_safe_lv", curLv };
+                  const costM = txt.match(/(\d[\d,]*)\s*(?:铜币|铜钱)/);
+                  const cost = costM ? parseInt(costM[1].replace(/,/g, ""), 10) : 0;
+                  if (cost > 1500) return { ok: false, reason: "too_expensive", cost };
+                  const btn = Array.from(box.querySelectorAll("button")).find(b => !b.disabled && !b.hidden && b.getBoundingClientRect().width > 20 && /^(强化|强化装备|立即强化|开始强化)$/.test((b.textContent || "").trim()));
+                  if (!btn) return { ok: false, reason: "no_btn", curLv };
+                  btn.click();
+                  return { ok: true, curLv, cost };
+                });
+                if (!check.ok) break;
+                await page.waitForTimeout(400);
+                await dismissConfirmPopup(true);
+                enhDone++;
+                await page.waitForTimeout(600);
+              }
+              if (enhDone > 0) {
+                log(`🔨 [主C武器强化] 已自动为主 C「胧」强化武器 ${enhDone} 次（安全铜币档 ≤+5），推图输出再提一截！`);
+              }
+            }
+          }
+        } catch (e) { }
+      }
     }
 
     const wasForced = !!ctx.runtime._forceSalvageNow;
