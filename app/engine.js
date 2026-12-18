@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.24.0";
+const VER = "2.25.0";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -2322,8 +2322,8 @@ async function pollMarketData(ctx) {
         }
       }
 
-      // ④ 自由市场「均价偏离 ≥38%」错价捡漏扫描（宝石 + 皮肤 + 装备[含遗珍/刷宝戒] + 图纸，每 35 秒扫一次，严格铜币计价）
-      if (now - (runtime._lastDevScanAt || 0) > 35000) {
+      // ④ 自由市场「均价偏离 ≥38%」错价捡漏扫描（宝石 + 皮肤 + 装备[含遗珍/刷宝戒] + 图纸，每 12 秒高频扫一次）
+      if (now - (runtime._lastDevScanAt || 0) > 12000) {
         runtime._lastDevScanAt = now;
         const devHits = [];
         for (const kind of ["gem", "skin", "equipment", "blueprint"]) {
@@ -2372,8 +2372,8 @@ async function pollMarketData(ctx) {
         for (const dh of runtime._cachedDevHits) arbList.push(dh);
       }
 
-      // ⑤-A 碎片×6 vs 成品图纸套利扫描（每 45s 读一次 /api/exchange?tab=inventory-markets）
-      if (now - (runtime._lastFragScanAt || 0) > 45000) {
+      // ⑤-A 碎片×6 vs 成品图纸套利扫描（每 15s 高频读一次 /api/exchange?tab=inventory-markets）
+      if (now - (runtime._lastFragScanAt || 0) > 15000) {
         runtime._lastFragScanAt = now;
         const im = await page.evaluate(async () => {
           try {
@@ -2571,9 +2571,9 @@ async function pollMarketData(ctx) {
         return;
       }
 
-      // v2.13.0 实盘自动经商滚雪球（在城镇空闲/推图间隙/经商模式均可无缝执行，严守 canDomTrade 防冲突！）
+      // v2.25.0 极速高频套利：全局交易冷却从 45s 压到 8s，抓住每一个瞬时套利窗口绝不白等！
       let didArb = false;
-      if (merchantActive && cfg.autoArbLive && canDomTrade && now - (runtime._lastArbAt || 0) > 45000) {
+      if (merchantActive && cfg.autoArbLive && canDomTrade && now - (runtime._lastArbAt || 0) > 8000) {
         if (!runtime._arbCooldowns) runtime._arbCooldowns = {};
         if (!runtime._arbPositions) runtime._arbPositions = {};
         const maxBudget = Math.max(100, Number(cfg.arbMaxCopper ?? (isPreLaunch ? 1500 : 5000)));
@@ -2592,7 +2592,7 @@ async function pollMarketData(ctx) {
 
         // 策略 0-GEAR（v2.24.0 冲级武装优先！自动扫装备市场买高性价比紫/橙武器与装备给全队提战，买完立刻触发一键配装+解禁冲关！）
         if (runtime._gearBuyVer !== VER) { runtime._gearBuyVer = VER; runtime._lastGearBuyAt = 0; }
-        if (!didArb && !isPreLaunch && curCop >= 500 && now - (runtime._lastGearBuyAt || 0) > 120000) {
+        if (!didArb && !isPreLaunch && curCop >= 500 && now - (runtime._lastGearBuyAt || 0) > 30000) {
           runtime._lastGearBuyAt = now;
           const heroLvs = (runtime.snap && Array.isArray(runtime.snap.heroLvs) && runtime.snap.heroLvs.length > 0) ? runtime.snap.heroLvs : [];
           const maxHeroLv = heroLvs.length > 0 ? Math.max(...heroLvs) : 12;
@@ -2683,7 +2683,7 @@ async function pollMarketData(ctx) {
             { id: "potion-energy", name: "蓝瓶·基础", maxBuy: (highPotActive || pastBasicWindow) ? 0 : 45, maxBudget: Math.max(800, Math.round(totalEst * 0.15)), batchMax: 15, tpMult: (highPotActive || pastBasicWindow) ? 1.15 : 1.50, keepMin: 2, reserveCop: dynReserve },
             { id: "potion-energy-40", name: "蓝瓶·高阶", maxBuy: highPotActive ? 160 : 0, maxBudget: Math.max(1500, Math.round(totalEst * 0.20)), batchMax: 12, tpMult: 1.50, keepMin: 2, reserveCop: dynReserve },
           ];
-          if (now - (runtime._lastWaveTradeAt || 0) > 100000) {
+          if (now - (runtime._lastWaveTradeAt || 0) > 20000) {
             // 先扫描所有波段仓是否到达翻倍/高倍止盈线
             for (const wt of WAVE_TARGETS) {
               const p = byId[wt.id];
@@ -2722,7 +2722,7 @@ async function pollMarketData(ctx) {
                 .filter(wt => {
                   const p = byId[wt.id];
                   if (!p || !p.hasLiquidity || p.price <= 0 || p.price > wt.maxBuy) return false;
-                  if (now - (runtime._arbCooldowns["wave:" + wt.id] || 0) < 300000) return false;
+                  if (now - (runtime._arbCooldowns["wave:" + wt.id] || 0) < 45000) return false;
                   const pos = cfg.s1WaveBasket[wt.id] || { qty: 0, totalCost: 0 };
                   return (wt.maxBudget - pos.totalCost) >= p.price * 1.2 && curCop >= wt.reserveCop + p.price * 1.2;
                 })
@@ -2765,12 +2765,12 @@ async function pollMarketData(ctx) {
         // 策略 0-A2（v2.21.0 暴涨持仓自动高抛变现 SELL_HOLD）：
         // 之前 SELL_HOLD 只上雷达榜不自动卖，导致 潮贝胶(+173% · 2365铜) 等暴涨副本掉落烂在包里！
         // 现在自动识别非核心暴涨材料（24h涨幅 ≥ +80%、单价 ≥ 10铜、保留至少10个自用后可卖市值 ≥ 200铜），分批高抛 50% 落袋换铜→锁金！
-        if (!didArb && !isPreLaunch && now - (runtime._lastSellHoldAt || 0) > 90000) {
+        if (!didArb && !isPreLaunch && now - (runtime._lastSellHoldAt || 0) > 15000) {
           const PROTECTED_IDS = new Set(["gold", "circuit-energy", "potion-health", "potion-energy", "potion-health-40", "potion-energy-40"]);
           const sellHoldCand = arbList.find(a => {
             if (a.kind !== "SELL_HOLD" || PROTECTED_IDS.has(a.id)) return false;
             if (a.spreadPct < 80 || a.sellPrice < 10) return false;
-            if (now - (runtime._arbCooldowns["sh:" + a.id] || 0) < 600000) return false;
+            if (now - (runtime._arbCooldowns["sh:" + a.id] || 0) < 60000) return false;
             const held = invList.find(x => x.id === a.id);
             const surplus = held ? (held.qty - 10) : 0;
             return surplus >= 2 && (surplus * a.sellPrice) >= 200;
@@ -2799,7 +2799,7 @@ async function pollMarketData(ctx) {
         // 策略 0-B（v2.23.0 左脚踩右脚加速换金）：经商赚到铜钱后，留足 2,500 铜（或总资产 20%）继续钱生钱，超出部分尽快自动换成金币，随时供给 0.20 金体力卡冲级！
         const lockKeepCop = Math.max(2500, Math.min(10000, Math.round(totalEst * 0.20)));
         const minLockTrigger = Math.max(lockKeepCop + 2000, Math.round(goldPrice * 0.05));
-        if (!didArb && !isPreLaunch && goldPrice > 0 && curCop >= minLockTrigger && now - (runtime._lastGoldLockAt || 0) > 240000) {
+        if (!didArb && !isPreLaunch && goldPrice > 0 && curCop >= minLockTrigger && now - (runtime._lastGoldLockAt || 0) > 60000) {
           const excess = curCop - lockKeepCop;
           const buyGoldAmt = Math.min(0.30, Math.floor((excess / (goldPrice * 1.15)) * 100) / 100);
           if (buyGoldAmt >= 0.02) {
@@ -2823,9 +2823,9 @@ async function pollMarketData(ctx) {
         // 1) 暴利药水(净利≥+35%)优先用库存原料合成并立刻卖出（净利≥+100%时冷却缩至 45s 狂印！）；
         // 2) 若库存原料不够且净利≥+60%、市场上对应原料有卖单/流动性且单批补货≤500铜，自动采购原料→下轮立刻合成卖！
         if (runtime._craftVer !== VER) { runtime._craftVer = VER; runtime._lastCraftArbAt = 0; if (runtime._arbCooldowns) { delete runtime._arbCooldowns["craft:potion-health"]; delete runtime._arbCooldowns["craft:potion-energy"]; } }
-        const craftCd = arbList.some(a => a.kind === "CRAFT" && a.spreadPct >= 100) ? 45000 : 120000;
+        const craftCd = arbList.some(a => a.kind === "CRAFT" && a.spreadPct >= 100) ? 12000 : 30000;
         if (!didArb && !isPreLaunch && now - (runtime._lastCraftArbAt || 0) > craftCd) {
-          const craftCand = arbList.find(a => a.kind === "CRAFT" && a.spreadPct >= 35 && now - (runtime._arbCooldowns["craft:" + a.id] || 0) > 600000);
+          const craftCand = arbList.find(a => a.kind === "CRAFT" && a.spreadPct >= 35 && now - (runtime._arbCooldowns["craft:" + a.id] || 0) > 60000);
           if (craftCand) {
             const rec = CRAFT_RECIPES.find(r => r.outId === craftCand.id);
             if (rec) {
@@ -2862,7 +2862,7 @@ async function pollMarketData(ctx) {
                   }
                 } else {
                   runtime._arbCooldowns["craft:" + rec.outId] = now;
-                  log(`⚠ [工坊套利] 合成 ${rec.outName} 未确认，冷却 10 分钟`, "WARN");
+                  log(`⚠ [工坊套利] 合成 ${rec.outName} 未确认，冷却 1 分钟`, "WARN");
                 }
                 didArb = true;
               } else if (missingMat && craftCand.spreadPct >= 60) {
@@ -2923,7 +2923,7 @@ async function pollMarketData(ctx) {
             (!isPreLaunch || a.s1Inheritable) &&
             a.buyPrice > 0 &&
             a.buyPrice <= Math.min(maxBudget, curCop - keepCop) &&
-            now - (runtime._arbCooldowns["dev:" + a.id] || 0) > 600000
+            now - (runtime._arbCooldowns["dev:" + a.id] || 0) > 60000
           );
           if (devCand) {
             runtime._lastArbAt = now;
@@ -2947,7 +2947,7 @@ async function pollMarketData(ctx) {
             a.buyPrice > 0 &&
             a.buyPrice <= Math.min(maxBudget, curCop - keepCop) &&
             a.spreadPct >= (a.kind === "DIP_BUY" ? 20 : 22) &&
-            now - (runtime._arbCooldowns[a.id] || 0) > 600000
+            now - (runtime._arbCooldowns[a.id] || 0) > 60000
           );
           if (cand) {
             runtime._lastArbAt = now;
@@ -2962,7 +2962,7 @@ async function pollMarketData(ctx) {
               log(`✅ [经商低买成功] ${cand.name} ×${qty}，等待高于 ${Math.round(cand.buyPrice * 1.15)} 铜自动止盈！`);
             } else {
               runtime._arbCooldowns[cand.id] = now;
-              log(`⚠ [经商低买未确认] ${cand.name} 冷却 10 分钟`, "WARN");
+              log(`⚠ [经商低买未确认] ${cand.name} 冷却 1 分钟`, "WARN");
             }
             didArb = true;
           }
