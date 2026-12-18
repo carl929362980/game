@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.26.0";
+const VER = "2.26.1";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -398,6 +398,33 @@ async function autoPrepareAndSalvage(ctx) {
             const popRes = await dismissConfirmPopup(true);
             if (popRes !== "cancelled") counts[t.label]++;
             await page.waitForTimeout(450);
+          }
+
+          // v2.26.1 技能点兜底：点了「一键技能」(#quick-prepare-skills) 后，若该英雄仍有未分配技能点/可升级技能按钮，循环自动点「学习/升级/+1」！
+          if (t.go === "skills") {
+            for (let k = 0; k < 8; k++) {
+              const up = await page.evaluate(() => {
+                const root = document.querySelector("#skills-modal, .skills-panel, [data-ws-panel='skills']") || document;
+                const cand = Array.from(root.querySelectorAll("button")).find(b => {
+                  if (b.disabled || b.hidden) return false;
+                  const st = window.getComputedStyle(b);
+                  if (st.display === "none" || st.visibility === "hidden") return false;
+                  const r = b.getBoundingClientRect();
+                  if (r.width <= 0 || r.height <= 0) return false;
+                  const txt = (b.textContent || "").trim();
+                  if (/重置|遗忘|返还|卸下|取消|关闭|reset|一键/i.test(txt)) return false;
+                  if (b.hasAttribute("data-skill-upgrade") || b.hasAttribute("data-skill-learn")) return true;
+                  return /^(学习|升级|习得|点亮|提升|\+1)/.test(txt);
+                });
+                if (cand) { cand.click(); return (cand.textContent || "").trim() || "skill"; }
+                return "";
+              });
+              if (!up) break;
+              await page.waitForTimeout(300);
+              await dismissConfirmPopup(true);
+              counts.技能++;
+              await page.waitForTimeout(350);
+            }
           }
 
           // 天赋兜底：若点了「一键天赋」后仍有未分配天赋点，循环点亮 #career-talents 内所有可学节点（顺手完成「修习天赋 0.1金」！）
