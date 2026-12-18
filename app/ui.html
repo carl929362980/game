@@ -551,7 +551,7 @@
           if (titleEl) titleEl.textContent = isOff ? "🚀 S1 正式服经商滚雪球控制台" : "💎 S1 清档保值比价 & 自动囤「电路能量」";
           const gemTxt = s1.cheapestGem ? ` · 最低宝石 ${s1.cheapestGem.name} (${fmtNum(s1.cheapestGem.price)}铜)` : "";
           const waveTxt = isOff
-            ? `<div style="color:#ffd98a;font-size:11px;margin-top:2px">本金状态：${s1.splitDone ? "✅ 0.3金本金已到位" : "⏳ 回城自动拆 0.3 金启动"} · 能量波段仓：<b>${s1.waveQty || 0}/60</b>${s1.waveAvg ? `（均价 ${s1.waveAvg}铜 → 止盈 ${s1.waveAvg * 2}铜）` : "（≤160铜自动分批建仓）"}</div>`
+            ? `<div style="color:#ffd98a;font-size:11px;margin-top:2px">本金状态：${s1.splitDone ? "✅ 0.3金本金已到位" : "⏳ 回城自动拆 0.3 金启动"} · 能量波段仓：<b>${s1.waveQty || 0}/60</b>${s1.waveAvg ? `（均价 ${s1.waveAvg}铜 → 止盈 ${Math.round(s1.waveAvg * 1.9)}铜）` : "（≤180铜自动分批建仓）"}</div><div style="color:#9fe09a;font-size:10.5px;margin-top:2px">🏆 自动利润锁金：可用铜钱 > 18K 自动把超出利润换回金币（累计已锁 <b>+${s1.lockedGold || 0} 金</b>）</div>`
             : "";
           const phaseLine = mk.s1Phase ? `<div style="color:#b8a37e;font-size:10.5px;margin-top:2px">${mk.s1Phase}</div>` : "";
           $("v-s1-cmp").innerHTML = `<div>电路能量 <b>${fmtNum(s1.enPrice)}</b> 铜 · 金币 <b>${fmtNum(s1.goldPrice)}</b> 铜${gemTxt}</div><div style="color:#9fe09a;font-weight:700">${s1.recommend}</div>${waveTxt}${phaseLine}`;

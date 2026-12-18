@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.14.2";
+const VER = "2.15.0";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -1853,6 +1853,7 @@ async function pollMarketData(ctx) {
         splitDone: !!cfg.s1CapitalSplit03Done,
         waveQty: ewSnap.qty || 0,
         waveAvg: ewSnap.qty > 0 ? Math.round(ewSnap.totalCost / ewSnap.qty) : 0,
+        lockedGold: Math.round(((ledger.lockedGold || 0) + (cfg.s1LockedGold || 0)) * 1000) / 1000,
         recommend: now >= S1_LAUNCH_MS
           ? (enPrice > 0 && enPrice <= 160
             ? `电路能量 ${Math.round(enPrice)} 铜（≤160 黄金坑，自动分批低吸吃翻倍主升浪！）`
@@ -2286,6 +2287,27 @@ async function pollMarketData(ctx) {
                 }
               }
             }
+          }
+        }
+
+        // 策略 0-B（S1 利润自动滚回金币锁利）：当可用铜钱滚超 18,000 铜，留足 12,000 铜继续滚雪球，超出利润自动换回「金币」防铜钱通胀吞噬！
+        if (!didArb && !isPreLaunch && goldPrice > 0 && curCop >= 18000 && now - (runtime._lastGoldLockAt || 0) > 300000) {
+          const excess = curCop - 12000;
+          const buyGoldAmt = Math.min(0.15, Math.floor((excess / (goldPrice * 1.15)) * 100) / 100);
+          if (buyGoldAmt >= 0.02) {
+            runtime._lastArbAt = now;
+            runtime._lastGoldLockAt = now;
+            log(`🏆 [S1利润锁金] 可用铜钱达 ${Math.round(curCop)} 铜（>18K），保留 12K 本金，自动把超出利润买入「金币」×${buyGoldAmt}（单价 ${Math.round(goldPrice)} 铜）防通胀！`);
+            const ok = await executeResourceTradeDOM(ctx, "gold", "金币", "buy", buyGoldAmt);
+            if (ok) {
+              runtime.marketData.tradeCount++;
+              ledger.buyCopper += Math.round(goldPrice * buyGoldAmt * 1.10);
+              cfg.s1LockedGold = Math.round(((cfg.s1LockedGold || 0) + buyGoldAmt) * 1000) / 1000;
+              saveConfig();
+              triggerBeep("经商利润已自动锁回金币");
+              log(`✅ [S1利润锁金成功] 已把利润换回「金币」×${buyGoldAmt}（累计锁金 ${cfg.s1LockedGold} 金）！`);
+            }
+            didArb = true;
           }
         }
 
