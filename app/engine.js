@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.15.3";
+const VER = "2.15.4";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -2187,6 +2187,20 @@ async function pollMarketData(ctx) {
         return;
       }
 
+      // v2.15.4 补足经商周转本金：把刚在 48K 误买且已涨至 ~57K 的 0.15 金币高位变现为 ~7,700 铜活钱（保留 0.30 金，持久化仅执行 1 次！）
+      if (!isPreLaunch && !cfg.s1Refill015Done && canDomTrade && Number(runtime.marketData.copper || 0) < 2000 && Number(runtime.marketData.goldBalance || 0) >= 0.40 && now - (runtime._lastRefillTryAt || 0) > 30000) {
+        runtime._lastRefillTryAt = now;
+        log("💰 [补足周转本金] 高位止盈卖出 0.15 金币（现价 ~56.9K，高于刚买价 48.1K！）换回 ~7,700 铜经商活钱，保留 0.30 金压舱…");
+        const ok = await executeResourceTradeDOM(ctx, "gold", "金币", "sell", 0.15);
+        if (ok) {
+          cfg.s1Refill015Done = true;
+          saveConfig();
+          runtime.lastMarketPollAt = 0;
+          log("✅ [补足周转本金成功] 0.15 金币已高位换成 ~7,700 铜活钱，经商引擎恢复满血运转！");
+        }
+        return;
+      }
+
       // v2.13.0 实盘自动经商滚雪球（在城镇空闲/推图间隙/经商模式均可无缝执行，严守 canDomTrade 防冲突！）
       let didArb = false;
       if (merchantActive && cfg.autoArbLive && canDomTrade && now - (runtime._lastArbAt || 0) > 45000) {
@@ -2211,15 +2225,16 @@ async function pollMarketData(ctx) {
           const highPotPool = byId["potion-energy-40"];
           const highPotActive = !!(highPotPool && highPotPool.hasLiquidity && highPotPool.price >= 50);
           const pastBasicWindow = (now - S1_LAUNCH_MS) > 72 * 3600 * 1000;
+          // v2.15.4 周转现金铁律：波段潜伏永远保留 ≥3,000 铜活钱给错价秒拍/插针抄底，绝不把周转铜钱买空！
           const WAVE_TARGETS = [
-            { id: "circuit-energy", name: "电路能量", maxBuy: 180, maxBudget: 7500, batchMax: 12, tpMult: 1.9, keepMin: 4, reserveCop: 400 },
-            { id: "mat-ch1-ferry-heart", name: "渡灯心", maxBuy: 35, maxBudget: 600, batchMax: 10, tpMult: 1.65, keepMin: 0, reserveCop: 400 },
-            { id: "mat-ch2-ember-ore", name: "赤脉矿", maxBuy: 15, maxBudget: 600, batchMax: 25, tpMult: 1.8, keepMin: 0, reserveCop: 400 },
-            { id: "alk-common-2", name: "硫火砂", maxBuy: 15, maxBudget: 600, batchMax: 25, tpMult: 1.8, keepMin: 0, reserveCop: 400 },
-            { id: "alk-essence-2", name: "赤硫精", maxBuy: 25, maxBudget: 600, batchMax: 15, tpMult: 1.8, keepMin: 0, reserveCop: 400 },
-            { id: "awakening-dust", name: "凝辉砂", maxBuy: 35, maxBudget: 800, batchMax: 15, tpMult: 1.8, keepMin: 0, reserveCop: 400 },
-            { id: "potion-energy", name: "蓝瓶·基础", maxBuy: (highPotActive || pastBasicWindow) ? 0 : 40, maxBudget: 600, batchMax: 10, tpMult: (highPotActive || pastBasicWindow) ? 1.15 : 1.8, keepMin: 2, reserveCop: 400 },
-            { id: "potion-energy-40", name: "蓝瓶·高阶", maxBuy: highPotActive ? 160 : 0, maxBudget: 1200, batchMax: 8, tpMult: 1.8, keepMin: 2, reserveCop: 400 },
+            { id: "circuit-energy", name: "电路能量", maxBuy: 180, maxBudget: 7500, batchMax: 12, tpMult: 1.9, keepMin: 4, reserveCop: 3000 },
+            { id: "mat-ch1-ferry-heart", name: "渡灯心", maxBuy: 35, maxBudget: 600, batchMax: 10, tpMult: 1.65, keepMin: 0, reserveCop: 3000 },
+            { id: "mat-ch2-ember-ore", name: "赤脉矿", maxBuy: 15, maxBudget: 600, batchMax: 25, tpMult: 1.8, keepMin: 0, reserveCop: 3000 },
+            { id: "alk-common-2", name: "硫火砂", maxBuy: 15, maxBudget: 600, batchMax: 25, tpMult: 1.8, keepMin: 0, reserveCop: 3000 },
+            { id: "alk-essence-2", name: "赤硫精", maxBuy: 25, maxBudget: 600, batchMax: 15, tpMult: 1.8, keepMin: 0, reserveCop: 3000 },
+            { id: "awakening-dust", name: "凝辉砂", maxBuy: 35, maxBudget: 800, batchMax: 15, tpMult: 1.8, keepMin: 0, reserveCop: 3000 },
+            { id: "potion-energy", name: "蓝瓶·基础", maxBuy: (highPotActive || pastBasicWindow) ? 0 : 40, maxBudget: 600, batchMax: 10, tpMult: (highPotActive || pastBasicWindow) ? 1.15 : 1.8, keepMin: 2, reserveCop: 3000 },
+            { id: "potion-energy-40", name: "蓝瓶·高阶", maxBuy: highPotActive ? 160 : 0, maxBudget: 1200, batchMax: 8, tpMult: 1.8, keepMin: 2, reserveCop: 3000 },
           ];
           if (now - (runtime._lastWaveTradeAt || 0) > 100000) {
             // 先扫描所有波段仓是否到达翻倍/高倍止盈线
