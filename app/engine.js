@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.14.0";
+const VER = "2.14.1";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -2211,6 +2211,7 @@ async function pollMarketData(ctx) {
             { id: "alk-common-2", name: "硫火砂", maxBuy: 15, maxBudget: 600, batchMax: 25, tpMult: 1.8, keepMin: 0, reserveCop: 3500 },
             { id: "alk-essence-2", name: "赤硫精", maxBuy: 25, maxBudget: 600, batchMax: 15, tpMult: 1.8, keepMin: 0, reserveCop: 3500 },
             { id: "awakening-dust", name: "凝辉砂", maxBuy: 35, maxBudget: 800, batchMax: 15, tpMult: 1.8, keepMin: 0, reserveCop: 3500 },
+            { id: "potion-energy", name: "蓝瓶·基础", maxBuy: 40, maxBudget: 600, batchMax: 10, tpMult: 1.8, keepMin: 2, reserveCop: 3500 },
           ];
           if (now - (runtime._lastWaveTradeAt || 0) > 100000) {
             // 先扫描所有波段仓是否到达翻倍/高倍止盈线
