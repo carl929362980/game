@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.27.0";
+const VER = "2.28.0";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -306,6 +306,66 @@ async function autoSetupPartyAndCircuit(ctx) {
       log("🤖 已自动切换主控为「电路控制」（全队自动战斗）");
       await page.waitForTimeout(300);
     }
+
+    // v2.28.0 一次性自动配置 S1 3保1最优「电路战术」：
+    //  - 胧(3) & 磐玥(5) → 先点「恢复当前角色推荐」再切「贴身压制」（贴脸聚怪+吸血爆发/前排嘲讽抗伤）
+    //  - 祈禾(7) & 曜翎(4) → 先点「恢复当前角色推荐」再切「守护协作」（贴身保人治疗+全程增益）
+    if (!ctx.cfg.s1TacticsApplied) {
+      const openedTac = await page.evaluate(() => {
+        const tb = document.querySelector('.ws-tabs button[data-ws-go="tactics"]');
+        if (tb && !tb.disabled) { tb.click(); return true; }
+        return false;
+      });
+      if (openedTac) {
+        await page.waitForTimeout(650);
+        const plan = [
+          { id: "3", name: "胧", tactic: "贴身压制" },
+          { id: "5", name: "磐玥", tactic: "贴身压制" },
+          { id: "7", name: "祈禾", tactic: "守护协作" },
+          { id: "4", name: "曜翎", tactic: "守护协作" },
+        ];
+        let appliedCnt = 0;
+        for (const h of plan) {
+          const pickedHero = await page.evaluate((hid) => {
+            const hb = document.querySelector(`aside.ws-roster button[data-ws-hero="${hid}"]`);
+            if (hb) { hb.click(); return true; }
+            return false;
+          }, h.id);
+          if (!pickedHero) continue;
+          await page.waitForTimeout(350);
+          await page.evaluate((wantTac) => {
+            // 1) 先点「恢复当前角色推荐」重置出最优技能释放/回蓝/回血优先级
+            const resetBtn = Array.from(document.querySelectorAll("button")).find(b => !b.disabled && /恢复当前角色推荐/.test((b.textContent || "").trim()));
+            if (resetBtn) resetBtn.click();
+            // 2) 尝试切到目标战术倾向（支持 button / label / select）
+            const tacBtn = Array.from(document.querySelectorAll("button, label")).find(el => !el.disabled && new RegExp("^" + wantTac + "$").test((el.textContent || "").trim()));
+            if (tacBtn) tacBtn.click();
+            const sels = Array.from(document.querySelectorAll("select"));
+            for (const sel of sels) {
+              const opt = Array.from(sel.options).find(o => (o.textContent || "").includes(wantTac));
+              if (opt && sel.value !== opt.value) {
+                sel.value = opt.value;
+                sel.dispatchEvent(new Event("change", { bubbles: true }));
+              }
+            }
+          }, h.tactic);
+          await page.waitForTimeout(300);
+          const saved = await page.evaluate(() => {
+            const sb = Array.from(document.querySelectorAll("button")).find(b => !b.disabled && /保存战术/.test((b.textContent || "").trim()));
+            if (sb) { sb.click(); return true; }
+            return false;
+          });
+          if (saved) appliedCnt++;
+          await page.waitForTimeout(400);
+        }
+        if (appliedCnt > 0) {
+          ctx.cfg.s1TacticsApplied = true;
+          ctx.saveConfig();
+          log(`🧠 [最优电路战术] 已为全队 ${appliedCnt} 人自动配好最优战术（胧/磐玥：贴身压制 · 祈禾/曜翎：守护协作）！`);
+        }
+      }
+    }
+
     await closeWorkspaceModals(page);
     return true;
   } catch (e) {
@@ -1603,7 +1663,7 @@ async function stepFSM(ctx) {
         return;
       }
 
-      if (cfg.autoParty4 && (!runtime.partyCheckedOnce || !cfg.s1LineupLongApplied) && !s.mapOpen) {
+      if (cfg.autoParty4 && (!runtime.partyCheckedOnce || !cfg.s1LineupLongApplied || !cfg.s1TacticsApplied) && !s.mapOpen) {
         runtime.fsm = "PREFLIGHT";
         runtime.status = "👥 自动编队（磐玥+胧+祈禾+曜翎）与电路自动控制…";
         runtime.partyCheckedOnce = true;
