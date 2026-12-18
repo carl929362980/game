@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.16.1";
+const VER = "2.17.0";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -1731,6 +1731,10 @@ async function executeCraftArbDOM(ctx, recipeName, qty) {
       return false;
     }
     await page.waitForTimeout(350);
+    if (!runtime._forgePotionDetailShot) {
+      runtime._forgePotionDetailShot = true;
+      await captureDebug(ctx, "forge_potion_detail");
+    }
 
     // 3) 填入合成数量（点 + 按钮或直接设输入框；严格确保「使用绑定库存」未勾选！）
     await page.evaluate((wantQty) => {
@@ -1776,21 +1780,21 @@ async function executeCraftArbDOM(ctx, recipeName, qty) {
       await closeWorkspaceModals(page);
       return false;
     }
-    await page.waitForTimeout(600);
-    // 若有二次确认框则点确认（若提示使用绑定材料则取消！）
-    await page.evaluate(() => {
+    await page.waitForTimeout(700);
+    // v2.17.0: 已经显式取消勾选「使用绑定库存」，直接点击合成确认框的确认按钮（不再因背景存在「使用绑定库存」标签文字而误点取消！）
+    const craftResult = await page.evaluate(() => {
       const btns = Array.from(document.querySelectorAll("button")).filter(b => !b.disabled && !b.hidden && b.getBoundingClientRect().width > 0);
       const confirmBtn = btns.find(b => /^(确认制作|确认合成|确认操作|确认|确定)$/.test((b.textContent || "").trim()));
-      const cancelBtn = btns.find(b => /^取消$/.test((b.textContent || "").trim()));
-      if (confirmBtn && cancelBtn) {
-        const dlg = confirmBtn.closest('[role="dialog"], .modal, section, div');
-        if (dlg && /绑定/.test(dlg.textContent || "")) cancelBtn.click();
-        else confirmBtn.click();
+      if (confirmBtn) {
+        confirmBtn.click();
+        return "confirmed";
       }
+      const toast = (document.querySelector("#toast, .toast, [role='status']")?.textContent || "").trim();
+      return toast || "direct_ok";
     });
-    await page.waitForTimeout(900);
+    await page.waitForTimeout(1000);
     await closeWorkspaceModals(page);
-    return true;
+    return craftResult !== "bound_cancel";
   } catch (e) {
     log("⚠ 工坊自动合成异常：" + String(e.message || e), "WARN");
     await closeWorkspaceModals(page);
@@ -2460,18 +2464,26 @@ async function pollMarketData(ctx) {
           }
         }
 
-        // 策略 0-C（S1 工坊套利全自动实盘）：利用库存原料在工坊合成暴利药水（净利 ≥+35%），合成完立刻去市场卖出落袋（单批最多 5 瓶防砸穿浅池！）
+        // 策略 0-C（v2.17.0 S1 工坊套利全自动印钞机）：
+        // 1) 暴利药水(净利≥+35%)优先用库存原料合成并立刻卖出（净利≥+100%时冷却缩至 45s 狂印！）；
+        // 2) 若库存原料不够且净利≥+60%、市场上对应原料有卖单/流动性且单批补货≤500铜，自动采购原料→下轮立刻合成卖！
         if (runtime._craftVer !== VER) { runtime._craftVer = VER; runtime._lastCraftArbAt = 0; if (runtime._arbCooldowns) { delete runtime._arbCooldowns["craft:potion-health"]; delete runtime._arbCooldowns["craft:potion-energy"]; } }
-        if (!didArb && !isPreLaunch && now - (runtime._lastCraftArbAt || 0) > 150000) {
+        const craftCd = arbList.some(a => a.kind === "CRAFT" && a.spreadPct >= 100) ? 45000 : 120000;
+        if (!didArb && !isPreLaunch && now - (runtime._lastCraftArbAt || 0) > craftCd) {
           const craftCand = arbList.find(a => a.kind === "CRAFT" && a.spreadPct >= 35 && now - (runtime._arbCooldowns["craft:" + a.id] || 0) > 600000);
           if (craftCand) {
             const rec = CRAFT_RECIPES.find(r => r.outId === craftCand.id);
             if (rec) {
               let maxMake = 5;
+              let missingMat = null;
               for (const m of rec.mats) {
                 const heldM = invList.find(x => x.id === m.id);
                 const avail = heldM ? heldM.qty : 0;
-                maxMake = Math.min(maxMake, Math.floor(avail / m.qty));
+                const canByThis = Math.floor(avail / m.qty);
+                if (canByThis < maxMake) {
+                  maxMake = canByThis;
+                  if (canByThis === 0 && !missingMat) missingMat = { id: m.id, need: m.qty * 5 };
+                }
               }
               if (maxMake >= 1 && curCop >= rec.fee * maxMake + 100) {
                 runtime._lastArbAt = now;
@@ -2479,7 +2491,7 @@ async function pollMarketData(ctx) {
                 log(`⚗ [工坊套利实盘] 发现暴利 ${rec.outName}（+${craftCand.spreadPct}%，现价 ${craftCand.sellPrice} 铜），用库存原料自动合成 ×${maxMake}！`);
                 const crafted = await executeCraftArbDOM(ctx, rec.outName, maxMake);
                 if (crafted) {
-                  await page.waitForTimeout(800);
+                  await page.waitForTimeout(900);
                   const sold = await executeResourceTradeDOM(ctx, rec.outId, rec.outName, "sell", maxMake);
                   if (sold) {
                     runtime.marketData.tradeCount++;
@@ -2494,9 +2506,24 @@ async function pollMarketData(ctx) {
                   }
                 } else {
                   runtime._arbCooldowns["craft:" + rec.outId] = now;
-                  log(`⚠ [工坊套利] 合成 ${rec.outName} 未确认，已抓拍 logs/debug/ 供核对（冷却 10 分钟）`, "WARN");
+                  log(`⚠ [工坊套利] 合成 ${rec.outName} 未确认，冷却 10 分钟`, "WARN");
                 }
                 didArb = true;
+              } else if (missingMat && craftCand.spreadPct >= 60) {
+                const mp = byId[missingMat.id];
+                if (mp && (mp.hasLiquidity || mp.bestAsk > 0)) {
+                  const buyP = mp.bestAsk > 0 ? Math.min(mp.price || Infinity, mp.bestAsk) : mp.price;
+                  const cost = buyP * missingMat.need * 1.15;
+                  if (buyP > 0 && cost <= 500 && curCop >= cost + 500) {
+                    runtime._lastArbAt = now;
+                    runtime._lastCraftArbAt = now;
+                    log(`🛒 [工坊自动进货] 为暴利 ${rec.outName} (+${craftCand.spreadPct}%) 采购缺口原料 ${mp.name} ×${missingMat.need}（单价 ${Math.round(buyP)} 铜）…`);
+                    const bought = await executeResourceTradeDOM(ctx, mp.id, mp.name, "buy", missingMat.need);
+                    if (bought) log(`✅ [工坊进货成功] ${mp.name} ×${missingMat.need} 已入库，下轮立刻合成卖出！`);
+                    else runtime._arbCooldowns["craft:" + rec.outId] = now;
+                    didArb = true;
+                  }
+                }
               }
             }
           }
