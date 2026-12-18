@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.20.0";
+const VER = "2.21.0";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -2555,16 +2555,16 @@ async function pollMarketData(ctx) {
           const highPotPool = byId["potion-energy-40"];
           const highPotActive = !!(highPotPool && highPotPool.hasLiquidity && highPotPool.price >= 50);
           const pastBasicWindow = (now - S1_LAUNCH_MS) > 72 * 3600 * 1000;
-          // v2.15.4 周转现金铁律：波段潜伏永远保留 ≥3,000 铜活钱给错价秒拍/插针抄底，绝不把周转铜钱买空！
+          // v2.21.0 止血升级：停买已泛滥/阴跌的小料（凝辉砂/赤脉矿/硫火砂/赤硫精设为 maxBuy:0 只卖不买，止盈线降至 1.35x 尽快回笼现金），只留真正刚需主升浪标的！
           const WAVE_TARGETS = [
-            { id: "circuit-energy", name: "电路能量", maxBuy: 180, maxBudget: 7500, batchMax: 12, tpMult: 1.9, keepMin: 4, reserveCop: 3000 },
-            { id: "mat-ch1-ferry-heart", name: "渡灯心", maxBuy: 35, maxBudget: 600, batchMax: 10, tpMult: 1.65, keepMin: 0, reserveCop: 3000 },
-            { id: "mat-ch2-ember-ore", name: "赤脉矿", maxBuy: 15, maxBudget: 600, batchMax: 25, tpMult: 1.8, keepMin: 0, reserveCop: 3000 },
-            { id: "alk-common-2", name: "硫火砂", maxBuy: 15, maxBudget: 600, batchMax: 25, tpMult: 1.8, keepMin: 0, reserveCop: 3000 },
-            { id: "alk-essence-2", name: "赤硫精", maxBuy: 25, maxBudget: 600, batchMax: 15, tpMult: 1.8, keepMin: 0, reserveCop: 3000 },
-            { id: "awakening-dust", name: "凝辉砂", maxBuy: 35, maxBudget: 800, batchMax: 15, tpMult: 1.8, keepMin: 0, reserveCop: 3000 },
-            { id: "potion-energy", name: "蓝瓶·基础", maxBuy: (highPotActive || pastBasicWindow) ? 0 : 40, maxBudget: 600, batchMax: 10, tpMult: (highPotActive || pastBasicWindow) ? 1.15 : 1.8, keepMin: 2, reserveCop: 3000 },
-            { id: "potion-energy-40", name: "蓝瓶·高阶", maxBuy: highPotActive ? 160 : 0, maxBudget: 1200, batchMax: 8, tpMult: 1.8, keepMin: 2, reserveCop: 3000 },
+            { id: "circuit-energy", name: "电路能量", maxBuy: 165, maxBudget: 7500, batchMax: 8, tpMult: 1.65, keepMin: 6, reserveCop: 3500 },
+            { id: "mat-ch1-ferry-heart", name: "渡灯心", maxBuy: 0, maxBudget: 600, batchMax: 10, tpMult: 1.35, keepMin: 0, reserveCop: 3500 },
+            { id: "mat-ch2-ember-ore", name: "赤脉矿", maxBuy: 0, maxBudget: 600, batchMax: 25, tpMult: 1.35, keepMin: 0, reserveCop: 3500 },
+            { id: "alk-common-2", name: "硫火砂", maxBuy: 0, maxBudget: 600, batchMax: 25, tpMult: 1.35, keepMin: 0, reserveCop: 3500 },
+            { id: "alk-essence-2", name: "赤硫精", maxBuy: 0, maxBudget: 600, batchMax: 15, tpMult: 1.35, keepMin: 0, reserveCop: 3500 },
+            { id: "awakening-dust", name: "凝辉砂", maxBuy: 0, maxBudget: 800, batchMax: 25, tpMult: 1.35, keepMin: 10, reserveCop: 3500 },
+            { id: "potion-energy", name: "蓝瓶·基础", maxBuy: (highPotActive || pastBasicWindow) ? 0 : 40, maxBudget: 600, batchMax: 10, tpMult: (highPotActive || pastBasicWindow) ? 1.15 : 1.55, keepMin: 2, reserveCop: 3500 },
+            { id: "potion-energy-40", name: "蓝瓶·高阶", maxBuy: highPotActive ? 160 : 0, maxBudget: 1200, batchMax: 8, tpMult: 1.55, keepMin: 2, reserveCop: 3500 },
           ];
           if (now - (runtime._lastWaveTradeAt || 0) > 100000) {
             // 先扫描所有波段仓是否到达翻倍/高倍止盈线
@@ -2645,14 +2645,49 @@ async function pollMarketData(ctx) {
           }
         }
 
-        // 策略 0-B（S1 利润自动滚回金币锁利）：当可用铜钱滚超 18,000 铜，留足 12,000 铜继续滚雪球，超出利润自动换回「金币」防铜钱通胀吞噬！
-        if (!didArb && !isPreLaunch && goldPrice > 0 && curCop >= 18000 && now - (runtime._lastGoldLockAt || 0) > 300000) {
-          const excess = curCop - 12000;
+        // 策略 0-A2（v2.21.0 暴涨持仓自动高抛变现 SELL_HOLD）：
+        // 之前 SELL_HOLD 只上雷达榜不自动卖，导致 潮贝胶(+173% · 2365铜) 等暴涨副本掉落烂在包里！
+        // 现在自动识别非核心暴涨材料（24h涨幅 ≥ +80%、单价 ≥ 10铜、保留至少10个自用后可卖市值 ≥ 200铜），分批高抛 50% 落袋换铜→锁金！
+        if (!didArb && !isPreLaunch && now - (runtime._lastSellHoldAt || 0) > 90000) {
+          const PROTECTED_IDS = new Set(["gold", "circuit-energy", "potion-health", "potion-energy", "potion-health-40", "potion-energy-40"]);
+          const sellHoldCand = arbList.find(a => {
+            if (a.kind !== "SELL_HOLD" || PROTECTED_IDS.has(a.id)) return false;
+            if (a.spreadPct < 80 || a.sellPrice < 10) return false;
+            if (now - (runtime._arbCooldowns["sh:" + a.id] || 0) < 600000) return false;
+            const held = invList.find(x => x.id === a.id);
+            const surplus = held ? (held.qty - 10) : 0;
+            return surplus >= 2 && (surplus * a.sellPrice) >= 200;
+          });
+          if (sellHoldCand) {
+            const held = invList.find(x => x.id === sellHoldCand.id);
+            const surplus = Math.max(0, (held ? held.qty : 0) - 10);
+            const sellQty = Math.min(20, Math.max(1, Math.ceil(surplus * 0.5)));
+            runtime._lastArbAt = now;
+            runtime._lastSellHoldAt = now;
+            log(`💰 [暴涨高抛变现] ${sellHoldCand.name} 24h暴涨 +${sellHoldCand.spreadPct}%（现价 ${Math.round(sellHoldCand.sellPrice)} 铜，库存 ${held.qty}），自动高抛多余 ×${sellQty} 落袋换钱！`);
+            const ok = await executeResourceTradeDOM(ctx, sellHoldCand.id, sellHoldCand.name, "sell", sellQty);
+            if (ok) {
+              runtime.marketData.tradeCount++;
+              const gross = Math.round(sellHoldCand.sellPrice * sellQty * 0.90);
+              ledger.sellCopper += gross;
+              ledger.arbProfit += gross;
+              log(`✅ [暴涨高抛成功] ${sellHoldCand.name} ×${sellQty} 已高价变现约 +${gross} 铜！`);
+            } else {
+              runtime._arbCooldowns["sh:" + sellHoldCand.id] = now;
+            }
+            didArb = true;
+          }
+        }
+
+        // 策略 0-B（v2.21.0 S1 利润加速锁金防通胀）：金币已涨至 ~95K (+114%)，门槛从 18K 降至 8,000 铜！
+        // 只要可用铜钱 ≥ 8,000 铜，留足 5,000 铜周转，超出利润立刻自动换回「金币」(≥0.03金) 锁定真实金本位收益！
+        if (!didArb && !isPreLaunch && goldPrice > 0 && curCop >= 8000 && now - (runtime._lastGoldLockAt || 0) > 240000) {
+          const excess = curCop - 5000;
           const buyGoldAmt = Math.min(0.15, Math.floor((excess / (goldPrice * 1.15)) * 100) / 100);
           if (buyGoldAmt >= 0.02) {
             runtime._lastArbAt = now;
             runtime._lastGoldLockAt = now;
-            log(`🏆 [S1利润锁金] 可用铜钱达 ${Math.round(curCop)} 铜（>18K），保留 12K 本金，自动把超出利润买入「金币」×${buyGoldAmt}（单价 ${Math.round(goldPrice)} 铜）防通胀！`);
+            log(`🏆 [S1利润锁金] 可用铜钱达 ${Math.round(curCop)} 铜（≥8K），保留 5K 经商本金，自动把超出利润买入「金币」×${buyGoldAmt}（单价 ${Math.round(goldPrice)} 铜）防通胀！`);
             const ok = await executeResourceTradeDOM(ctx, "gold", "金币", "buy", buyGoldAmt);
             if (ok) {
               runtime.marketData.tradeCount++;
