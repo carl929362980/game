@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.18.1";
+const VER = "2.18.2";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -232,8 +232,9 @@ async function autoSetupPartyAndCircuit(ctx) {
       document.querySelectorAll('aside.ws-roster button[data-ws-hero][data-member-role]:not([data-member-role="none"])').length
     );
 
-    if (deployedCount < 4) {
-      log(`👥 当前上阵仅 ${deployedCount}/4 人，自动编满 S1 版本真神 3 保 1 阵容（磐玥主控+胧主C+祈禾+曜翎）…`);
+    const wantSwapLineup = !ctx.cfg.s1LineupLongApplied;
+    if (deployedCount < 4 || wantSwapLineup) {
+      log(`👥 自动编满 S1 版本真神 3 保 1 阵容（磐玥主控+胧主C+祈禾+曜翎）…`);
       const editOk = await page.evaluate(() => {
         const b = document.querySelector('button[data-ws-party="edit"]');
         if (b && !b.disabled) { b.click(); return true; }
@@ -247,6 +248,20 @@ async function autoSetupPartyAndCircuit(ctx) {
           { id: "7", role: "companion" }, // 祈禾（治疗回能辅助）
           { id: "4", role: "companion" }, // 曜翎（辅助+治疗）
         ];
+        const keepIds = plan.map(x => x.id);
+        // 先把不在目标阵容里的旧队友下阵，腾出 4 人位置
+        await page.evaluate((keep) => {
+          const cards = Array.from(document.querySelectorAll('#party-grid article.hero-card[data-hero]'));
+          for (const c of cards) {
+            const hid = c.getAttribute("data-hero") || "";
+            const sel = c.getAttribute("data-selected") || "none";
+            if (!keep.includes(hid) && sel !== "none") {
+              const rm = c.querySelector(".hero-card-actions button.hero-remove, .hero-card-actions button[data-action='remove'], .hero-card-actions button.hero-companion, .hero-card-actions button");
+              if (rm && !rm.disabled && /下阵|移除|取消|已上阵|队友/.test((rm.textContent || "").trim())) rm.click();
+            }
+          }
+        }, keepIds);
+        await page.waitForTimeout(350);
         for (const p of plan) {
           await page.evaluate((item) => {
             const rb = document.querySelector(`aside.ws-roster button[data-ws-hero="${item.id}"]`);
@@ -272,7 +287,10 @@ async function autoSetupPartyAndCircuit(ctx) {
           if (save && !save.disabled) save.click();
         });
         await page.waitForTimeout(600);
-        log("✅ 已保存 4 人满编阵容（独立满经验 + 稳抗伤）");
+        ctx.cfg.s1LineupLongApplied = true;
+        ctx.saveConfig();
+        ctx.runtime.wantManualPrepare = true;
+        log("✅ 已自动换阵并保存「磐玥主控 + 胧 + 祈禾 + 曜翎」（马上自动全队整备配装加点！）");
       }
     }
 
@@ -1321,9 +1339,9 @@ async function stepFSM(ctx) {
         return;
       }
 
-      if (cfg.autoParty4 && !runtime.partyCheckedOnce && !s.mapOpen) {
+      if (cfg.autoParty4 && (!runtime.partyCheckedOnce || !cfg.s1LineupLongApplied) && !s.mapOpen) {
         runtime.fsm = "PREFLIGHT";
-        runtime.status = "👥 检查 4 人满编与电路自动控制…";
+        runtime.status = "👥 自动编队（磐玥+胧+祈禾+曜翎）与电路自动控制…";
         runtime.partyCheckedOnce = true;
         await autoSetupPartyAndCircuit(ctx);
         return;
