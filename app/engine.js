@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.29.0";
+const VER = "2.30.0";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -2557,6 +2557,34 @@ async function pollMarketData(ctx) {
         }
       }
 
+      // ③-B v2.30.0 整备包全自动工坊印钞扫描（Ch.1~Ch.10 任意章节整备包一旦开池或有高价买单 ≥100 铜，立刻入榜并触发工坊合成→秒卖池子！）
+      const KIT_DEFS = [
+        { id: "expedition-kit-ch1", name: "雾川整备包", minSell: 90 },
+        { id: "expedition-kit-ch2", name: "熔岩城整备包", minSell: 130 },
+        { id: "expedition-kit-ch3", name: "冰霜城整备包", minSell: 180 },
+        { id: "expedition-kit-ch4", name: "风之城整备包", minSell: 220 },
+        { id: "expedition-kit-ch5", name: "胧月城整备包", minSell: 260 },
+        { id: "expedition-kit-ch6", name: "观星台地整备包", minSell: 300 },
+      ];
+      for (const kd of KIT_DEFS) {
+        const kp = byId[kd.id];
+        if (!kp) continue;
+        const sellP = Math.max(kp.hasLiquidity ? kp.price : 0, kp.bestBid || 0);
+        if (sellP >= kd.minSell) {
+          const estCost = Math.round(kd.minSell * 0.45);
+          const pct = Math.round(((sellP * 0.90 - estCost) / estCost) * 100);
+          arbList.push({
+            kind: "CRAFT_KIT",
+            id: kd.id,
+            name: kd.name,
+            buyPrice: estCost,
+            sellPrice: Math.round(sellP),
+            spreadPct: Math.max(50, pct),
+            note: `整备包暴利开池！卖价 ${Math.round(sellP)} 铜（预估净利 +${Math.max(50, pct)}%），自动工坊合成→秒卖！`,
+          });
+        }
+      }
+
       // ④ 自由市场「均价偏离 ≥38%」错价捡漏扫描（宝石 + 皮肤 + 装备[含遗珍/刷宝戒] + 图纸，每 12 秒高频扫一次）
       if (now - (runtime._lastDevScanAt || 0) > 12000) {
         runtime._lastDevScanAt = now;
@@ -3049,6 +3077,41 @@ async function pollMarketData(ctx) {
               saveConfig();
               triggerBeep("经商利润已自动锁回金币");
               log(`✅ [S1利润锁金成功] 已把利润换回「金币」×${buyGoldAmt}（累计锁金 ${cfg.s1LockedGold} 金）！`);
+            }
+            didArb = true;
+          }
+        }
+
+        // 策略 0-C2（v2.30.0 整备包工坊印钞机）：一旦某章整备包开池/有高价买单（卖价 ≥ 目标门槛），回镇自动工坊合成 ×5 → 秒卖池子落袋！
+        if (!didArb && !isPreLaunch && canTownTrade && now - (runtime._lastCraftArbAt || 0) > 15000) {
+          const kitCand = arbList.find(a => a.kind === "CRAFT_KIT" && now - (runtime._arbCooldowns["kitcraft:" + a.id] || 0) > 60000);
+          if (kitCand) {
+            runtime._lastArbAt = now;
+            runtime._lastCraftArbAt = now;
+            const makeN = 5;
+            log(`🎒 [整备包印钞] 发现「${kitCand.name}」开池高价（${kitCand.sellPrice} 铜），自动工坊合成 ×${makeN} → 秒卖池子！`);
+            let craftedQty = makeN;
+            let crafted = await executeCraftArbDOM(ctx, kitCand.name, makeN);
+            if (!crafted) {
+              craftedQty = 2;
+              crafted = await executeCraftArbDOM(ctx, kitCand.name, 2);
+            }
+            if (crafted) {
+              await page.waitForTimeout(800);
+              const sold = await executeResourceTradeDOM(ctx, kitCand.id, kitCand.name, "sell", craftedQty);
+              if (sold) {
+                runtime.marketData.tradeCount++;
+                const gross = Math.round(kitCand.sellPrice * craftedQty * 0.90);
+                ledger.sellCopper += gross;
+                ledger.arbProfit += Math.round(gross * 0.55);
+                triggerBeep("整备包套利落袋");
+                log(`✅ [整备包印钞落袋] 合成并卖出「${kitCand.name}」×${craftedQty}，到账约 +${gross} 铜！`);
+              } else {
+                log(`⚠ [整备包印钞] 已合成「${kitCand.name}」×${craftedQty}，卖出未确认（留作自用或下轮卖出）`, "WARN");
+              }
+            } else {
+              runtime._arbCooldowns["kitcraft:" + kitCand.id] = now;
+              log(`⚠ [整备包印钞] 「${kitCand.name}」暂无法合成（可能缺材料），冷却 1 分钟`, "WARN");
             }
             didArb = true;
           }
