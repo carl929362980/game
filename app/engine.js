@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.19.2";
+const VER = "2.19.3";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -698,14 +698,15 @@ async function autoBuyAndUseFatigueCard(ctx) {
       await page.waitForTimeout(1300);
 
       for (let t = 0; t < 3; t++) {
-        const isShopActive = await page.evaluate(() => {
-          const st = document.querySelector('button[data-main="shop"]')
-            || Array.from(document.querySelectorAll("button")).find(b => !b.disabled && /^商城$/.test((b.textContent || "").trim()));
-          if (!st) return false;
-          if (!st.classList.contains("active")) st.click();
-          return st.classList.contains("active");
-        });
+        try {
+          const loc = page.locator('[role="dialog"][aria-label="交易"] button[data-main="shop"]:visible').first();
+          if (await loc.count()) await loc.click({ timeout: 3000 });
+        } catch (e) { }
         await page.waitForTimeout(1200);
+        const isShopActive = await page.evaluate(() => {
+          const st = document.querySelector('[role="dialog"][aria-label="交易"] button[data-main="shop"]');
+          return !!(st && st.classList.contains("active"));
+        });
         if (isShopActive) break;
       }
 
