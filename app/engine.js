@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.16.0";
+const VER = "2.16.1";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -1690,56 +1690,70 @@ async function executeCraftArbDOM(ctx, recipeName, qty) {
     if (!opened) return false;
     await page.waitForTimeout(850);
 
-    // 2) 在工坊各分类页签 [data-forge-tab] 里寻找目标配方（血瓶·基础 / 蓝瓶·基础 等）
-    const findAndClickRecipe = async () => {
-      return await page.evaluate((target) => {
-        const btns = Array.from(document.querySelectorAll("button, li, .recipe-item, .forge-item")).filter(el => {
-          if (el.disabled || el.hidden) return false;
-          const st = window.getComputedStyle(el);
-          if (st.display === "none" || st.visibility === "hidden") return false;
-          const r = el.getBoundingClientRect();
-          return r.width > 0 && r.height > 0 && (el.textContent || "").includes(target);
-        });
-        // 优先选更具体的子按钮/卡片
-        const hit = btns.find(el => (el.textContent || "").trim().length < 60) || btns[0];
-        if (hit) { hit.click(); return true; }
-        return false;
-      }, recipeName);
-    };
+    // 2) v2.16.1: 点「药剂」页签 → 在「搜索物品」框输入配方名 → 点第一个筛选出来的图标格子 → 校验右侧标题匹配！
+    await page.evaluate(() => {
+      const tab = Array.from(document.querySelectorAll("button")).find(b => !b.disabled && /^药剂$/.test((b.textContent || "").trim()));
+      if (tab) tab.click();
+    });
+    await page.waitForTimeout(550);
 
-    let foundRecipe = await findAndClickRecipe();
-    if (!foundRecipe) {
-      const tabCount = await page.evaluate(() => document.querySelectorAll("[data-forge-tab]").length);
-      for (let i = 0; i < Math.min(8, tabCount); i++) {
-        await page.evaluate((idx) => {
-          const tabs = document.querySelectorAll("[data-forge-tab]");
-          if (tabs[idx] && !tabs[idx].disabled) tabs[idx].click();
-        }, i);
-        await page.waitForTimeout(450);
-        foundRecipe = await findAndClickRecipe();
-        if (foundRecipe) break;
+    const pickedRecipe = await page.evaluate(async (target) => {
+      const searchInp = Array.from(document.querySelectorAll('input[placeholder*="搜索"], input[type="search"], input[type="text"]')).find(el => {
+        const r = el.getBoundingClientRect();
+        return !el.disabled && !el.hidden && r.width > 40 && r.height > 0;
+      });
+      if (searchInp) {
+        const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")?.set;
+        if (setter) setter.call(searchInp, target);
+        else searchInp.value = target;
+        searchInp.dispatchEvent(new Event("input", { bubbles: true }));
+        searchInp.dispatchEvent(new Event("change", { bubbles: true }));
+        await new Promise(r => setTimeout(r, 350));
       }
-    }
-    if (!foundRecipe) {
+      // 优先按 title / aria-label 匹配，否则点筛选出的第一个格子
+      const tiles = Array.from(document.querySelectorAll("button.bag-item, button.ws-rarity-item, .forge-grid button, button[data-recipe], button[data-item]")).filter(el => {
+        const r = el.getBoundingClientRect();
+        return !el.disabled && !el.hidden && r.width >= 30 && r.height >= 30;
+      });
+      const exact = tiles.find(t => ((t.getAttribute("title") || "") + (t.getAttribute("aria-label") || "") + (t.textContent || "")).includes(target));
+      const pick = exact || tiles[0];
+      if (!pick) return false;
+      pick.click();
+      await new Promise(r => setTimeout(r, 350));
+      // 校验右侧详情标题确实包含目标名（绝不合错东西！）
+      const h3s = Array.from(document.querySelectorAll("h3, h2, .workshop-item-name"));
+      return h3s.some(h => (h.textContent || "").includes(target));
+    }, recipeName);
+
+    if (!pickedRecipe) {
       await captureDebug(ctx, "forge_craft_miss");
       await closeWorkspaceModals(page);
       return false;
     }
-    await page.waitForTimeout(500);
+    await page.waitForTimeout(350);
 
-    // 3) 填入合成数量（绝不勾选「使用绑定库存」，保证成品 100% 可交易！）
+    // 3) 填入合成数量（点 + 按钮或直接设输入框；严格确保「使用绑定库存」未勾选！）
     await page.evaluate((wantQty) => {
-      const inps = Array.from(document.querySelectorAll('input[type="number"], input[name*="qty"], input[name*="count"]')).filter(el => {
+      // 确保「使用绑定库存」未勾选
+      const cbs = Array.from(document.querySelectorAll('input[type="checkbox"]'));
+      for (const cb of cbs) {
+        const lbl = (cb.closest("label")?.textContent || cb.parentElement?.textContent || "");
+        if (/绑定/.test(lbl) && cb.checked) cb.click();
+      }
+      const plusBtn = Array.from(document.querySelectorAll("button")).find(b => !b.disabled && /^\+$/.test((b.textContent || "").trim()) && b.getBoundingClientRect().width > 0);
+      const inps = Array.from(document.querySelectorAll('input[type="number"], input')).filter(el => {
+        if (el.disabled || el.hidden || el.type === "checkbox" || el.type === "range" || /搜索/.test(el.placeholder || "")) return false;
         const r = el.getBoundingClientRect();
-        return !el.disabled && !el.hidden && r.width > 0 && r.height > 0;
+        return r.width > 0 && r.width < 140 && r.height > 0 && /^\d+$/.test((el.value || "").trim());
       });
-      const inp = inps[0];
-      if (inp) {
+      if (plusBtn && wantQty > 1) {
+        for (let i = 1; i < wantQty; i++) plusBtn.click();
+      } else if (inps[0]) {
         const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")?.set;
-        if (setter) setter.call(inp, String(wantQty));
-        else inp.value = String(wantQty);
-        inp.dispatchEvent(new Event("input", { bubbles: true }));
-        inp.dispatchEvent(new Event("change", { bubbles: true }));
+        if (setter) setter.call(inps[0], String(wantQty));
+        else inps[0].value = String(wantQty);
+        inps[0].dispatchEvent(new Event("input", { bubbles: true }));
+        inps[0].dispatchEvent(new Event("change", { bubbles: true }));
       }
     }, qty);
     await page.waitForTimeout(350);
@@ -2447,6 +2461,7 @@ async function pollMarketData(ctx) {
         }
 
         // 策略 0-C（S1 工坊套利全自动实盘）：利用库存原料在工坊合成暴利药水（净利 ≥+35%），合成完立刻去市场卖出落袋（单批最多 5 瓶防砸穿浅池！）
+        if (runtime._craftVer !== VER) { runtime._craftVer = VER; runtime._lastCraftArbAt = 0; if (runtime._arbCooldowns) { delete runtime._arbCooldowns["craft:potion-health"]; delete runtime._arbCooldowns["craft:potion-energy"]; } }
         if (!didArb && !isPreLaunch && now - (runtime._lastCraftArbAt || 0) > 150000) {
           const craftCand = arbList.find(a => a.kind === "CRAFT" && a.spreadPct >= 35 && now - (runtime._arbCooldowns["craft:" + a.id] || 0) > 600000);
           if (craftCand) {
