@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.18.0";
+const VER = "2.18.1";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -233,7 +233,7 @@ async function autoSetupPartyAndCircuit(ctx) {
     );
 
     if (deployedCount < 4) {
-      log(`👥 当前上阵仅 ${deployedCount}/4 人，自动编满最优开荒 4 人队（磐玥主控+烬+祈禾+铃铆）…`);
+      log(`👥 当前上阵仅 ${deployedCount}/4 人，自动编满 S1 版本真神 3 保 1 阵容（磐玥主控+胧主C+祈禾+曜翎）…`);
       const editOk = await page.evaluate(() => {
         const b = document.querySelector('button[data-ws-party="edit"]');
         if (b && !b.disabled) { b.click(); return true; }
@@ -242,10 +242,10 @@ async function autoSetupPartyAndCircuit(ctx) {
       if (editOk) {
         await page.waitForTimeout(500);
         const plan = [
-          { id: "5", role: "lead" },
-          { id: "0", role: "companion" },
-          { id: "7", role: "companion" },
-          { id: "6", role: "companion" },
+          { id: "5", role: "lead" },      // 磐玥（主控前排坦+盾奶）
+          { id: "3", role: "companion" }, // 胧（版本单核94%伤害主C）
+          { id: "7", role: "companion" }, // 祈禾（治疗回能辅助）
+          { id: "4", role: "companion" }, // 曜翎（辅助+治疗）
         ];
         for (const p of plan) {
           await page.evaluate((item) => {
