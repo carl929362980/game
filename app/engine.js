@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.49.1";
+const VER = "2.51.0";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -691,22 +691,31 @@ async function autoPrepareAndSalvage(ctx) {
         });
 
         for (const hid of orderedHeroIds) {
-          // v2.49.0 严格校验角色真正切换成功（装备页先点「人物」+ #bag-roster 切人并校验 data-folio-hero），确保 4 人全部点到「一键配装」！
+          // v2.50.0 100% 可靠切人：先点「人物」确保 #character-panel 可见 → 点左侧 aside.ws-roster → 若 data-folio-hero 仍未变再补点 #bag-roster，确保 4 人全部正确点到「一键配装」！
           for (let sw = 0; sw < 4; sw++) {
-            await page.evaluate(({ id, go }) => {
-              if (go === "gear") {
-                const pTab = Array.from(document.querySelectorAll(".ws-content button, .gear-panel button")).find(b => !b.disabled && /^人物$/.test((b.textContent || "").trim()));
+            if (t.go === "gear") {
+              await page.evaluate(() => {
+                const pTab = document.querySelector('button[data-gear-toggle="gear"]')
+                  || Array.from(document.querySelectorAll(".ws-content button, .gear-panel button")).find(b => !b.disabled && /^人物$/.test((b.textContent || "").trim()));
                 if (pTab) pTab.click();
-                const bb = document.querySelector(`#bag-roster button[data-bag-character="${id}"]`);
-                if (bb) bb.click();
-              } else {
-                const hb = document.querySelector(`aside.ws-roster button[data-ws-hero="${id}"]`);
-                if (hb) hb.click();
-              }
-            }, { id: hid, go: t.go });
+              });
+              await page.waitForTimeout(250);
+            }
+            await page.evaluate(({ id }) => {
+              const hb = document.querySelector(`aside.ws-roster button[data-ws-hero="${id}"]`);
+              if (hb) hb.click();
+            }, { id: hid });
             await page.waitForTimeout(380);
             if (t.go !== "gear") break;
-            const curFolio = await page.evaluate(() => document.querySelector("#character-panel")?.getAttribute("data-folio-hero") || "");
+            let curFolio = await page.evaluate(() => document.querySelector("#character-panel")?.getAttribute("data-folio-hero") || "");
+            if (curFolio !== String(hid)) {
+              await page.evaluate((id) => {
+                const bb = document.querySelector(`#bag-roster button[data-bag-character="${id}"]`);
+                if (bb) bb.click();
+              }, hid);
+              await page.waitForTimeout(380);
+              curFolio = await page.evaluate(() => document.querySelector("#character-panel")?.getAttribute("data-folio-hero") || "");
+            }
             if (curFolio === String(hid)) break;
           }
           const did = await page.evaluate((sel) => {
@@ -808,7 +817,7 @@ async function autoPrepareAndSalvage(ctx) {
       }
       log(`🛠 全队 ${heroIds.length} 人自动整备完成（元素:${counts.元素} · 配装:${counts.配装} · 技能:${counts.技能} · 天赋:${counts.天赋}）`);
 
-      // v2.48.2 逐部位直扫换装（彻底绕开游戏「一键配装」漏换 Bug）：直接驱动 #bag-hero-filter + #bag-part-filter + #bag-equip，把背包里所有更高等级/品质的适配装全部穿到 磐玥/烬/霜/祈禾 身上！
+      // v2.50.0 严控防误穿逐部位补缺/升阶（先由游戏自带「一键配装」配齐正确职业武器与防具，再仅针对「空槽」或「显著低级装」且通过 #bag-equip[data-target-slot] + 官方属性对比净增益校验的装备才替换！）
       try {
         await page.evaluate(() => {
           const gTab = document.querySelector('.ws-tabs button[data-ws-go="gear"]');
@@ -821,9 +830,9 @@ async function autoPrepareAndSalvage(ctx) {
           { id: "1", name: "霜" },
           { id: "7", name: "祈禾" },
         ];
+        // 武器交给游戏自带「一键配装」按职业武器类型严格匹配（不跨职业乱塞枪/重锤/法典），这里只补齐防具与饰品空槽/低级装！
         const PART_MAP = [
           { slot: "armor", partRe: /armor|chest|胸甲|战衣|护甲/i },
-          { slot: "weapon", partRe: /weapon|武器/i },
           { slot: "helmet", partRe: /helmet|head|头盔|冠/i },
           { slot: "legs", partRe: /legs|腿甲|护腿/i },
           { slot: "boots", partRe: /boots|shoes|鞋|靴/i },
@@ -835,22 +844,33 @@ async function autoPrepareAndSalvage(ctx) {
         const heroGearSummary = [];
         for (const h of upgradeHeroes) {
           let switchedOk = false;
-          for (let sw = 0; sw < 5; sw++) {
-            await page.evaluate((id) => {
-              const pTab = Array.from(document.querySelectorAll(".ws-content button, .gear-panel button")).find(b => !b.disabled && /^人物$/.test((b.textContent || "").trim()));
+          for (let sw = 0; sw < 4; sw++) {
+            await page.evaluate(() => {
+              const pTab = document.querySelector('button[data-gear-toggle="gear"]')
+                || Array.from(document.querySelectorAll(".ws-content button, .gear-panel button")).find(b => !b.disabled && /^人物$/.test((b.textContent || "").trim()));
               if (pTab) pTab.click();
-              const bb = document.querySelector(`#bag-roster button[data-bag-character="${id}"]`);
-              if (bb) bb.click();
+            });
+            await page.waitForTimeout(250);
+            await page.evaluate((id) => {
               const hb = document.querySelector(`aside.ws-roster button[data-ws-hero="${id}"]`);
-              if (hb && !bb) hb.click();
+              if (hb) hb.click();
             }, h.id);
-            await page.waitForTimeout(420);
-            const ready = await page.evaluate((id) => {
+            await page.waitForTimeout(380);
+            let ready = await page.evaluate((id) => {
               const cp = document.querySelector("#character-panel");
-              const curF = cp ? (cp.getAttribute("data-folio-hero") || "") : "";
-              const cnt = cp ? cp.querySelectorAll("button[data-bag-slot]").length : 0;
-              return curF === id && cnt >= 6;
+              return cp && (cp.getAttribute("data-folio-hero") || "") === id && cp.querySelectorAll("button[data-bag-slot]").length >= 6;
             }, h.id);
+            if (!ready) {
+              await page.evaluate((id) => {
+                const bb = document.querySelector(`#bag-roster button[data-bag-character="${id}"]`);
+                if (bb) bb.click();
+              }, h.id);
+              await page.waitForTimeout(380);
+              ready = await page.evaluate((id) => {
+                const cp = document.querySelector("#character-panel");
+                return cp && (cp.getAttribute("data-folio-hero") || "") === id && cp.querySelectorAll("button[data-bag-slot]").length >= 6;
+              }, h.id);
+            }
             if (ready) { switchedOk = true; break; }
           }
           if (!switchedOk) {
@@ -894,7 +914,6 @@ async function autoPrepareAndSalvage(ctx) {
               return true;
             }, { hid: h.id, reSrc: pm.partRe.source });
             if (!filterOk) continue;
-            // 等 #bag-items 真正切换完成（避免读到上一个部位残留的列表！）
             for (let w = 0; w < 4; w++) {
               await page.waitForTimeout(260);
               const curFirst = await page.evaluate(() => document.querySelector("#bag-items button")?.getAttribute("title") || "");
@@ -902,7 +921,6 @@ async function autoPrepareAndSalvage(ctx) {
             }
             await page.waitForTimeout(180);
 
-            // 按综合战力分降序遍历未穿戴候选（最多试前 4 件）
             const candIndices = await page.evaluate((curScore) => {
               const RAR_W = { common: 0, fine: 25, rare: 50, epic: 80, legendary: 120, mythic: 150, limited: 150 };
               const tiles = Array.from(document.querySelectorAll("#bag-items button"));
@@ -917,7 +935,7 @@ async function autoPrepareAndSalvage(ctx) {
                 if (lv <= 0) return;
                 const rar = (t.getAttribute("data-rarity") || "").toLowerCase();
                 const sc = lv * 10 + (RAR_W[rar] || 0);
-                if (sc >= curScore + (curScore >= 0 ? 15 : 1)) {
+                if (sc >= curScore + (curScore >= 0 ? 18 : 1)) {
                   scored.push({ idx, sc, lv, rar, head });
                 }
               });
@@ -937,19 +955,17 @@ async function autoPrepareAndSalvage(ctx) {
                 if (!eqBtn || eqBtn.disabled) return "";
                 const btnTxt = (eqBtn.textContent || "").trim();
                 if (/已装备/.test(btnTxt)) return "";
-                // 关键校验：必须核对 #bag-equip[data-target-slot] 与目标槽位一致，绝不跨部位错比错穿！
                 const targetSlot = (eqBtn.getAttribute("data-target-slot") || "").toLowerCase();
-                if (targetSlot && targetSlot !== expectSlot) return "";
+                if (!targetSlot || targetSlot !== expectSlot) return "";
                 const detTxt = (document.querySelector("#bag-detail")?.textContent || "");
                 if (/无法使用此武器|等级不足|不可穿戴/.test(detTxt)) return "";
-                // 二次核对当前目标槽位真实分数，确保绝不倒退！
                 const head = (tile.getAttribute("title") || "").split("\n")[0];
                 const lvM = head.match(/Lv\.?\s*(\d+)/i);
                 const lv = lvM ? parseInt(lvM[1], 10) : 0;
                 const rar = (tile.getAttribute("data-rarity") || "").toLowerCase();
                 const sc = lv * 10 + (RAR_W[rar] || 0);
-                const realCur = curMap[targetSlot || expectSlot];
-                if (realCur && realCur.occupied && sc < realCur.score + 15) return "";
+                const realCur = curMap[targetSlot];
+                if (realCur && realCur.occupied && sc < realCur.score + 18) return "";
                 eqBtn.click();
                 await new Promise(r => setTimeout(r, 300));
                 return head;
@@ -963,14 +979,15 @@ async function autoPrepareAndSalvage(ctx) {
               }
             }
           }
-          // 恢复部位筛选为「全部部位」并记录该角色当前武器/胸甲/头盔等级
+          // 恢复部位筛选并切回「人物」核查该角色全部关键槽位（含武器、副手、胸甲、头盔、腿甲、靴子、护手）
           await page.evaluate(() => {
             const pSel = document.querySelector("#bag-part-filter");
             if (pSel && pSel.value !== "all") { pSel.value = "all"; pSel.dispatchEvent(new Event("change", { bubbles: true })); }
-            const pTab = Array.from(document.querySelectorAll(".ws-content button, .gear-panel button")).find(b => !b.disabled && /^人物$/.test((b.textContent || "").trim()));
+            const pTab = document.querySelector('button[data-gear-toggle="gear"]')
+              || Array.from(document.querySelectorAll(".ws-content button, .gear-panel button")).find(b => !b.disabled && /^人物$/.test((b.textContent || "").trim()));
             if (pTab) pTab.click();
           });
-          await page.waitForTimeout(280);
+          await page.waitForTimeout(300);
           const sumTxt = await page.evaluate(() => {
             const getLv = (sk) => {
               const b = document.querySelector(`#character-panel button[data-bag-slot="${sk}"]`);
@@ -980,7 +997,7 @@ async function autoPrepareAndSalvage(ctx) {
               const rCn = { common: "白", fine: "绿", rare: "蓝", epic: "紫", legendary: "橙" }[r] || "";
               return m ? `${rCn}Lv.${m[1]}` : "空";
             };
-            return `武${getLv("weapon")}/甲${getLv("armor")}/头${getLv("helmet")}/腿${getLv("legs")}`;
+            return `武${getLv("weapon")}/副${getLv("offhand")}/甲${getLv("armor")}/头${getLv("helmet")}/腿${getLv("legs")}/靴${getLv("boots")}`;
           });
           heroGearSummary.push(`${h.name}(${sumTxt})`);
         }
@@ -1240,6 +1257,24 @@ async function autoPrepareAndSalvage(ctx) {
           });
           await page.waitForTimeout(350);
 
+          // v2.51.0 清理保护：只回收淘汰低级装（当队均 < Lv.25 时把 #bag-level-max 设为 maxHeroLv-5，绝不误回收刚刷到的第2章 Lv.10~15 蓝/绿装！）
+          const teamLvsS = (ctx.runtime.snap && Array.isArray(ctx.runtime.snap.heroLvs) && ctx.runtime.snap.heroLvs.length > 0) ? ctx.runtime.snap.heroLvs : [15];
+          const maxLvS = Math.max(...teamLvsS);
+          const safeMaxSalvageLv = maxLvS < 25 ? Math.max(8, maxLvS - 5) : 0;
+          if (safeMaxSalvageLv > 0) {
+            await page.evaluate((capLv) => {
+              const inp = document.querySelector("#bag-level-max");
+              if (inp && !inp.disabled) {
+                const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")?.set;
+                if (setter) setter.call(inp, String(capLv));
+                else inp.value = String(capLv);
+                inp.dispatchEvent(new Event("input", { bubbles: true }));
+                inp.dispatchEvent(new Event("change", { bubbles: true }));
+              }
+            }, safeMaxSalvageLv);
+            await page.waitForTimeout(250);
+          }
+
           // v2.9.9 终极官方流程：按品质筛选 #bag-quality (普通/精良/稀有) → 点 #multi-sale-all (跨全部页一键全选可回收装，自动跳过已装备/锁定/绑定！) → 点右侧「回收 · N 铜钱」→ 点二次确认！
           const rarities = includeBlue ? ["common", "fine", "rare"] : ["common", "fine"];
           const rarLabel = { common: "白装", fine: "绿装", rare: "蓝装" };
@@ -1318,10 +1353,18 @@ async function autoPrepareAndSalvage(ctx) {
             }
           }
 
-          // 恢复品质筛选为「全部品质」并退出多选模式
+          // 恢复品质筛选与等级上限为默认，并退出多选模式
           await page.evaluate(() => {
             const sel = document.querySelector("#bag-quality");
             if (sel && sel.value !== "all") { sel.value = "all"; sel.dispatchEvent(new Event("change", { bubbles: true })); }
+            const maxInp = document.querySelector("#bag-level-max");
+            if (maxInp && maxInp.value) {
+              const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")?.set;
+              if (setter) setter.call(maxInp, "");
+              else maxInp.value = "";
+              maxInp.dispatchEvent(new Event("input", { bubbles: true }));
+              maxInp.dispatchEvent(new Event("change", { bubbles: true }));
+            }
             const b = document.querySelector("#multi-sale-toggle");
             if (b && b.getAttribute("aria-pressed") === "true") b.click();
           });
@@ -1422,6 +1465,67 @@ async function autoPrepareAndSalvage(ctx) {
         }
         if (equippedLogs.length > 0) {
           log(`🧪 [进图补给已装配] 已自动装入 ${equippedLogs.join(" · ")}，副本容错与输出全面提升！`);
+        }
+      }
+
+      // v2.51.0 0-PASS 自给自足提战：自动转化 ≥6 片图纸残片 + 自动学习行囊内未学装备/宝石图纸，解锁工坊直接自造高阶装备与史诗宝石！
+      if (Date.now() - (ctx.runtime._lastBlueprintLearnAt || 0) > 600000) {
+        ctx.runtime._lastBlueprintLearnAt = Date.now();
+        await page.evaluate(() => {
+          const bagTab = document.querySelector('.ws-tabs button[data-ws-go="bag"]');
+          if (bagTab && !bagTab.disabled) bagTab.click();
+        });
+        await page.waitForTimeout(450);
+        let convCnt = 0;
+        let learnCnt = 0;
+        // 1) 碎片页签：把 ≥6 片的图纸残片自动转化为成品图纸
+        await page.evaluate(() => { document.querySelector('#bag-filters button[data-bag-filter="fragments"]')?.click(); });
+        await page.waitForTimeout(400);
+        for (let i = 0; i < 6; i++) {
+          const did = await page.evaluate(async () => {
+            const tiles = Array.from(document.querySelectorAll("#bag-items button")).filter(t => !t.disabled && t.getBoundingClientRect().width > 20);
+            for (const t of tiles) {
+              const stackM = ((t.textContent || "") + " " + (t.getAttribute("title") || "")).match(/[xX×]\s*(\d+)/);
+              if (!stackM || parseInt(stackM[1], 10) < 6) continue;
+              t.click();
+              await new Promise(r => setTimeout(r, 300));
+              const det = document.querySelector("#bag-detail");
+              if (!det) continue;
+              const btn = Array.from(det.querySelectorAll("button")).find(b => !b.disabled && !b.hidden && /^(转化|合成图纸|合成|兑换图纸|使用)/.test((b.textContent || "").trim()));
+              if (btn) { btn.click(); return true; }
+            }
+            return false;
+          });
+          if (!did) break;
+          await page.waitForTimeout(300);
+          await dismissConfirmPopup(true);
+          convCnt++;
+          await page.waitForTimeout(350);
+        }
+        // 2) 图纸页签：自动学习行囊中未学的装备/宝石图纸
+        await page.evaluate(() => { document.querySelector('#bag-filters button[data-bag-filter="recipes"]')?.click(); });
+        await page.waitForTimeout(400);
+        for (let i = 0; i < 8; i++) {
+          const did = await page.evaluate(async () => {
+            const tiles = Array.from(document.querySelectorAll("#bag-items button")).filter(t => !t.disabled && t.getBoundingClientRect().width > 20);
+            for (const t of tiles) {
+              t.click();
+              await new Promise(r => setTimeout(r, 280));
+              const det = document.querySelector("#bag-detail");
+              if (!det) continue;
+              const btn = Array.from(det.querySelectorAll("button")).find(b => !b.disabled && !b.hidden && /^(使用|学习|学习图纸|研习|使用图纸)$/.test((b.textContent || "").trim()));
+              if (btn) { btn.click(); return true; }
+            }
+            return false;
+          });
+          if (!did) break;
+          await page.waitForTimeout(300);
+          await dismissConfirmPopup(true);
+          learnCnt++;
+          await page.waitForTimeout(350);
+        }
+        if (convCnt > 0 || learnCnt > 0) {
+          log(`📜 [图纸自给提战] 已自动转化图纸残片 ${convCnt} 次、学习新图纸/史诗宝石配方 ${learnCnt} 张（工坊可直接自造）！`);
         }
       }
     } catch (e) { }
@@ -3782,8 +3886,14 @@ async function pollMarketData(ctx) {
       if (runtime.marketData._poolDiag) delete runtime.marketData._poolDiag;
       if (runtime.marketData._gearDiag) delete runtime.marketData._gearDiag;
       if (runtime.marketData._potionHudDiag) delete runtime.marketData._potionHudDiag;
-      // 清理历史临时探针字段（不再在手动暂停态主动弹窗口打扰操作）
-      if (runtime.marketData._v2482Snap) delete runtime.marketData._v2482Snap;
+      // v2.51.0 预约本局回城立刻执行一次干净的 4 人「一键配装 + 图纸自动学习」，并解禁此前空药翻车的 2-2 赤炼工坊！
+      if (!runtime._v2510PrepQueued) {
+        runtime._v2510PrepQueued = true;
+        runtime.wantManualPrepare = true;
+        if (runtime.failedStages && runtime.failedStages["10"]) {
+          delete runtime.failedStages["10"];
+        }
+      }
       runtime.marketData.poolsById = byId;
       const gp = matchPool(pools, "gold");
       runtime.marketData.goldPool = gp ? {
