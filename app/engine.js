@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.57.0";
+const VER = "2.57.1";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -3899,17 +3899,23 @@ async function executeCraftArbDOM(ctx, recipeName, qty, opts = {}) {
         else searchInp.value = target;
         searchInp.dispatchEvent(new Event("input", { bubbles: true }));
         searchInp.dispatchEvent(new Event("change", { bubbles: true }));
-        await new Promise(r => setTimeout(r, 420));
       }
-      const tiles = Array.from(fw.querySelectorAll(".workshop-catalog button[data-workshop-item], .workshop-catalog button.ws-rarity-item, .workshop-catalog button"))
-        .filter(el => !el.disabled && !el.hidden && el.getBoundingClientRect().width >= 24);
-      const exact = tiles.find(t => ((t.getAttribute("title") || "") + (t.getAttribute("aria-label") || "") + (t.textContent || "")).includes(target));
-      const pick = exact || tiles[0];
+      // 轮询等待工坊目录远程渲染完成（最多 1.8 秒），避免刚切到「药剂」页签 400ms 还没渲染完就误判未就绪！
+      let pick = null;
+      let exact = null;
+      for (let w = 0; w < 6; w++) {
+        await new Promise(r => setTimeout(r, 300));
+        const tiles = Array.from(fw.querySelectorAll(".workshop-catalog button[data-workshop-item], .workshop-catalog button.ws-rarity-item, .workshop-catalog button"))
+          .filter(el => !el.disabled && !el.hidden && el.getBoundingClientRect().width >= 24);
+        exact = tiles.find(t => ((t.getAttribute("title") || "") + (t.getAttribute("aria-label") || "") + (t.textContent || "")).includes(target));
+        pick = exact || tiles[0] || null;
+        if (pick) break;
+      }
       if (!pick) return false;
       pick.click();
-      await new Promise(r => setTimeout(r, 380));
+      await new Promise(r => setTimeout(r, 420));
       const h3s = Array.from(fw.querySelectorAll("h3, h2, .workshop-item-name"));
-      return h3s.some(h => (h.textContent || "").includes(target)) || !!exact;
+      return h3s.some(h => (h.textContent || "").includes(target)) || !!exact || (fw.textContent || "").includes("可合成");
     }, recipeName);
 
     if (!pickedRecipe) {
