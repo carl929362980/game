@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.54.0";
+const VER = "2.54.1";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -1326,22 +1326,29 @@ async function autoPrepareAndSalvage(ctx) {
             // 先清空上次勾选
             await page.evaluate(() => { const cl = document.querySelector("#multi-sale-clear"); if (cl && !cl.disabled) cl.click(); });
             await page.waitForTimeout(200);
-            // 优先在 #inventory-panel 内精准匹配品质选择器（允许带 ▾ 箭头与空白），兜底直接改 #bag-quality
+            // v2.54.1 精准操作真实 DOM：<details class="ew-quality-multi" id="bag-quality-multi"> 内的 button[data-quality-toggle="common|fine|rare"]！
             const setOk = await page.evaluate(async ({ val, optTxt }) => {
-              const invRoot = document.querySelector("#inventory-panel, .inventory-panel");
-              const sel = document.querySelector("#bag-quality");
-              const qBtn = invRoot && Array.from(invRoot.querySelectorAll("button"))
-                .find(b => !b.disabled && !b.hidden && !b.classList.contains("bag-item") && /^(品质|全部品质|普通|精良|稀有|史诗|传说)(\s*[▾▼⌄])?$/.test((b.textContent || "").trim()) && b.getBoundingClientRect().width > 0);
-              if (qBtn) {
-                qBtn.click();
-                await new Promise(r => setTimeout(r, 280));
-                const opt = document.querySelector(`.ew-select-picker button[role="option"][data-value="${val}"]`)
-                  || Array.from(document.querySelectorAll('.ew-select-picker button, [role="listbox"] button, [role="option"]'))
-                    .find(o => !o.disabled && new RegExp("^" + optTxt + "$").test((o.textContent || "").trim()));
-                if (opt && !opt.disabled) { opt.click(); return true; }
-                const xBtn = document.querySelector('.ew-select-picker button[aria-label="取消"], .ew-select-picker header button');
-                if (xBtn) xBtn.click();
+              const qDet = document.querySelector("#bag-quality-multi");
+              if (qDet) {
+                qDet.open = true;
+                await new Promise(r => setTimeout(r, 120));
+                // 先点「全部品质」清掉旧多选状态，再单选目标品质，确保只选白装或只选绿装（绝不混进蓝装或超100件！）
+                const allBtn = qDet.querySelector('button[data-quality-toggle="all"]');
+                if (allBtn && allBtn.getAttribute("aria-pressed") !== "true") {
+                  allBtn.click();
+                  await new Promise(r => setTimeout(r, 150));
+                }
+                const opt = qDet.querySelector(`button[data-quality-toggle="${val}"]`)
+                  || Array.from(qDet.querySelectorAll("button")).find(b => !b.disabled && new RegExp("^" + optTxt + "$").test((b.textContent || "").trim()));
+                if (opt && !opt.disabled) {
+                  opt.click();
+                  await new Promise(r => setTimeout(r, 120));
+                  qDet.open = false;
+                  return true;
+                }
+                qDet.open = false;
               }
+              const sel = document.querySelector("#bag-quality");
               if (!sel) return false;
               sel.value = val;
               sel.dispatchEvent(new Event("input", { bubbles: true }));
@@ -1411,8 +1418,14 @@ async function autoPrepareAndSalvage(ctx) {
             }
           }
 
-          // 恢复品质筛选与等级上限为默认，并退出多选模式
+          // 恢复品质筛选（#bag-quality-multi 点回「全部品质」）与等级上限为默认，并退出多选模式
           await page.evaluate(() => {
+            const qDet = document.querySelector("#bag-quality-multi");
+            if (qDet) {
+              const allBtn = qDet.querySelector('button[data-quality-toggle="all"]');
+              if (allBtn && allBtn.getAttribute("aria-pressed") !== "true") allBtn.click();
+              qDet.open = false;
+            }
             const sel = document.querySelector("#bag-quality");
             if (sel && sel.value !== "all") { sel.value = "all"; sel.dispatchEvent(new Event("change", { bubbles: true })); }
             const maxInp = document.querySelector("#bag-level-max");
@@ -3297,7 +3310,7 @@ async function executeResourceTradeDOM(ctx, assetId, assetName, side, amount, op
     let picked = await findAndClickPool();
     if (!picked) {
       await page.evaluate((name) => {
-        const dlg = document.querySelector('[role="dialog"][aria-label="交易"], .modal') || document;
+        const dlg = document.querySelector('#ew-trade-equipment-modal, section.ew-exchange[role="dialog"][aria-label="交易"]') || document;
         const allTab = Array.from(dlg.querySelectorAll("button")).find(b => !b.disabled && b.getBoundingClientRect().width > 12 && /^全部$/.test((b.textContent || "").trim()));
         if (allTab) allTab.click();
         const searchInp = Array.from(dlg.querySelectorAll('input[type="search"], input[type="text"], input[placeholder*="搜索"], input[data-cm*="search"]')).find(el => {
@@ -3312,7 +3325,7 @@ async function executeResourceTradeDOM(ctx, assetId, assetName, side, amount, op
           searchInp.dispatchEvent(new Event("change", { bubbles: true }));
         }
       }, assetName);
-      await page.waitForTimeout(450);
+      await page.waitForTimeout(550);
       picked = await findAndClickPool();
     }
     if (!picked) {
