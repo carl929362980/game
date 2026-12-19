@@ -242,60 +242,57 @@
       </div>
     </div>
 
-    <div class="panel">
-      <div style="font-weight:700;color:#f5c76e;font-size:12px">新增自动交易 / 低价捡漏规则</div>
-      <div class="row">
-        <span>规则类型</span>
-        <select id="m-type">
-          <option value="res_buy">资源低吸（价格 ≤ 目标价买入）</option>
-          <option value="res_sell">资源止盈（价格 ≥ 目标价卖出）</option>
-          <option value="snipe">自由市场捡漏（装备/宝石/图纸）</option>
-        </select>
-      </div>
-      <div class="row" id="m-row-asset">
-        <span>资源名 / ID</span>
-        <input id="m-asset" type="text" value="gold" placeholder="如 gold / 电路能量" style="width:155px" />
-      </div>
-      <div class="row" id="m-row-snipe" style="display:none">
-        <span>品类 / 关键词</span>
-        <div style="display:flex;gap:4px">
-          <select id="m-kind" style="width:72px">
-            <option value="gem">宝石</option>
-            <option value="equipment">装备</option>
-            <option value="blueprint">图纸</option>
-          </select>
-          <input id="m-kw" type="text" placeholder="可选关键词" style="width:92px" />
-        </div>
-      </div>
-      <div class="row">
-        <span id="m-price-lbl">触发单价 (铜钱)</span>
-        <input id="m-price" type="number" value="30000" min="1" style="width:125px" />
-      </div>
-      <div class="row">
-        <span>单次数量 / 最多次数</span>
-        <div style="display:flex;gap:5px;align-items:center">
-          <input id="m-amt" type="number" value="1" min="1" style="width:62px" title="单次数量" />
-          <span>×</span>
-          <input id="m-max" type="number" value="1" min="1" max="50" style="width:52px" title="最多执行次数" />
-        </div>
-      </div>
-      <div class="row">
-        <label style="display:flex;align-items:center;gap:5px;cursor:pointer;color:#ffb9a8">
-          <input id="m-live" type="checkbox" /> 开启实盘自动下单（不勾=仅响铃报警）
-        </label>
-        <button class="smbtn" id="btn-add-rule" style="background:#8a5614;color:#fff;font-weight:700">+ 添加</button>
-      </div>
-    </div>
-
-    <div class="panel" style="gap:6px">
-      <div style="font-weight:700;color:#f5c76e;font-size:12px">已配置规则</div>
-      <div id="v-rules" style="display:flex;flex-direction:column;gap:5px;max-height:135px;overflow-y:auto">暂无规则</div>
-    </div>
-
     <div class="panel" style="gap:4px">
       <div style="font-weight:700;color:#cbb693;font-size:11.5px">核心资产实时行情</div>
       <div class="ticker" id="v-ticker">登录后自动刷新…</div>
     </div>
+
+    <details class="panel" style="gap:6px">
+      <summary style="cursor:pointer;font-weight:700;color:#cbb693;font-size:11.5px;user-select:none">⚙ 高级：自定义手动规则（全自动已常驻，一般无需配置）</summary>
+      <div style="display:flex;flex-direction:column;gap:6px;margin-top:6px">
+        <div class="row">
+          <span>规则类型</span>
+          <select id="m-type">
+            <option value="res_buy">资源低吸（价格 ≤ 目标价买入）</option>
+            <option value="res_sell">资源止盈（价格 ≥ 目标价卖出）</option>
+            <option value="snipe">自由市场捡漏（装备/宝石/图纸）</option>
+          </select>
+        </div>
+        <div class="row" id="m-row-asset">
+          <span>资源名 / ID</span>
+          <input id="m-asset" type="text" value="gold" placeholder="如 gold / 电路能量" style="width:155px" />
+        </div>
+        <div class="row" id="m-row-snipe" style="display:none">
+          <span>品类 / 关键词</span>
+          <div style="display:flex;gap:4px">
+            <select id="m-kind" style="width:72px">
+              <option value="gem">宝石</option>
+              <option value="equipment">装备</option>
+              <option value="blueprint">图纸</option>
+            </select>
+            <input id="m-kw" type="text" placeholder="可选关键词" style="width:92px" />
+          </div>
+        </div>
+        <div class="row">
+          <span id="m-price-lbl">触发单价 (铜钱)</span>
+          <input id="m-price" type="number" value="30000" min="1" style="width:125px" />
+        </div>
+        <div class="row">
+          <span>单次数量 / 最多次数</span>
+          <div style="display:flex;gap:5px;align-items:center">
+            <input id="m-amt" type="number" value="1" min="1" style="width:62px" title="单次数量" />
+            <span>×</span>
+            <input id="m-max" type="number" value="1" min="1" max="50" style="width:52px" title="最多执行次数" />
+          </div>
+        </div>
+        <div class="row">
+          <span style="font-size:11px;color:#9fe09a">添加后默认实盘自动执行</span>
+          <button class="smbtn" id="btn-add-rule" style="background:#8a5614;color:#fff;font-weight:700">+ 添加规则</button>
+        </div>
+        <div style="font-weight:700;color:#f5c76e;font-size:11.5px;margin-top:4px">已配置规则</div>
+        <div id="v-rules" style="display:flex;flex-direction:column;gap:5px;max-height:135px;overflow-y:auto">暂无规则</div>
+      </div>
+    </details>
   </div>
 
   <div class="logbox" id="v-logs">等待日志…</div>
@@ -401,7 +398,7 @@
       const price = Math.max(1, parseInt($("m-price").value, 10) || 0);
       const amt = Math.max(1, parseInt($("m-amt").value, 10) || 1);
       const maxTimes = Math.max(1, parseInt($("m-max").value, 10) || 1);
-      const live = $("m-live").checked;
+      const live = true;
       if (t === "snipe") {
         post("/api/market/add-rule", {
           type: "snipe", kind: $("m-kind").value, keyword: $("m-kw").value.trim(),

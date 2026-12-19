@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.57.1";
+const VER = "2.58.0";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -1262,10 +1262,45 @@ async function autoPrepareAndSalvage(ctx) {
         }
       }
 
-      const dynThreshold = bagInfo ? Math.min(cfg.salvageThreshold || 240, Math.max(15, Math.floor(bagInfo.max * 0.72))) : 0;
+      // v2.58.0 降低低级淘汰装清理触发线：只要背包 ≥ 80 件（不再死等堆到 216/300！），每次整备都自动回收淘汰低级白/绿装 + 远落后于当前等级的蓝装！
+      const dynThreshold = bagInfo ? Math.min(cfg.salvageThreshold || 240, 80) : 0;
       const shouldSalvage = wasForced || !bagInfo || bagInfo.used >= dynThreshold;
-      const includeBlue = wasForced || !bagInfo || (bagInfo.max > 0 && bagInfo.used >= Math.floor(bagInfo.max * 0.80));
+      const includeBlue = true;
       if (shouldSalvage) {
+        // v2.58.0 一次性脱下 4 名替补英雄（岚2/胧3/曜翎4/铃铆6，绝不碰主力 4 人！）身上的淘汰旧装备，避免打着绿色 ✓ 导致无法回收占背包！
+        if (!cfg.s1V2580BenchUnequipDone) {
+          cfg.s1V2580BenchUnequipDone = true;
+          saveConfig();
+          try {
+            const benchIds = ["2", "3", "4", "6"];
+            let unequippedCnt = 0;
+            for (const bid of benchIds) {
+              const switched = await page.evaluate((id) => {
+                const b = document.querySelector(`#bag-roster button[data-bag-character="${id}"]`);
+                if (b && !b.disabled) { b.click(); return true; }
+                return false;
+              }, bid);
+              if (!switched) continue;
+              await page.waitForTimeout(380);
+              const didStrip = await page.evaluate(() => {
+                const cp = document.querySelector("#character-panel");
+                if (!cp) return false;
+                const btn = Array.from(cp.querySelectorAll("button")).find(b => !b.disabled && /^卸装$/.test((b.textContent || "").trim()));
+                if (btn) { btn.click(); return true; }
+                return false;
+              });
+              if (didStrip) {
+                unequippedCnt++;
+                await page.waitForTimeout(350);
+                await dismissConfirmPopup(true);
+                await page.waitForTimeout(300);
+              }
+            }
+            if (unequippedCnt > 0) {
+              log(`🧹 [替补旧装释放] 已自动脱下 ${unequippedCnt} 名未上阵替补英雄身上的淘汰低级装，立刻一并回收换铜钱！`);
+            }
+          } catch (e) { }
+        }
         // 先统计背包内未穿戴装备的品质分布，精准看清是什么占满了格子！
         const dist = await page.evaluate(() => {
           const items = Array.from(document.querySelectorAll("button.bag-item.ws-rarity-item, button.bag-item"));
@@ -1379,6 +1414,22 @@ async function autoPrepareAndSalvage(ctx) {
             if (!setOk) break;
             await page.waitForTimeout(450);
 
+            // 蓝装保护更严：仅回收比队均低 ≥6 级的彻底淘汰低级蓝装（例如 16 级只收 ≤10 级旧蓝装，绝不误收高阶二章蓝装！）
+            if (rar === "rare" && safeMaxSalvageLv > 0) {
+              const blueCap = Math.max(6, maxLvS - 6);
+              await page.evaluate((capLv) => {
+                const inp = document.querySelector("#bag-level-max");
+                if (inp && !inp.disabled) {
+                  const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")?.set;
+                  if (setter) setter.call(inp, String(capLv));
+                  else inp.value = String(capLv);
+                  inp.dispatchEvent(new Event("input", { bubbles: true }));
+                  inp.dispatchEvent(new Event("change", { bubbles: true }));
+                }
+              }, blueCap);
+              await page.waitForTimeout(250);
+            }
+
             // 点击 #multi-sale-all（用真实鼠标点击全选当前品质的可回收装备）
             let allClicked = false;
             try {
@@ -1389,7 +1440,18 @@ async function autoPrepareAndSalvage(ctx) {
               }
             } catch (e) { }
             if (!allClicked) continue;
-            await page.waitForTimeout(450);
+            await page.waitForTimeout(550);
+
+            // 确保右侧切到「装备」选中清单页签（修复首轮白装时右侧仍停在「人物」导致 #multi-sale-submit 不可见、跳过白装的 Bug！）
+            const subVisNow = await page.locator("#multi-sale-submit").first().isVisible().catch(() => false);
+            if (!subVisNow) {
+              await page.evaluate(() => {
+                const eqTab = Array.from(document.querySelectorAll(".ws-content button, #character-panel button, [role='tab']"))
+                  .find(b => !b.disabled && !b.closest(".ws-tabs") && !b.closest("#bag-filters") && /^装备$/.test((b.textContent || "").trim()));
+                if (eqTab) eqTab.click();
+              });
+              await page.waitForTimeout(380);
+            }
 
             const afterSummary = await page.evaluate(() => (document.querySelector("#multi-sale small")?.textContent || "").trim());
             const mCnt = afterSummary.match(/已选\s*(\d+)/);
@@ -4071,9 +4133,9 @@ async function pollMarketData(ctx) {
       if (runtime.marketData._poolDiag) delete runtime.marketData._poolDiag;
       if (runtime.marketData._gearDiag) delete runtime.marketData._gearDiag;
       if (runtime.marketData._potionHudDiag) delete runtime.marketData._potionHudDiag;
-      // v2.54.0 预约本局回城立刻执行一次已修复原生弹窗确认的「按品质全页回收」，将卡包 111+ 件白绿装立刻变现 +2.5K~3.5K 铜！
-      if (!runtime._v2540SalvageQueued) {
-        runtime._v2540SalvageQueued = true;
+      // v2.58.0 预约本局回城立刻执行一次「替补卸旧装 + 白/绿/低级蓝全清回收」，把背包里所有低级装一次性收干净变现！
+      if (!runtime._v2580SalvageQueued) {
+        runtime._v2580SalvageQueued = true;
         runtime._forceSalvageNow = true;
         runtime.wantManualPrepare = true;
       }
