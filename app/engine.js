@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.55.0";
+const VER = "2.55.1";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -660,8 +660,8 @@ async function autoPrepareAndSalvage(ctx) {
           const r = b.getBoundingClientRect();
           return r.width > 0 && r.height > 0;
         });
-        const confirmBtn = btns.find(b => /^(确认操作|确认回收|确认出售|确认交易|确认购买|确认应用|确认批量回收|确认|确定)$/.test((b.textContent || "").trim()));
-        const cancelBtn = btns.find(b => /^取消$/.test((b.textContent || "").trim()));
+        const confirmBtn = btns.find(b => /^(确认操作|确认回收|确认出售|确认交易|确认购买|确认应用|确认批量回收|确认|确定)(\s*[·(（].*)?$/.test((b.textContent || "").trim()));
+        const cancelBtn = btns.find(b => /^(取消|算了|返回)$/.test((b.textContent || "").trim()));
         if (confirmBtn && cancelBtn) {
           // 如果弹窗标题提示「请先分配元素」或费用异常需要花金币，点取消避免误跳/误花；正常免费/铜币整备直接点「确认操作」！
           const dlg = confirmBtn.closest('[role="dialog"], .modal, .dialog, div');
@@ -1435,6 +1435,18 @@ async function autoPrepareAndSalvage(ctx) {
               const remSummary = await page.evaluate(() => (document.querySelector("#multi-sale small")?.textContent || "").trim());
               const remM = remSummary.match(/已选\s*(\d+)/);
               const remCnt = remM ? parseInt(remM[1], 10) : 0;
+              if (!popRes && remCnt > 0) {
+                const diagTxt = await page.evaluate(() => {
+                  const visDlgs = Array.from(document.querySelectorAll('[role="dialog"], [role="alertdialog"], .modal, .toast, [class*="toast"], [class*="confirm"], [class*="notice"]'))
+                    .filter(el => !el.hidden && !el.classList.contains("wallet-panel") && !el.closest(".native-gear-window") && el.getBoundingClientRect().width > 20);
+                  return visDlgs.map(el => (el.innerText || "").replace(/\s+/g, " ").trim().slice(0, 100)).filter(Boolean).join(" | ");
+                });
+                if (!ctx.runtime._recycleDiagV255) {
+                  ctx.runtime._recycleDiagV255 = true;
+                  await captureDebug(ctx, "recycle_after_click");
+                }
+                if (diagTxt) log(`ℹ [回收排障] 点回收后浮层：${diagTxt}`);
+              }
               totalBatches++;
               log(`💰 [按品质全页回收] ${rarLabel[rar] || rar} ×${picked} 件（${soldText} · 确认=${popRes || (remCnt === 0 ? "直出成功" : "待确认/剩" + remCnt)}）！`);
               await page.waitForTimeout(550);
