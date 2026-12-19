@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.54.1";
+const VER = "2.55.0";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -832,11 +832,12 @@ async function autoPrepareAndSalvage(ctx) {
 
       // v2.50.0 严控防误穿逐部位补缺/升阶（先由游戏自带「一键配装」配齐正确职业武器与防具，再仅针对「空槽」或「显著低级装」且通过 #bag-equip[data-target-slot] + 官方属性对比净增益校验的装备才替换！）
       try {
+        // v2.55.0 确保处于「装备」页签，且严禁把已是 aria-pressed="true" 的「人物 V」切换按钮误点关掉！
         await page.evaluate(() => {
           const gTab = document.querySelector('.ws-tabs button[data-ws-go="gear"]');
-          if (gTab && !gTab.disabled) gTab.click();
+          if (gTab && !gTab.disabled && gTab.getAttribute("aria-pressed") !== "true") gTab.click();
         });
-        await page.waitForTimeout(550);
+        await page.waitForTimeout(650);
         const upgradeHeroes = [
           { id: "5", name: "磐玥" },
           { id: "0", name: "烬" },
@@ -860,29 +861,42 @@ async function autoPrepareAndSalvage(ctx) {
           let switchedOk = false;
           for (let sw = 0; sw < 4; sw++) {
             await page.evaluate(() => {
-              const pTab = document.querySelector('button[data-gear-toggle="gear"]')
-                || Array.from(document.querySelectorAll(".ws-content button, .gear-panel button")).find(b => !b.disabled && /^人物$/.test((b.textContent || "").trim()));
-              if (pTab) pTab.click();
+              const gTab = document.querySelector('.ws-tabs button[data-ws-go="gear"]');
+              if (gTab && !gTab.disabled && gTab.getAttribute("aria-pressed") !== "true") gTab.click();
+              const toggleGear = document.querySelector('button[data-gear-toggle="gear"]');
+              if (toggleGear && !toggleGear.disabled && toggleGear.getAttribute("aria-pressed") !== "true") {
+                toggleGear.click();
+              } else if (!toggleGear) {
+                const pTab = Array.from(document.querySelectorAll(".ws-content button, .gear-panel button"))
+                  .find(b => !b.disabled && /^人物$/.test((b.textContent || "").trim()) && b.getAttribute("aria-pressed") !== "true");
+                if (pTab) pTab.click();
+              }
             });
-            await page.waitForTimeout(250);
+            await page.waitForTimeout(280);
             await page.evaluate((id) => {
               const hb = document.querySelector(`aside.ws-roster button[data-ws-hero="${id}"]`);
               if (hb) hb.click();
             }, h.id);
-            await page.waitForTimeout(380);
+            await page.waitForTimeout(420);
             let ready = await page.evaluate((id) => {
               const cp = document.querySelector("#character-panel");
-              return cp && (cp.getAttribute("data-folio-hero") || "") === id && cp.querySelectorAll("button[data-bag-slot]").length >= 6;
+              if (!cp) return false;
+              const st = window.getComputedStyle(cp);
+              if (cp.hidden || st.display === "none" || st.visibility === "hidden") return false;
+              return (cp.getAttribute("data-folio-hero") || "") === id && cp.querySelectorAll("button[data-bag-slot]").length >= 6;
             }, h.id);
             if (!ready) {
               await page.evaluate((id) => {
                 const bb = document.querySelector(`#bag-roster button[data-bag-character="${id}"]`);
                 if (bb) bb.click();
               }, h.id);
-              await page.waitForTimeout(380);
+              await page.waitForTimeout(420);
               ready = await page.evaluate((id) => {
                 const cp = document.querySelector("#character-panel");
-                return cp && (cp.getAttribute("data-folio-hero") || "") === id && cp.querySelectorAll("button[data-bag-slot]").length >= 6;
+                if (!cp) return false;
+                const st = window.getComputedStyle(cp);
+                if (cp.hidden || st.display === "none" || st.visibility === "hidden") return false;
+                return (cp.getAttribute("data-folio-hero") || "") === id && cp.querySelectorAll("button[data-bag-slot]").length >= 6;
               }, h.id);
             }
             if (ready) { switchedOk = true; break; }
@@ -993,13 +1007,18 @@ async function autoPrepareAndSalvage(ctx) {
               }
             }
           }
-          // 恢复部位筛选并切回「人物」核查该角色全部关键槽位（含武器、副手、胸甲、头盔、腿甲、靴子、护手）
+          // 恢复部位筛选并确保「人物」面板保持打开（绝不误点已是 aria-pressed="true" 的 toggle 按钮！）
           await page.evaluate(() => {
             const pSel = document.querySelector("#bag-part-filter");
             if (pSel && pSel.value !== "all") { pSel.value = "all"; pSel.dispatchEvent(new Event("change", { bubbles: true })); }
-            const pTab = document.querySelector('button[data-gear-toggle="gear"]')
-              || Array.from(document.querySelectorAll(".ws-content button, .gear-panel button")).find(b => !b.disabled && /^人物$/.test((b.textContent || "").trim()));
-            if (pTab) pTab.click();
+            const toggleGear = document.querySelector('button[data-gear-toggle="gear"]');
+            if (toggleGear && !toggleGear.disabled && toggleGear.getAttribute("aria-pressed") !== "true") {
+              toggleGear.click();
+            } else if (!toggleGear) {
+              const pTab = Array.from(document.querySelectorAll(".ws-content button, .gear-panel button"))
+                .find(b => !b.disabled && /^人物$/.test((b.textContent || "").trim()) && b.getAttribute("aria-pressed") !== "true");
+              if (pTab) pTab.click();
+            }
           });
           await page.waitForTimeout(300);
           const sumInfo = await page.evaluate(() => {
@@ -1326,46 +1345,50 @@ async function autoPrepareAndSalvage(ctx) {
             // 先清空上次勾选
             await page.evaluate(() => { const cl = document.querySelector("#multi-sale-clear"); if (cl && !cl.disabled) cl.click(); });
             await page.waitForTimeout(200);
-            // v2.54.1 精准操作真实 DOM：<details class="ew-quality-multi" id="bag-quality-multi"> 内的 button[data-quality-toggle="common|fine|rare"]！
-            const setOk = await page.evaluate(async ({ val, optTxt }) => {
-              const qDet = document.querySelector("#bag-quality-multi");
-              if (qDet) {
-                qDet.open = true;
-                await new Promise(r => setTimeout(r, 120));
-                // 先点「全部品质」清掉旧多选状态，再单选目标品质，确保只选白装或只选绿装（绝不混进蓝装或超100件！）
-                const allBtn = qDet.querySelector('button[data-quality-toggle="all"]');
-                if (allBtn && allBtn.getAttribute("aria-pressed") !== "true") {
-                  allBtn.click();
-                  await new Promise(r => setTimeout(r, 150));
+            // v2.55.0 用 Playwright 真实鼠标点击(isTrusted:true) 操作 #bag-quality-multi，彻底解决 remote-key 按钮合成 click 无效的问题！
+            let setOk = false;
+            try {
+              const hasQDet = await page.locator("#bag-quality-multi").count();
+              if (hasQDet > 0) {
+                const isOpen = await page.evaluate(() => !!document.querySelector("#bag-quality-multi")?.open);
+                if (!isOpen) {
+                  await page.locator("#bag-quality-multi summary").first().click({ timeout: 2000 }).catch(() => {});
+                  await page.waitForTimeout(200);
                 }
-                const opt = qDet.querySelector(`button[data-quality-toggle="${val}"]`)
-                  || Array.from(qDet.querySelectorAll("button")).find(b => !b.disabled && new RegExp("^" + optTxt + "$").test((b.textContent || "").trim()));
-                if (opt && !opt.disabled) {
-                  opt.click();
-                  await new Promise(r => setTimeout(r, 120));
-                  qDet.open = false;
-                  return true;
+                const allPressed = await page.evaluate(() => document.querySelector('#bag-quality-multi button[data-quality-toggle="all"]')?.getAttribute("aria-pressed") === "true");
+                if (!allPressed) {
+                  await page.locator('#bag-quality-multi button[data-quality-toggle="all"]').first().click({ timeout: 2000 }).catch(() => {});
+                  await page.waitForTimeout(200);
                 }
-                qDet.open = false;
+                await page.locator(`#bag-quality-multi button[data-quality-toggle="${rar}"]`).first().click({ timeout: 2000 });
+                await page.waitForTimeout(220);
+                await page.evaluate(() => { const d = document.querySelector("#bag-quality-multi"); if (d) d.open = false; });
+                setOk = true;
               }
-              const sel = document.querySelector("#bag-quality");
-              if (!sel) return false;
-              sel.value = val;
-              sel.dispatchEvent(new Event("input", { bubbles: true }));
-              sel.dispatchEvent(new Event("change", { bubbles: true }));
-              return true;
-            }, { val: rar, optTxt: rarOptText[rar] || rar });
+            } catch (e) { }
+            if (!setOk) {
+              setOk = await page.evaluate((val) => {
+                const sel = document.querySelector("#bag-quality");
+                if (!sel) return false;
+                sel.value = val;
+                sel.dispatchEvent(new Event("input", { bubbles: true }));
+                sel.dispatchEvent(new Event("change", { bubbles: true }));
+                return true;
+              }, rar);
+            }
             if (!setOk) break;
             await page.waitForTimeout(450);
 
-            // 点击 #multi-sale-all（选择当前筛选全部页的可回收装备）
-            const selInfo = await page.evaluate(() => {
-              const btn = document.querySelector("#multi-sale-all");
-              if (!btn || btn.disabled) return { clicked: false, summary: "" };
-              btn.click();
-              return { clicked: true, summary: (document.querySelector("#multi-sale small")?.textContent || "").trim() };
-            });
-            if (!selInfo.clicked) continue;
+            // 点击 #multi-sale-all（用真实鼠标点击全选当前品质的可回收装备）
+            let allClicked = false;
+            try {
+              const allBtnLoc = page.locator("#multi-sale-all").first();
+              if (await allBtnLoc.count() > 0 && await allBtnLoc.isEnabled()) {
+                await allBtnLoc.click({ timeout: 2000 });
+                allClicked = true;
+              }
+            } catch (e) { }
+            if (!allClicked) continue;
             await page.waitForTimeout(450);
 
             const afterSummary = await page.evaluate(() => (document.querySelector("#multi-sale small")?.textContent || "").trim());
@@ -1373,48 +1396,48 @@ async function autoPrepareAndSalvage(ctx) {
             const picked = mCnt ? parseInt(mCnt[1], 10) : 0;
             if (picked <= 0) continue;
 
-            // 点击右下角多选操作区的 #multi-sale-submit（「回收 · N 铜钱」）
+            // 点击右下角多选操作区的 #multi-sale-submit（「回收 · N 铜钱」，优先真实鼠标点击 + 兼容二段确认按钮！）
             ctx.runtime._lastNativeDialogAccepted = "";
-            const soldText = await page.evaluate(() => {
-              const direct = document.querySelector("#multi-sale-submit");
-              if (direct && !direct.disabled && !direct.hidden && direct.getBoundingClientRect().width > 0) {
-                direct.click();
-                return (direct.textContent || "").trim();
+            let soldText = "";
+            try {
+              const subLoc = page.locator("#multi-sale-submit").first();
+              if (await subLoc.count() > 0 && await subLoc.isVisible()) {
+                soldText = ((await subLoc.textContent()) || "").trim();
+                await subLoc.click({ timeout: 2500 });
               }
-              const btns = Array.from(document.querySelectorAll("button")).filter(b => {
-                if (b.disabled || b.hidden) return false;
-                const st = window.getComputedStyle(b);
-                if (st.display === "none" || st.visibility === "hidden") return false;
-                const r = b.getBoundingClientRect();
-                return r.width > 0 && r.height > 0;
+            } catch (e) { }
+            if (!soldText) {
+              soldText = await page.evaluate(() => {
+                const okBtn = document.querySelector("#multi-sale-submit")
+                  || Array.from(document.querySelectorAll("button")).find(b => !b.disabled && !b.hidden && b.getBoundingClientRect().width > 0 && /^回收\s*·\s*\d+/.test((b.textContent || "").trim()));
+                if (okBtn) { okBtn.click(); return (okBtn.textContent || "").trim(); }
+                return "";
               });
-              const okBtn = btns.find(b => /^回收\s*·\s*\d+/.test((b.textContent || "").trim()));
-              if (okBtn) { okBtn.click(); return (okBtn.textContent || "").trim(); }
-              return "";
-            });
+            }
             if (soldText) {
-              // 轮询最多 1.5 秒等待回收二次确认框出现（支持 DOM 弹窗 + 原生 window.confirm）
+              // 轮询最多 1.8 秒等待回收二次确认框/二段按钮出现（支持原生 confirm + DOM 弹窗 + 按钮文本变「确认回收」二段点！）
               let popRes = ctx.runtime._lastNativeDialogAccepted || "";
-              for (let w = 0; w < 5 && !popRes; w++) {
+              for (let w = 0; w < 6 && !popRes; w++) {
                 await page.waitForTimeout(300);
                 if (ctx.runtime._lastNativeDialogAccepted) {
                   popRes = ctx.runtime._lastNativeDialogAccepted;
                   break;
                 }
+                const subAfterTxt = await page.evaluate(() => (document.querySelector("#multi-sale-submit")?.textContent || "").trim());
+                if (subAfterTxt && subAfterTxt !== soldText && /确认|再次|确定/.test(subAfterTxt)) {
+                  await page.locator("#multi-sale-submit").first().click({ timeout: 2000 }).catch(() => {});
+                  popRes = "二段按钮:" + subAfterTxt;
+                  break;
+                }
                 popRes = await dismissConfirmPopup(true);
               }
-              // 若既无原生弹窗又无 DOM 弹窗，核查选中数是否已清空（部分场景直接点击即提交）
-              await page.waitForTimeout(500);
+              await page.waitForTimeout(550);
               const remSummary = await page.evaluate(() => (document.querySelector("#multi-sale small")?.textContent || "").trim());
               const remM = remSummary.match(/已选\s*(\d+)/);
               const remCnt = remM ? parseInt(remM[1], 10) : 0;
-              if (!popRes && remCnt > 0 && !ctx.runtime._recycleConfirmDiagV254) {
-                ctx.runtime._recycleConfirmDiagV254 = true;
-                await captureDebug(ctx, "recycle_confirm_miss");
-              }
               totalBatches++;
               log(`💰 [按品质全页回收] ${rarLabel[rar] || rar} ×${picked} 件（${soldText} · 确认=${popRes || (remCnt === 0 ? "直出成功" : "待确认/剩" + remCnt)}）！`);
-              await page.waitForTimeout(600);
+              await page.waitForTimeout(550);
             }
           }
 
@@ -3794,13 +3817,15 @@ async function executeCraftArbDOM(ctx, recipeName, qty, opts = {}) {
     };
 
     if (!(await isForgeOpen())) {
-      const clicked1 = await clickVisibleForge();
-      if (!clicked1) return -1;
       let openedOk = false;
-      for (let i = 0; i < 8; i++) {
-        await page.waitForTimeout(220);
-        if (await isForgeOpen()) { openedOk = true; break; }
-        if (i === 3) await clickVisibleForge();
+      for (let openTry = 0; openTry < 3 && !openedOk; openTry++) {
+        const clicked = await clickVisibleForge();
+        if (!clicked) break;
+        for (let i = 0; i < 6; i++) {
+          await page.waitForTimeout(240);
+          if (await isForgeOpen()) { openedOk = true; break; }
+        }
+        if (!openedOk) await page.waitForTimeout(750); // 容忍出本刚回城时的「界面切换未完成，请重试」短暂过渡
       }
       if (!openedOk) {
         await closeWorkspaceModals(page);
