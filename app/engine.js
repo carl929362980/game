@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.56.0";
+const VER = "2.56.1";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -1672,29 +1672,50 @@ async function autoCheckGuide(ctx) {
     });
     await page.waitForTimeout(500);
 
-    // v2.8.2: 严格只点「领取奖励」(绝不点「去邮箱领取」，否则会提前关闭向导窗口漏领后面的项！)
+    // v2.56.1 全面巡检「游戏向导」全部阶段（启程奖励 + 入门/进阶/高手/成长目标）：凡有可领取奖励一律自动领，并一次性汇报全部剩余任务清单！
     const guideScan = await page.evaluate(() => {
-      const rows = Array.from(document.querySelectorAll(".ew-guide-reward-row"));
+      const dlg = document.querySelector("details.ew-guide-reward-disclosure")?.closest('[role="dialog"], .modal, section, div.rpg-window')
+        || Array.from(document.querySelectorAll('[role="dialog"], .modal, section')).find(el => /游戏向导|冒险向导|启程奖励|成长目标/.test(el.textContent || ""))
+        || document;
+      const rows = Array.from(dlg.querySelectorAll(".ew-guide-reward-row"));
       const claimable = [];
       let hasMailed = false;
+      const allRowSummary = [];
       for (const r of rows) {
         const btn = r.querySelector("button");
         const bt = (btn && btn.textContent || "").trim();
-        if (btn && !btn.disabled && /^领取奖励$/.test(bt)) {
-          const nm = (r.querySelector("strong")?.textContent || "").trim();
-          const amt = (r.querySelector("b")?.textContent || "").trim();
-          claimable.push(nm + "(" + amt + ")");
+        const nm = (r.querySelector("strong")?.textContent || r.textContent || "").replace(/\s+/g, " ").trim().slice(0, 36);
+        const amt = (r.querySelector("b")?.textContent || "").trim();
+        allRowSummary.push(`${nm}${amt ? "(" + amt + ")" : ""}[${bt || (btn?.disabled ? "不可点" : "无按钮")}]`);
+        if (btn && !btn.disabled && /^(领取奖励|领取|一键领取|立即领取)$/.test(bt)) {
+          claimable.push(nm + (amt ? "(" + amt + ")" : ""));
         } else if (btn && /去邮箱领取/.test(bt)) {
           hasMailed = true;
         }
       }
-      return { claimable, hasMailed };
+      // 顺手扫描向导内除 .ew-guide-reward-row 之外的其他可领取奖励按钮（例如阶段宝箱/成长目标）
+      const extraBtns = Array.from(dlg.querySelectorAll("button")).filter(b =>
+        !b.disabled && !b.closest(".ew-guide-reward-row") && /^(领取奖励|领取|一键领取|立即领取)$/.test((b.textContent || "").trim())
+      );
+      for (const eb of extraBtns) {
+        const pTxt = (eb.parentElement?.textContent || eb.textContent || "").replace(/\s+/g, " ").trim().slice(0, 28);
+        claimable.push(pTxt);
+      }
+      // 收集向导阶段页签（入门/进阶/高手等）进度摘要
+      const stageTabs = Array.from(dlg.querySelectorAll("button, [role='tab'], h2, h3, summary"))
+        .map(el => (el.textContent || "").replace(/\s+/g, " ").trim())
+        .filter(t => /(入门|进阶|高手|启程|成长目标|阶段).*\d+\s*\/\s*\d+/.test(t) || /^(入门|进阶|高手|启程奖励|成长目标)$/.test(t))
+        .slice(0, 10);
+      return { claimable, hasMailed, allRowSummary, stageTabs, extraCount: extraBtns.length };
     });
 
     for (let i = 0; i < guideScan.claimable.length; i++) {
       await page.evaluate(() => {
-        const btn = Array.from(document.querySelectorAll(".ew-guide-reward-row button"))
-          .find(b => !b.disabled && /^领取奖励$/.test((b.textContent || "").trim()));
+        const dlg = document.querySelector("details.ew-guide-reward-disclosure")?.closest('[role="dialog"], .modal, section, div.rpg-window')
+          || Array.from(document.querySelectorAll('[role="dialog"], .modal, section')).find(el => /游戏向导|冒险向导|启程奖励|成长目标/.test(el.textContent || ""))
+          || document;
+        const btn = Array.from(dlg.querySelectorAll("button"))
+          .find(b => !b.disabled && /^(领取奖励|领取|一键领取|立即领取)$/.test((b.textContent || "").trim()));
         if (btn) btn.click();
       });
       await page.waitForTimeout(1000);
@@ -1702,10 +1723,13 @@ async function autoCheckGuide(ctx) {
 
     if (guideScan.claimable.length > 0 || guideScan.hasMailed) {
       if (guideScan.claimable.length > 0) {
-        log(`🎁 「启程奖励」自动领完 ${guideScan.claimable.length} 项：${guideScan.claimable.join("、")}！（马上自动去邮箱收奖励）`);
+        log(`🎁 「游戏向导」自动领完 ${guideScan.claimable.length} 项：${guideScan.claimable.join("、")}！（马上自动去邮箱收奖励）`);
       }
       runtime.lastMailCheckAt = 0; // 立刻触发邮箱收取
       runtime._forceMailOnce = true;
+    } else if (!runtime._guideFullReportLoggedV256) {
+      runtime._guideFullReportLoggedV256 = true;
+      log(`📘 [游戏向导全检] 阶段：${guideScan.stageTabs.join(" | ") || "无"} || 奖励项(${guideScan.allRowSummary.length})：${guideScan.allRowSummary.join(" · ") || "空"}`);
     } else {
       const left = await page.evaluate(() =>
         Array.from(document.querySelectorAll(".ew-guide-reward-row"))
@@ -2816,11 +2840,11 @@ async function stepFSM(ctx) {
         return;
       }
 
-      // 进城自动巡检「游戏向导 → 启程奖励」（每 5 分钟一次，或在 v2.8.2 首次热更后立即执行一次！）
-      if (!s.mapOpen && !s.resultOpen && (!runtime._guideV282Done || now - (runtime._lastGuideCheckAt || 0) > 300000)) {
+      // 进城自动巡检「游戏向导 → 启程奖励与成长目标」（每 5 分钟一次，v2.56.1 热更后立即全检一次！）
+      if (!s.mapOpen && !s.resultOpen && (!runtime._guideV2561Done || now - (runtime._lastGuideCheckAt || 0) > 300000)) {
         runtime.fsm = "PREFLIGHT";
-        runtime.status = "📘 巡检「游戏向导 → 启程奖励」领奖励…";
-        runtime._guideV282Done = true;
+        runtime.status = "📘 巡检「游戏向导」全阶段进度与奖励…";
+        runtime._guideV2561Done = true;
         runtime._lastGuideCheckAt = now;
         await autoCheckGuide(ctx);
         return;
