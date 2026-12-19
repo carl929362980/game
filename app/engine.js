@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.52.0";
+const VER = "2.53.0";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -855,6 +855,7 @@ async function autoPrepareAndSalvage(ctx) {
         ];
         const swappedList = [];
         const heroGearSummary = [];
+        const heroWepLvs = [];
         for (const h of upgradeHeroes) {
           let switchedOk = false;
           for (let sw = 0; sw < 4; sw++) {
@@ -1001,24 +1002,34 @@ async function autoPrepareAndSalvage(ctx) {
             if (pTab) pTab.click();
           });
           await page.waitForTimeout(300);
-          const sumTxt = await page.evaluate(() => {
-            const getLv = (sk) => {
+          const sumInfo = await page.evaluate(() => {
+            const getInfo = (sk) => {
               const b = document.querySelector(`#character-panel button[data-bag-slot="${sk}"]`);
               const t = b ? (b.getAttribute("data-equipment-tip") || b.getAttribute("title") || "").split("\n")[0] : "";
               const m = t.match(/Lv\.?\s*(\d+)/i);
               const r = b ? (b.getAttribute("data-rarity") || "") : "";
               const rCn = { common: "白", fine: "绿", rare: "蓝", epic: "紫", legendary: "橙" }[r] || "";
-              return m ? `${rCn}Lv.${m[1]}` : "空";
+              return { txt: m ? `${rCn}Lv.${m[1]}` : "空", lv: m ? parseInt(m[1], 10) : 0 };
             };
-            return `武${getLv("weapon")}/副${getLv("offhand")}/甲${getLv("armor")}/头${getLv("helmet")}/腿${getLv("legs")}/靴${getLv("boots")}`;
+            const w = getInfo("weapon");
+            return {
+              wepLv: w.lv,
+              txt: `武${w.txt}/副${getInfo("offhand").txt}/甲${getInfo("armor").txt}/头${getInfo("helmet").txt}/腿${getInfo("legs").txt}/靴${getInfo("boots").txt}`,
+            };
           });
-          heroGearSummary.push(`${h.name}(${sumTxt})`);
+          if (sumInfo.wepLv > 0) heroWepLvs.push(sumInfo.wepLv);
+          heroGearSummary.push(`${h.name}(${sumInfo.txt})`);
+        }
+        if (heroWepLvs.length > 0) {
+          const avgW = Math.round((heroWepLvs.reduce((a, b) => a + b, 0) / heroWepLvs.length) * 10) / 10;
+          ctx.cfg.s1AvgWeaponLv = avgW;
+          ctx.saveConfig();
         }
         if (swappedList.length > 0) {
           log(`⚔🛡 [逐部位高阶换装] 已给全队换上 ${swappedList.length} 件更高级装备：${swappedList.join(" · ")}！`);
         }
         if (heroGearSummary.length > 0) {
-          log(`📋 [4人实时装等] ${heroGearSummary.join(" | ")}`);
+          log(`📋 [4人实时装等] ${heroGearSummary.join(" | ")}${ctx.cfg.s1AvgWeaponLv ? `（武器均级 Lv.${ctx.cfg.s1AvgWeaponLv}）` : ""}`);
         }
       } catch (e) {
         log("⚠ [逐部位换装] 异常：" + String(e && e.message || e), "WARN");
@@ -2393,9 +2404,11 @@ async function stepFSM(ctx) {
       runtime.resultUnknownDumped = false;
     }
 
-    // ②-B 回城汇总弹窗 (.br-return-overlay：「胜利/失败 本次出征汇总」) → 统计胜负并自动点「确认」关闭！
+    // ②-B 回城汇总弹窗 (.br-return-overlay：「胜利/失败/已返回 本次出征汇总」) → 严格区分胜利与撤退/失败，绝不把「已返回」误判成胜利！
     if (s.returnSummaryOpen) {
-      const isFail = /失败|战败|全灭|defeat|failed/i.test(s.returnSummaryTitle || "");
+      const sumTitle = String(s.returnSummaryTitle || "").trim();
+      const isWin = /胜利|通关|成功|victory|cleared/i.test(sumTitle);
+      const isFail = !isWin || /失败|战败|全灭|已返回|撤退|中止|defeat|failed/i.test(sumTitle);
       if (now - runtime.lastClickAt >= 1200) {
         const closed = await page.evaluate(() => {
           const btn = document.querySelector(".br-return-overlay button.br-return-done, .br-return-overlay button.br-return-close");
@@ -2413,11 +2426,13 @@ async function stepFSM(ctx) {
               cfg.difficulty = "normal";
               runtime._hardFailAt = now;
               saveConfig();
-              log("⚠ 困难本汇总判定失败，自动降级为普通难度（30分钟后再试升困难）", "WARN");
+              log("⚠ 困难本汇总判定未通关，自动降级为普通难度（30分钟后再试升困难）", "WARN");
             } else if (runtime.activeDungeonId && !alreadySettled) {
               const avgLv = runtime.lastKnownAvgLv || 0;
               runtime.failedStages[runtime.activeDungeonId] = { at: nowStr(), failAtMs: now, winCountAtFail: runtime.winCount, failAvgLv: avgLv, name: runtime.activeStageName };
-              log(`⚠ 「${runtime.activeStageName || runtime.activeDungeonId}」在均级 Lv.${avgLv || "?"} 挑战失败！锁定待全队升级后再冲，先退回上一关稳刷`, "WARN");
+              cfg.s1FailedStages = Object.assign({}, runtime.failedStages);
+              saveConfig();
+              log(`⚠ 「${runtime.activeStageName || runtime.activeDungeonId}」未通关（${sumTitle || "失败"} · 均级 Lv.${avgLv || "?"}）！已持久化锁定，先退回低一关稳刷拿装备再冲！`, "WARN");
             }
           } else {
             if (!alreadySettled) runtime.winCount++;
@@ -2996,9 +3011,26 @@ async function stepFSM(ctx) {
             log(`ℹ [跨章检测] 暂未切入第 ${nextChapIdx + 1} 章（原因:${moved?.reason || "?"} · 按钮:${moved?.bt || "-"} · 小镇:${moved?.tt || "-"}）`);
           }
         }
-        // v2.52.0 分级智能战力解禁：
+        // v2.53.0 持久化失败锁恢复 + 补录刚才 15:46 因「已返回」漏锁的 2-2 赤炼工坊(#10)，防止重启/停挂后立刻又冲 2-2！
+        if (!runtime._failedStagesRestored) {
+          runtime._failedStagesRestored = true;
+          if (cfg.s1FailedStages && typeof cfg.s1FailedStages === "object") {
+            runtime.failedStages = Object.assign({}, cfg.s1FailedStages, runtime.failedStages || {});
+          }
+          if (!cfg.s1V2530Lock10Seeded) {
+            cfg.s1V2530Lock10Seeded = true;
+            if (!cfg.s1AvgWeaponLv) cfg.s1AvgWeaponLv = 7.5;
+            if (!runtime.failedStages["10"]) {
+              runtime.failedStages["10"] = { at: nowStr(), failAtMs: now, winCountAtFail: runtime.winCount || 0, failAvgLv: curAvgLv || 15, name: "赤炼工坊" };
+            }
+            cfg.s1FailedStages = Object.assign({}, runtime.failedStages);
+            saveConfig();
+          }
+        }
+        // v2.53.0 分级智能战力解禁：
         //  - 14 级及以上高难本（如 2-2 赤炼工坊限时波次检验）翻车后，必须等「全队均级提升 ≥1.8 级(+2级)」或「稳刷前关赢满 8 局且满 90 分钟(刷出高阶武器换装)」才再冲！
         //  - 低级本保持 ≥0.8 级 / 5 局且 60 分钟解禁，彻底杜绝卡关期反复送 20 体力+耗时 10 分钟白打！
+        let failMapDirty = false;
         for (const [fid, info] of Object.entries(runtime.failedStages || {})) {
           const failLv = Number(info && (info.failAvgLv ?? info.avgLv) || 0);
           const needLvDelta = failLv >= 14 ? 1.8 : 0.8;
@@ -3009,8 +3041,13 @@ async function stepFSM(ctx) {
           const winsSince = info && Number.isFinite(info.winCountAtFail) ? (runtime.winCount - info.winCountAtFail) : 99;
           if (leveledUp || (winsSince >= needWins && elapsed >= needWaitMs)) {
             delete runtime.failedStages[fid];
+            failMapDirty = true;
             log(`🔄 ${leveledUp ? `全队已从 Lv.${failLv} 升至 Lv.${curAvgLv}` : `稳刷 ${needWins} 局换装提战完成`}，重新解禁冲关「${(info && info.name) || ("#" + fid)}」(#${fid})！`);
           }
+        }
+        if (failMapDirty) {
+          cfg.s1FailedStages = Object.assign({}, runtime.failedStages);
+          saveConfig();
         }
         let target = null;
         for (let i = s.unlockedStages.length - 1; i >= 0; i--) {
@@ -3018,6 +3055,27 @@ async function stepFSM(ctx) {
           if (!runtime.failedStages[st.id] && !runtime.levelGatedStages[st.id]) { target = st; break; }
         }
         if (!target) target = s.unlockedStages[0];
+        // v2.53.0「先刷低关攒装备再冲高难关」保护：
+        // 若本章已有更低/稳过关卡，但全队均级 ≥13 且平均武器等级落后等级 ≥4.5 级（如 Lv.15 拿 Lv.7.5 武器），先稳刷低关刷出二章高阶武器再挑战未通关高难关！
+        const avgWepLv = Number(cfg.s1AvgWeaponLv || 0);
+        if (
+          target &&
+          s.unlockedStages.length >= 2 &&
+          target.id !== s.unlockedStages[0].id &&
+          !target.cleared &&
+          curAvgLv >= 13 &&
+          avgWepLv > 0 &&
+          avgWepLv <= curAvgLv - 4.5
+        ) {
+          const safeStage = s.unlockedStages.find(st => st.cleared && !runtime.failedStages[st.id]) || s.unlockedStages[0];
+          if (safeStage && safeStage.id !== target.id) {
+            if (now - (runtime._lastWepGateLogAt || 0) > 120000) {
+              runtime._lastWepGateLogAt = now;
+              log(`🛡 [先刷低关攒装备] 当前均级 Lv.${curAvgLv} 但全队武器均级仅 Lv.${avgWepLv}（建议 ≥Lv.${Math.ceil(curAvgLv - 4)}），先稳刷「${safeStage.name}」普通本刷高阶武器再冲「${target.name}」！`);
+            }
+            target = safeStage;
+          }
+        }
         if (target && !target.selected && now - runtime.lastClickAt >= 1200) {
           const clicked = await page.evaluate((id) => {
             const btn = document.querySelector(`#map-cards button.regional-node[data-dungeon="${id}"]`);
@@ -3052,7 +3110,7 @@ async function stepFSM(ctx) {
           }, cfg.difficulty);
           if (changed) {
             runtime.lastClickAt = now;
-            log(`⚙ 锁定难度为「${cfg.difficulty === "normal" ? "普通(2.15×经验)" : cfg.difficulty === "hard" ? "困难" : cfg.difficulty}」`);
+            log(`⚙ 锁定难度为「${cfg.difficulty === "normal" ? "普通(2.15×经验)" : cfg.difficulty === "easy" ? "简单(低门槛·仅0.46×经验)" : cfg.difficulty === "hard" ? "困难" : cfg.difficulty}」`);
             return;
           }
         }
@@ -5407,6 +5465,8 @@ async function handleApi(ctx, pathname, body) {
   } else if (pathname === "/api/clear-fails") {
     runtime.failedStages = {};
     runtime.levelGatedStages = {};
+    cfg.s1FailedStages = {};
+    saveConfig();
     log("🔓 已清除失败/等级锁定关卡，重新允许推图尝试");
   } else if (pathname === "/api/prepare-now") {
     runtime.wantManualPrepare = true;
