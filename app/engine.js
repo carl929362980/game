@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.56.1";
+const VER = "2.57.0";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -3869,16 +3869,24 @@ async function executeCraftArbDOM(ctx, recipeName, qty, opts = {}) {
       }
     }
 
-    // 2) v2.54.0 严格限定在 section.forge-window 内部点页签(#data-forge-tab)、输 #workshop-search、点 .workshop-catalog 格子！
-    await page.evaluate((rn) => {
+    // 2) v2.57.0 用 Playwright 真实鼠标点击(isTrusted:true) 切到工坊「药剂/道具」页签（解决 data-remote-key 按钮合成 click 切不过去停留在「装备」页签的问题！）
+    const wantForgeTab = /整备包/.test(recipeName || "") ? "supplies" : "potions";
+    try {
+      const tabLoc = page.locator(`section.forge-window button[data-forge-tab="${wantForgeTab}"]`).first();
+      if (await tabLoc.count() > 0) {
+        await tabLoc.click({ timeout: 2500 });
+        await page.waitForTimeout(450);
+      }
+    } catch (e) { }
+    const tabSwitched = await page.evaluate((wt) => {
       const fw = document.querySelector('section.forge-window[data-ws-route="forge"], section.forge-window, [role="dialog"][aria-label="工坊"]');
-      if (!fw) return;
-      const isKit = /整备包/.test(rn || "");
-      const tab = fw.querySelector(isKit ? 'button[data-forge-tab="supplies"]' : 'button[data-forge-tab="potions"]')
-        || Array.from(fw.querySelectorAll("button")).find(b => !b.disabled && (isKit ? /^(道具|补给|消耗|材料|全部)$/ : /^药剂$/).test((b.textContent || "").trim()));
-      if (tab) tab.click();
-    }, recipeName);
-    await page.waitForTimeout(550);
+      if (!fw) return false;
+      const b = fw.querySelector(`button[data-forge-tab="${wt}"]`);
+      if (b && b.getAttribute("aria-pressed") === "true") return true;
+      if (b) b.click();
+      return true;
+    }, wantForgeTab);
+    await page.waitForTimeout(tabSwitched ? 450 : 600);
 
     const pickedRecipe = await page.evaluate(async (target) => {
       const fw = document.querySelector('section.forge-window[data-ws-route="forge"], section.forge-window, [role="dialog"][aria-label="工坊"]');
@@ -4663,6 +4671,12 @@ async function pollMarketData(ctx) {
           }
           return;
         }
+      }
+
+      // v2.57.0 城镇空闲时立刻自动巡检一次「游戏向导」（即使当前暂停刷本也会马上查清并自动领取所有可领奖励！）
+      if (canTownTrade && !runtime._guideAutoRunV257) {
+        runtime._guideAutoRunV257 = true;
+        await autoCheckGuide(ctx);
       }
 
       // v2.56.0 实盘自动套利/高抛/囤能常驻开启且取消手动单笔上限，完全按可用资金动态出单（不再因误取消勾选停摆！）
