@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.58.1";
+const VER = "2.59.0";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -1815,8 +1815,21 @@ async function autoCheckGuide(ctx) {
   }
 }
 
+function getMinsUntil22Reset() {
+  const bj = new Date(Date.now() + 8 * 3600 * 1000);
+  const curMin = bj.getUTCHours() * 60 + bj.getUTCMinutes();
+  const resetMin = 22 * 60; // 北京时间 22:00 每日免费重置 600 体力
+  return curMin < resetMin ? (resetMin - curMin) : (24 * 60 - curMin + resetMin);
+}
+
 async function autoBuyAndUseFatigueCard(ctx) {
   const { page, runtime, log } = ctx;
+  const minsToReset = getMinsUntil22Reset();
+  // 距离 22:00 免费重置 ≤ 120 分钟(20:00~21:59)：连免费库存卡也别浪费，直接切经商等 22:00 白嫖 600 体力！
+  if (minsToReset <= 120) {
+    log(`⏰ 距离 22:00 免费重置体力仅剩 ${minsToReset} 分钟（≤2小时），暂不购用体力重置卡避免打不完白亏，先切经商模式等 22:00 自动满体！`);
+    return false;
+  }
   runtime.tradingLock = true;
   try {
     // v2.19.6: 精确操作「出征」(#mobile-depart) 面板内 [data-supply-row="fatigue"]：
@@ -1900,6 +1913,12 @@ async function autoBuyAndUseFatigueCard(ctx) {
     let boughtNow = false;
 
     if (info.count <= 0) {
+      // v2.59.0 距离 22:00 免费重置体力 ≤ 210 分钟（18:30~21:59，3.5 小时内打不完 600 体力=30 局）：绝不花 0.20 金币买卡！
+      if (minsToReset <= 210) {
+        log(`⏰ 距离 22:00 免费重置体力仅剩 ${minsToReset} 分钟（≤3.5小时，600 体力打不完），跳过 0.20 金买卡防浪费，先切经商赚钱等 22:00 白嫖满体！`);
+        await closeDepartModal();
+        return false;
+      }
       // v2.23.0 左脚踩右脚飞轮：金币不留底压舱（≥0.20金立刻买体力卡冲级！）；若金币 < 0.20 但经商铜钱够补齐差额（留 ≥1,500 铜继续滚雪球），立刻自动买金→买体力卡无缝续冲！
       if (curGoldBal < 0.20) {
         const curCopNow = Number((runtime.marketData && runtime.marketData.copper) || 0);
@@ -3021,9 +3040,10 @@ async function stepFSM(ctx) {
       const needFat = cfg.difficulty === "hard" ? Math.max(25, cfg.minFatigue) : cfg.minFatigue;
       const fatOverrideActive = now < (runtime._fatigueOverrideUntil || 0);
       if (s.fatigue !== null && s.fatigue < needFat && !fatOverrideActive) {
-        // v2.38.0 永动机自动续体力卡：重试间隔压到 3 分钟，先用免费库存重置卡，用完有 ≥0.20 金自动买卡续 600 体力绝不空等！
+        // v2.59.0 永动机自动续体力卡 + 22:00 重置前防浪费保护（≤2小时不连免费卡也不用、≤3.5小时绝不花0.20金买卡，直接切经商等 22:00 免费 600 体力！）
         if (runtime._fatCardVer !== VER) { runtime._fatCardVer = VER; runtime._lastFatigueCardAt = 0; }
-        if (cfg.autoBuyFatigueCard && now - (runtime._lastFatigueCardAt || 0) > 180000) {
+        const minsTo22 = getMinsUntil22Reset();
+        if (cfg.autoBuyFatigueCard && minsTo22 > 120 && now - (runtime._lastFatigueCardAt || 0) > 180000) {
           runtime._lastFatigueCardAt = now;
           runtime.fsm = "PREFLIGHT";
           runtime.status = "🎫 体力已空，自动检查/购用「体力重置卡」恢复 600 体力…";
