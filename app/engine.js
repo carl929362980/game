@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.51.0";
+const VER = "2.51.1";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -341,6 +341,14 @@ async function closeMarketModalOnly(page) {
           }
         }
       }
+      // 顺手清掉交易/操作完成后残留的「操作完成 → 知道了」提示窗
+      for (const b of Array.from(document.querySelectorAll("button"))) {
+        if (b.disabled || b.hidden || b.closest(".regional-map-modal") || b.closest(".wallet-panel")) continue;
+        const r = b.getBoundingClientRect();
+        if (r.width > 20 && r.height > 14 && /^知道了$/.test((b.textContent || "").trim())) {
+          try { b.click(); } catch (e) { }
+        }
+      }
     });
     await page.waitForTimeout(300);
   } catch (e) { }
@@ -365,11 +373,11 @@ async function closeWorkspaceModals(page) {
           try { b.click(); } catch (e) { }
         }
       }
-      const txtBtns = Array.from(document.querySelectorAll('footer button, [role="dialog"] button'));
+      const txtBtns = Array.from(document.querySelectorAll('footer button, [role="dialog"] button, button'));
       for (const b of txtBtns) {
         if (b.closest(".regional-map-modal") || b.closest(".wallet-panel")) continue;
         const r = b.getBoundingClientRect();
-        if (!b.disabled && r.width > 0 && /^关闭窗口$|^关闭$|^返回旅途/.test((b.textContent || "").trim())) {
+        if (!b.disabled && r.width > 0 && /^关闭窗口$|^关闭$|^返回旅途|^知道了$/.test((b.textContent || "").trim())) {
           try { b.click(); } catch (e) { }
         }
       }
@@ -664,6 +672,11 @@ async function autoPrepareAndSalvage(ctx) {
           }
           cancelBtn.click();
           return "cancelled";
+        }
+        const gotItBtn = btns.find(b => /^知道了$/.test((b.textContent || "").trim()));
+        if (gotItBtn) {
+          gotItBtn.click();
+          return "dismissed_info";
         }
         return "";
       }, allowConfirm);
@@ -2603,8 +2616,16 @@ async function stepFSM(ctx) {
       runtime._energyBuyFailStreak = 0;
     }
 
-    // ③ 副本战斗中
+    // ③ 副本战斗中（先自动顺手关掉可能挡屏的「操作完成 → 知道了」残余提示弹窗，绝不挡视线！）
     if (s.inDungeon) {
+      await page.evaluate(() => {
+        const b = Array.from(document.querySelectorAll("button")).find(x => {
+          if (x.disabled || x.hidden || x.closest(".wallet-panel") || x.closest(".ew-human-check")) return false;
+          const r = x.getBoundingClientRect();
+          return r.width > 24 && r.height > 14 && /^知道了$/.test((x.textContent || "").trim());
+        });
+        if (b) b.click();
+      }).catch(() => {});
       runtime.fsm = "IN_DUNGEON";
       runtime.alertLevel = "normal";
       const elapsedSec = runtime.dungeonStartAt ? Math.floor((now - runtime.dungeonStartAt) / 1000) : 0;
