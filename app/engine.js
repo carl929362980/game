@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.55.1";
+const VER = "2.56.0";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -4641,22 +4641,24 @@ async function pollMarketData(ctx) {
         }
       }
 
-      // v2.25.0 极速高频套利：全局交易冷却从 45s 压到 8s，抓住每一个瞬时套利窗口绝不白等！
+      // v2.56.0 实盘自动套利/高抛/囤能常驻开启且取消手动单笔上限，完全按可用资金动态出单（不再因误取消勾选停摆！）
+      if (!cfg.autoArbLive) {
+        cfg.autoArbLive = true;
+        saveConfig();
+      }
       let didArb = false;
-      if (merchantActive && cfg.autoArbLive && canDomTrade && now - (runtime._lastArbAt || 0) > 8000) {
+      if (merchantActive && canDomTrade && now - (runtime._lastArbAt || 0) > 8000) {
         if (!runtime._arbCooldowns) runtime._arbCooldowns = {};
         if (!runtime._arbPositions) runtime._arbPositions = {};
-        const maxBudget = Math.max(100, Number(cfg.arbMaxCopper ?? (isPreLaunch ? 1500 : 5000)));
         const curCop = Number(runtime.marketData.copper || 0);
         const totalEst = Math.max(curCop, Number(runtime.marketData.totalEstCopper || curCop));
-        // v2.22.0 钱生钱动态资金引擎：取消死板固定门槛（不再因为 curCop<3500 把自己困死，也不再单笔只买 5 个赚 4 铜！）
-        //  - dynReserve：始终留 20% 现金（下限 400、上限 3000 铜）保底，其余 80% 全自动滚雪球；
-        //  - dynOrderBudget：单笔仓位随可用资金动态放大（可用资金的 40%，下限 300 铜、上限面板单笔上限），越赚买得越多！
+        // v2.56.0 钱生钱动态资金引擎：取消手动单笔封顶，留足动态周转底仓后按可用资金 40% 自动滚雪球！
         const dynReserve = isPreLaunch
           ? Math.max(0, Number(cfg.convertKeepCopper ?? 1000))
           : Math.max(400, Math.min(3000, Math.round(curCop * 0.20)));
         const availCop = Math.max(0, curCop - dynReserve);
-        const dynOrderBudget = Math.max(300, Math.min(maxBudget, Math.round(availCop * 0.40)));
+        const dynOrderBudget = Math.max(300, Math.round(availCop * 0.40));
+        const maxBudget = Math.max(1500, availCop);
         const keepCop = dynReserve;
         const minSurplus = isPreLaunch ? 300 : 120;
 

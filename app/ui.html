@@ -224,11 +224,8 @@
         <span style="font-weight:700;color:#9fe09a;font-size:12px">🏪 经商模式 · 300 池实时套利/高抛机会榜</span>
         <span style="font-size:10.5px;color:#8ab896" id="v-arb-cnt">扫描中…</span>
       </div>
-      <div class="row">
-        <label style="display:flex;align-items:center;gap:4px;cursor:pointer;color:#ffb9a8;font-size:11.5px">
-          <input id="chk-arb-live" type="checkbox" /> 实盘自动吃差价（单笔上限）
-        </label>
-        <input id="inp-arb-cap" type="number" value="1500" min="200" style="width:68px" title="单笔套利最大花费铜钱" />
+      <div class="row" style="font-size:11px;color:#9fe09a">
+        <span>⚡ 实盘自动套利 / 高抛 / 囤能已常驻开启（按可用资金动态出单）</span>
       </div>
       <div id="v-arb-list" style="display:flex;flex-direction:column;gap:4px;max-height:130px;overflow-y:auto">
         <div style="color:#7c9c85;font-size:11px">每 15 秒扫描全市场 300 池价差与暴涨持仓…</div>
@@ -374,8 +371,6 @@
         convertMaxEnPrice: Math.max(100, parseInt($("inp-max-en").value, 10) || 2500),
         autoMerchantOnNoFatigue: $("chk-merch").checked,
         autoBuyFatigueCard: $("chk-buy-fat").checked,
-        autoArbLive: $("chk-arb-live").checked,
-        arbMaxCopper: Math.max(200, parseInt($("inp-arb-cap").value, 10) || 1500),
       });
     }
 
@@ -396,8 +391,6 @@
     $("inp-max-en").addEventListener("change", pushCfg);
     $("chk-merch").addEventListener("change", pushCfg);
     $("chk-buy-fat").addEventListener("change", pushCfg);
-    $("chk-arb-live").addEventListener("change", pushCfg);
-    $("inp-arb-cap").addEventListener("change", pushCfg);
     $("btn-prep-now").addEventListener("click", () => post("/api/prepare-now"));
     $("btn-clear-fail").addEventListener("click", () => post("/api/clear-fails"));
     $("btn-shot").addEventListener("click", () => post("/api/debug-shot"));
@@ -657,8 +650,6 @@
           if (d.cfg.convertMaxEnPrice != null) $("inp-max-en").value = d.cfg.convertMaxEnPrice;
           $("chk-merch").checked = d.cfg.autoMerchantOnNoFatigue !== false;
           $("chk-buy-fat").checked = !!d.cfg.autoBuyFatigueCard;
-          $("chk-arb-live").checked = !!d.cfg.autoArbLive;
-          if (d.cfg.arbMaxCopper != null) $("inp-arb-cap").value = d.cfg.arbMaxCopper;
         }
 
         if (d.beepSeq > lastBeepSeq) {
