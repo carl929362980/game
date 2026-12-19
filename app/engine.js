@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.51.1";
+const VER = "2.52.0";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -551,9 +551,9 @@ async function autoSetupPartyAndCircuit(ctx) {
       await page.waitForTimeout(300);
     }
 
-    // v2.36.0 一次性自动配置冰火双C主力队「电路战术」：
-    //  - 磐玥(5) & 烬(0) → 恢复角色推荐 + 贴身压制（前排嘲讽抗伤 / 近战赤焰爆发）
-    //  - 霜(1) → 恢复角色推荐（冰系控场+远程/碎冰联动）
+    // v2.52.0 一次性自动配置冰火双C主力队「电路战术」：
+    //  - 磐玥(5) → 恢复角色推荐 + 贴身压制（唯一主T前排嘲讽吃技能）
+    //  - 烬(0) & 霜(1) → 恢复角色推荐（双C正常走位躲扇形喷火/重锤AOE，严禁374血近战C贴身压制白送！）
     //  - 祈禾(7) → 恢复角色推荐 + 守护协作（贴身保人治疗+回能增益）
     if (!ctx.cfg.s1TacticsApplied) {
       const openedTac = await page.evaluate(() => {
@@ -565,7 +565,7 @@ async function autoSetupPartyAndCircuit(ctx) {
         await page.waitForTimeout(650);
         const plan = [
           { id: "5", name: "磐玥", tactic: "贴身压制" },
-          { id: "0", name: "烬", tactic: "贴身压制" },
+          { id: "0", name: "烬", tactic: "" },
           { id: "1", name: "霜", tactic: "" },
           { id: "7", name: "祈禾", tactic: "守护协作" },
         ];
@@ -607,7 +607,7 @@ async function autoSetupPartyAndCircuit(ctx) {
         if (appliedCnt >= 4) {
           ctx.cfg.s1TacticsApplied = true;
           ctx.saveConfig();
-          log(`🧠 [最优电路战术] 已为冰火双C全队 ${appliedCnt} 人自动配好最优战术（磐玥/烬：贴身压制 · 霜：官方推荐 · 祈禾：守护协作）！`);
+          log(`🧠 [最优电路战术] 已为冰火双C全队 ${appliedCnt} 人自动配好最优战术（磐玥：贴身压制 · 烬/霜：官方推荐防吃AOE · 祈禾：守护协作）！`);
         } else if (appliedCnt > 0) {
           log(`⚠ [最优电路战术] 仅匹配到 ${appliedCnt}/4 人（等待换阵完成后补齐剩余成员战术）`, "WARN");
         }
@@ -2748,6 +2748,12 @@ async function stepFSM(ctx) {
         return;
       }
 
+      // v2.52.0 一次性迁移：修复「烬」此前挂「贴身压制」钻火海暴毙问题，回城强制刷新 4 人战术
+      if (!cfg.s1V2520FixJinTactics) {
+        cfg.s1V2520FixJinTactics = true;
+        cfg.s1TacticsApplied = false;
+        saveConfig();
+      }
       if (cfg.autoParty4 && (!runtime.partyCheckedOnce || !cfg.s1LineupLongApplied || !cfg.s1TacticsApplied) && !s.mapOpen) {
         runtime.fsm = "PREFLIGHT";
         runtime.status = "👥 自动编队（磐玥+胧+祈禾+曜翎）与电路自动控制…";
@@ -2990,15 +2996,20 @@ async function stepFSM(ctx) {
             log(`ℹ [跨章检测] 暂未切入第 ${nextChapIdx + 1} 章（原因:${moved?.reason || "?"} · 按钮:${moved?.bt || "-"} · 小镇:${moved?.tt || "-"}）`);
           }
         }
-        // v2.9.0 智能战力解禁：翻车过的关卡必须等「全队均级真正提升 ≥0.8 级」或「稳刷赢满 5 局且满 60 分钟(换装提战)」才再冲，彻底杜绝同级反复送 20 体力！
+        // v2.52.0 分级智能战力解禁：
+        //  - 14 级及以上高难本（如 2-2 赤炼工坊限时波次检验）翻车后，必须等「全队均级提升 ≥1.8 级(+2级)」或「稳刷前关赢满 8 局且满 90 分钟(刷出高阶武器换装)」才再冲！
+        //  - 低级本保持 ≥0.8 级 / 5 局且 60 分钟解禁，彻底杜绝卡关期反复送 20 体力+耗时 10 分钟白打！
         for (const [fid, info] of Object.entries(runtime.failedStages || {})) {
           const failLv = Number(info && (info.failAvgLv ?? info.avgLv) || 0);
-          const leveledUp = curAvgLv > 0 && failLv > 0 && curAvgLv >= failLv + 0.8;
+          const needLvDelta = failLv >= 14 ? 1.8 : 0.8;
+          const needWins = failLv >= 14 ? 8 : 5;
+          const needWaitMs = failLv >= 14 ? (90 * 60 * 1000) : (60 * 60 * 1000);
+          const leveledUp = curAvgLv > 0 && failLv > 0 && curAvgLv >= failLv + needLvDelta;
           const elapsed = info && info.failAtMs ? (now - info.failAtMs) : Infinity;
           const winsSince = info && Number.isFinite(info.winCountAtFail) ? (runtime.winCount - info.winCountAtFail) : 99;
-          if (leveledUp || (winsSince >= 5 && elapsed >= 60 * 60 * 1000)) {
+          if (leveledUp || (winsSince >= needWins && elapsed >= needWaitMs)) {
             delete runtime.failedStages[fid];
-            log(`🔄 ${leveledUp ? `全队已从 Lv.${failLv} 升至 Lv.${curAvgLv}` : "稳刷 5 局换装提战完成"}，重新解禁冲关「${(info && info.name) || ("#" + fid)}」(#${fid})！`);
+            log(`🔄 ${leveledUp ? `全队已从 Lv.${failLv} 升至 Lv.${curAvgLv}` : `稳刷 ${needWins} 局换装提战完成`}，重新解禁冲关「${(info && info.name) || ("#" + fid)}」(#${fid})！`);
           }
         }
         let target = null;
@@ -3907,14 +3918,7 @@ async function pollMarketData(ctx) {
       if (runtime.marketData._poolDiag) delete runtime.marketData._poolDiag;
       if (runtime.marketData._gearDiag) delete runtime.marketData._gearDiag;
       if (runtime.marketData._potionHudDiag) delete runtime.marketData._potionHudDiag;
-      // v2.51.0 预约本局回城立刻执行一次干净的 4 人「一键配装 + 图纸自动学习」，并解禁此前空药翻车的 2-2 赤炼工坊！
-      if (!runtime._v2510PrepQueued) {
-        runtime._v2510PrepQueued = true;
-        runtime.wantManualPrepare = true;
-        if (runtime.failedStages && runtime.failedStages["10"]) {
-          delete runtime.failedStages["10"];
-        }
-      }
+      // v2.52.0 已移除 v2.51.0 的强制解禁 #10 逻辑，交由分级 failedStages 机制按等级/换装节奏稳步冲关
       runtime.marketData.poolsById = byId;
       const gp = matchPool(pools, "gold");
       runtime.marketData.goldPool = gp ? {
@@ -4667,7 +4671,7 @@ async function pollMarketData(ctx) {
             { id: "alk-common-2", name: "硫火砂", maxBuy: 0, maxBudget: 600, batchMax: 25, tpMult: 1.08, keepMin: 0, reserveCop: dynReserve },
             { id: "alk-essence-2", name: "赤硫精", maxBuy: 0, maxBudget: 600, batchMax: 20, tpMult: 1.08, keepMin: 0, reserveCop: dynReserve },
             { id: "awakening-dust", name: "凝辉砂", maxBuy: 0, maxBudget: 800, batchMax: 30, tpMult: 1.08, keepMin: 10, reserveCop: dynReserve },
-            { id: "potion-energy", name: "蓝瓶·基础", maxBuy: 0, maxBudget: 800, batchMax: 15, tpMult: 1.08, keepMin: 2, reserveCop: dynReserve },
+            { id: "potion-energy", name: "蓝瓶·基础", maxBuy: 0, maxBudget: 800, batchMax: 15, tpMult: 1.08, keepMin: 8, reserveCop: dynReserve },
             { id: "potion-energy-40", name: "蓝瓶·高阶", maxBuy: 0, maxBudget: 1500, batchMax: 12, tpMult: 1.08, keepMin: 2, reserveCop: dynReserve },
           ];
           if (now - (runtime._lastWaveTradeAt || 0) > 20000) {
@@ -4703,7 +4707,7 @@ async function pollMarketData(ctx) {
           }
         }
 
-        // 策略 0-POTION（v2.47.1 刷本防断药自动补血瓶：当可交易血瓶·基础 < 5 且单价 ≤ 85 铜、铜钱 ≥ 800 时，自动从资源池低价补足至 10 瓶，确保进图永远满血瓶不翻车！）
+        // 策略 0-POTION（v2.52.0 刷本防断药双补给：血瓶·基础 < 5 自动补至 10 瓶；蓝瓶·基础 < 3 自动补至 6 瓶，确保 R 血瓶与 T 能量瓶永远不断档！）
         if (!didArb && !isPreLaunch && curCop >= 800 && now - (runtime._lastHpPotBuyAt || 0) > 120000) {
           const hpPotP = byId["potion-health"];
           const heldHp = invList.find(x => x.id === "potion-health");
@@ -4720,6 +4724,27 @@ async function pollMarketData(ctx) {
                 runtime.marketData.tradeCount++;
                 ledger.buyCopper += estCost;
                 log(`✅ [血瓶补给到账] 血瓶·基础 +${needHp}（库存 ~${curHpQty + needHp} 瓶），下局满药开打！`);
+              }
+              didArb = true;
+            }
+          }
+        }
+        if (!didArb && !isPreLaunch && curCop >= 1200 && now - (runtime._lastEnPotBuyAt || 0) > 120000) {
+          const enPotP = byId["potion-energy"];
+          const heldEnPot = invList.find(x => x.id === "potion-energy");
+          const curEnPotQty = heldEnPot ? heldEnPot.qty : 0;
+          if (enPotP && enPotP.hasLiquidity && enPotP.price > 0 && enPotP.price <= 150 && curEnPotQty < 3) {
+            const needEn = Math.min(5, 6 - curEnPotQty);
+            const estCost = Math.round(enPotP.price * needEn * 1.15);
+            if (curCop - estCost >= 600) {
+              runtime._lastArbAt = now;
+              runtime._lastEnPotBuyAt = now;
+              log(`💧 [刷本防断蓝补蓝瓶] 当前蓝瓶·基础仅 ${curEnPotQty} 瓶（现价 ${Math.round(enPotP.price)} 铜），自动补购 ×${needEn} 至 6 瓶防奶妈/C位空蓝！`);
+              const ok = await executeResourceTradeDOM(ctx, "potion-energy", "蓝瓶·基础", "buy", needEn);
+              if (ok) {
+                runtime.marketData.tradeCount++;
+                ledger.buyCopper += estCost;
+                log(`✅ [蓝瓶补给到账] 蓝瓶·基础 +${needEn}（库存 ~${curEnPotQty + needEn} 瓶），下局满蓝开打！`);
               }
               didArb = true;
             }
