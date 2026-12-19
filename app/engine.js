@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.58.0";
+const VER = "2.58.1";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -708,9 +708,15 @@ async function autoPrepareAndSalvage(ctx) {
           for (let sw = 0; sw < 4; sw++) {
             if (t.go === "gear") {
               await page.evaluate(() => {
-                const pTab = document.querySelector('button[data-gear-toggle="gear"]')
-                  || Array.from(document.querySelectorAll(".ws-content button, .gear-panel button")).find(b => !b.disabled && /^人物$/.test((b.textContent || "").trim()));
-                if (pTab) pTab.click();
+                // v2.58.1 修复同款开关 Bug：绝不对已是 aria-pressed="true" 的「人物 V」重复点击（此前导致人物面板被点关，一键配装配装:0！）
+                const toggleGear = document.querySelector('button[data-gear-toggle="gear"]');
+                if (toggleGear && !toggleGear.disabled && toggleGear.getAttribute("aria-pressed") !== "true") {
+                  toggleGear.click();
+                } else if (!toggleGear) {
+                  const pTab = Array.from(document.querySelectorAll(".ws-content button, .gear-panel button"))
+                    .find(b => !b.disabled && /^人物$/.test((b.textContent || "").trim()) && b.getAttribute("aria-pressed") !== "true");
+                  if (pTab) pTab.click();
+                }
               });
               await page.waitForTimeout(250);
             }
@@ -1335,10 +1341,10 @@ async function autoPrepareAndSalvage(ctx) {
           });
           await page.waitForTimeout(350);
 
-          // v2.51.0 清理保护：只回收淘汰低级装（当队均 < Lv.25 时把 #bag-level-max 设为 maxHeroLv-5，绝不误回收刚刷到的第2章 Lv.10~15 蓝/绿装！）
+          // v2.58.1 二章装回收保护：Lv.22 前最多只回收 ≤ Lv.9 的第 1 章旧装（防止 Lv.17 时把 2-1 刚掉的 Lv.10~11 武器/副手误当低级装回收掉！）
           const teamLvsS = (ctx.runtime.snap && Array.isArray(ctx.runtime.snap.heroLvs) && ctx.runtime.snap.heroLvs.length > 0) ? ctx.runtime.snap.heroLvs : [15];
           const maxLvS = Math.max(...teamLvsS);
-          const safeMaxSalvageLv = maxLvS < 25 ? Math.max(8, maxLvS - 5) : 0;
+          const safeMaxSalvageLv = maxLvS < 22 ? Math.min(9, Math.max(7, maxLvS - 6)) : (maxLvS < 30 ? Math.max(11, maxLvS - 6) : 0);
           if (safeMaxSalvageLv > 0) {
             await page.evaluate((capLv) => {
               const inp = document.querySelector("#bag-level-max");
@@ -3223,9 +3229,10 @@ async function stepFSM(ctx) {
           if (!runtime.failedStages[st.id] && !runtime.levelGatedStages[st.id]) { target = st; break; }
         }
         if (!target) target = s.unlockedStages[0];
-        // v2.53.0「先刷低关攒装备再冲高难关」保护：
-        // 若本章已有更低/稳过关卡，但全队均级 ≥13 且平均武器等级落后等级 ≥4.5 级（如 Lv.15 拿 Lv.7.5 武器），先稳刷低关刷出二章高阶武器再挑战未通关高难关！
+        // v2.58.1「先刷低关攒装备再冲高难关」保护（按章节掉落上限封顶，防止 2-1 最高只掉 Lv.11 武器却死等 Lv.13 武器造成死锁！）
         const avgWepLv = Number(cfg.s1AvgWeaponLv || 0);
+        const curChapDropCap = curChapIdx === 1 ? 10.5 : (curChapIdx === 2 ? 16 : 99);
+        const needWepLv = Math.min(curChapDropCap, curAvgLv - 4.5);
         if (
           target &&
           s.unlockedStages.length >= 2 &&
@@ -3233,13 +3240,13 @@ async function stepFSM(ctx) {
           !target.cleared &&
           curAvgLv >= 13 &&
           avgWepLv > 0 &&
-          avgWepLv <= curAvgLv - 4.5
+          avgWepLv < needWepLv
         ) {
           const safeStage = s.unlockedStages.find(st => st.cleared && !runtime.failedStages[st.id]) || s.unlockedStages[0];
           if (safeStage && safeStage.id !== target.id) {
             if (now - (runtime._lastWepGateLogAt || 0) > 120000) {
               runtime._lastWepGateLogAt = now;
-              log(`🛡 [先刷低关攒装备] 当前均级 Lv.${curAvgLv} 但全队武器均级仅 Lv.${avgWepLv}（建议 ≥Lv.${Math.ceil(curAvgLv - 4)}），先稳刷「${safeStage.name}」普通本刷高阶武器再冲「${target.name}」！`);
+              log(`🛡 [先刷低关攒装备] 当前均级 Lv.${curAvgLv} 但全队武器均级仅 Lv.${avgWepLv}（需 ≥Lv.${needWepLv}），先稳刷「${safeStage.name}」普通本刷齐本章武器再冲「${target.name}」！`);
             }
             target = safeStage;
           }
