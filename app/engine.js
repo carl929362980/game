@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.53.0";
+const VER = "2.54.0";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -1299,25 +1299,45 @@ async function autoPrepareAndSalvage(ctx) {
             await page.waitForTimeout(250);
           }
 
-          // v2.9.9 终极官方流程：按品质筛选 #bag-quality (普通/精良/稀有) → 点 #multi-sale-all (跨全部页一键全选可回收装，自动跳过已装备/锁定/绑定！) → 点右侧「回收 · N 铜钱」→ 点二次确认！
+          // v2.54.0 绑定 Playwright 原生 confirm 弹窗自动确认器（只放行「回收/出售/确认/批量」，严禁放行「丢弃/销毁/删除角色」！）
+          // 根治此前 Playwright 默认取消 window.confirm() 导致 #multi-sale-submit「回收 · 2.27K 铜钱」静默失败、111件绿装反复假清理的致命漏钱 Bug！
+          if (!page._ewDialogBound) {
+            page._ewDialogBound = true;
+            page.on("dialog", async (dialog) => {
+              const msg = String(dialog.message() || "");
+              try {
+                if (/回收|出售|卖掉|批量|拆解|确认|确定|处理/.test(msg) && !/丢弃|销毁|删除角色|重置账号|解散/.test(msg)) {
+                  ctx.runtime._lastNativeDialogAccepted = `${dialog.type()}:${msg.slice(0, 30)}`;
+                  await dialog.accept();
+                } else {
+                  await dialog.dismiss();
+                }
+              } catch (e) { }
+            });
+          }
+
+          // v2.54.0 官方按品质全页回收：精准点击品质下拉选择「普通/精良」→ 点 #multi-sale-all → 点 #multi-sale-submit 回收并确认原生/DOM 弹窗！
           const rarities = includeBlue ? ["common", "fine", "rare"] : ["common", "fine"];
           const rarLabel = { common: "白装", fine: "绿装", rare: "蓝装" };
+          const rarOptText = { common: "普通", fine: "精良", rare: "稀有" };
           let totalBatches = 0;
           for (const rar of rarities) {
             await dismissConfirmPopup(false);
             // 先清空上次勾选
             await page.evaluate(() => { const cl = document.querySelector("#multi-sale-clear"); if (cl && !cl.disabled) cl.click(); });
             await page.waitForTimeout(200);
-            // 优先在 #inventory-panel 内精准匹配品质选择器（绝不误点页面其他区域的「普通」按钮！），兜底直接改 #bag-quality
-            const setOk = await page.evaluate(async (val) => {
+            // 优先在 #inventory-panel 内精准匹配品质选择器（允许带 ▾ 箭头与空白），兜底直接改 #bag-quality
+            const setOk = await page.evaluate(async ({ val, optTxt }) => {
               const invRoot = document.querySelector("#inventory-panel, .inventory-panel");
               const sel = document.querySelector("#bag-quality");
               const qBtn = invRoot && Array.from(invRoot.querySelectorAll("button"))
-                .find(b => !b.disabled && !b.hidden && !b.classList.contains("bag-item") && /^(品质|全部品质|普通|精良|稀有|史诗|传说)$/.test((b.textContent || "").trim()) && b.getBoundingClientRect().width > 0);
+                .find(b => !b.disabled && !b.hidden && !b.classList.contains("bag-item") && /^(品质|全部品质|普通|精良|稀有|史诗|传说)(\s*[▾▼⌄])?$/.test((b.textContent || "").trim()) && b.getBoundingClientRect().width > 0);
               if (qBtn) {
                 qBtn.click();
-                await new Promise(r => setTimeout(r, 250));
-                const opt = document.querySelector(`.ew-select-picker button[role="option"][data-value="${val}"]`);
+                await new Promise(r => setTimeout(r, 280));
+                const opt = document.querySelector(`.ew-select-picker button[role="option"][data-value="${val}"]`)
+                  || Array.from(document.querySelectorAll('.ew-select-picker button, [role="listbox"] button, [role="option"]'))
+                    .find(o => !o.disabled && new RegExp("^" + optTxt + "$").test((o.textContent || "").trim()));
                 if (opt && !opt.disabled) { opt.click(); return true; }
                 const xBtn = document.querySelector('.ew-select-picker button[aria-label="取消"], .ew-select-picker header button');
                 if (xBtn) xBtn.click();
@@ -1327,7 +1347,7 @@ async function autoPrepareAndSalvage(ctx) {
               sel.dispatchEvent(new Event("input", { bubbles: true }));
               sel.dispatchEvent(new Event("change", { bubbles: true }));
               return true;
-            }, rar);
+            }, { val: rar, optTxt: rarOptText[rar] || rar });
             if (!setOk) break;
             await page.waitForTimeout(450);
 
@@ -1346,8 +1366,14 @@ async function autoPrepareAndSalvage(ctx) {
             const picked = mCnt ? parseInt(mCnt[1], 10) : 0;
             if (picked <= 0) continue;
 
-            // 点击右下角多选操作区的「回收 · N 铜钱」按钮
+            // 点击右下角多选操作区的 #multi-sale-submit（「回收 · N 铜钱」）
+            ctx.runtime._lastNativeDialogAccepted = "";
             const soldText = await page.evaluate(() => {
+              const direct = document.querySelector("#multi-sale-submit");
+              if (direct && !direct.disabled && !direct.hidden && direct.getBoundingClientRect().width > 0) {
+                direct.click();
+                return (direct.textContent || "").trim();
+              }
               const btns = Array.from(document.querySelectorAll("button")).filter(b => {
                 if (b.disabled || b.hidden) return false;
                 const st = window.getComputedStyle(b);
@@ -1360,20 +1386,28 @@ async function autoPrepareAndSalvage(ctx) {
               return "";
             });
             if (soldText) {
-              // 轮询最多 1.5 秒等待回收二次确认框出现，避免弹出稍慢导致漏点确认「假清理」！
-              let popRes = "";
-              for (let w = 0; w < 5; w++) {
+              // 轮询最多 1.5 秒等待回收二次确认框出现（支持 DOM 弹窗 + 原生 window.confirm）
+              let popRes = ctx.runtime._lastNativeDialogAccepted || "";
+              for (let w = 0; w < 5 && !popRes; w++) {
                 await page.waitForTimeout(300);
+                if (ctx.runtime._lastNativeDialogAccepted) {
+                  popRes = ctx.runtime._lastNativeDialogAccepted;
+                  break;
+                }
                 popRes = await dismissConfirmPopup(true);
-                if (popRes) break;
               }
-              if (!popRes && !ctx.runtime._recycleConfirmDiag) {
-                ctx.runtime._recycleConfirmDiag = true;
+              // 若既无原生弹窗又无 DOM 弹窗，核查选中数是否已清空（部分场景直接点击即提交）
+              await page.waitForTimeout(500);
+              const remSummary = await page.evaluate(() => (document.querySelector("#multi-sale small")?.textContent || "").trim());
+              const remM = remSummary.match(/已选\s*(\d+)/);
+              const remCnt = remM ? parseInt(remM[1], 10) : 0;
+              if (!popRes && remCnt > 0 && !ctx.runtime._recycleConfirmDiagV254) {
+                ctx.runtime._recycleConfirmDiagV254 = true;
                 await captureDebug(ctx, "recycle_confirm_miss");
               }
               totalBatches++;
-              log(`💰 [按品质全页回收] ${rarLabel[rar] || rar} ×${picked} 件（${soldText} · 确认=${popRes || "无弹窗"}）！`);
-              await page.waitForTimeout(900);
+              log(`💰 [按品质全页回收] ${rarLabel[rar] || rar} ×${picked} 件（${soldText} · 确认=${popRes || (remCnt === 0 ? "直出成功" : "待确认/剩" + remCnt)}）！`);
+              await page.waitForTimeout(600);
             }
           }
 
@@ -3694,22 +3728,25 @@ async function executeCraftArbDOM(ctx, recipeName, qty, opts = {}) {
   if ((!opts.fromFsm && runtime._tickBusy) || runtime.tradingLock || (runtime.snap && runtime.snap.captchaOpen)) return -1;
   runtime.tradingLock = true;
   try {
-    // 0) v2.45.0 打开工坊前循环彻底关闭可能残留的「备战/行囊」窗口(.native-gear-window)，确保不被压在行囊弹窗底下！
-    for (let cTry = 0; cTry < 3; cTry++) {
-      const hasBagOverlay = await page.evaluate(() => {
-        const el = document.querySelector(".native-gear-window.ws-panel, #inventory-panel");
-        if (!el || el.hidden) return false;
+    // 0) v2.54.0 打开工坊前单点关闭可能残留的「备战/行囊」窗口，杜绝多按钮连点抖动导致备战盖住工坊！
+    for (let cTry = 0; cTry < 4; cTry++) {
+      const closedOne = await page.evaluate(() => {
+        const el = document.querySelector('.native-gear-window.ws-panel[aria-label="备战"], #inventory-panel');
+        if (!el || el.hidden) return "none";
         const st = window.getComputedStyle(el);
         const r = el.getBoundingClientRect();
-        return st.display !== "none" && st.visibility !== "hidden" && r.width > 50 && r.height > 50;
+        if (st.display === "none" || st.visibility === "hidden" || r.width <= 50 || r.height <= 50) return "none";
+        const xBtn = document.querySelector('.native-gear-window.ws-panel button[data-ws-go="close"]')
+          || document.querySelector('.native-gear-window.ws-panel button[data-close-all]');
+        if (xBtn && !xBtn.disabled) { xBtn.click(); return "clicked"; }
+        return "stuck";
       });
-      if (!hasBagOverlay) break;
-      await closeWorkspaceModals(page);
-      await page.keyboard.press("Escape").catch(() => {});
-      await page.waitForTimeout(300);
+      if (closedOne === "none") break;
+      if (closedOne === "stuck") await page.keyboard.press("Escape").catch(() => {});
+      await page.waitForTimeout(380);
     }
 
-    // 1) v2.42.0 打开「工坊」面板：严格点击可见工坊按钮并轮询确认工坊窗口真正打开（最多重试点击 1 次），绝不误把未打开报成「可合成为 0」！
+    // 1) v2.54.0 打开「工坊」面板：严格以 section.forge-window[data-ws-route="forge"] 为唯一真实根节点，绝不与「备战」混淆！
     const clickVisibleForge = async () => {
       return await page.evaluate(() => {
         const isVis = (el) => {
@@ -3733,25 +3770,13 @@ async function executeCraftArbDOM(ctx, recipeName, qty, opts = {}) {
           const st = window.getComputedStyle(el);
           if (st.display === "none" || st.visibility === "hidden" || parseFloat(st.opacity || "1") <= 0.05) return false;
           const r = el.getBoundingClientRect();
-          return r.width > 30 && r.height > 12;
+          return r.width > 120 && r.height > 120;
         };
-        const inBag = (el) => !!(el && el.closest('#inventory-panel, #character-panel, [aria-label="备战"]'));
-        const sels = [
-          'section.forge-window',
-          '[role="dialog"][aria-label*="工坊"]',
-          '.workshop-craftable',
-          '#v357-craft',
-          '.forge-grid',
-        ];
-        for (const s of sels) {
-          const el = document.querySelector(s);
-          if (el && !inBag(el) && isVis(el)) return true;
-        }
-        // 兜底：必须排除行囊(#inventory-panel)！识别工坊独有的「药剂 + 炼丹/宝石」顶栏页签
-        const visBtns = Array.from(document.querySelectorAll("button")).filter(b => !b.disabled && !inBag(b) && isVis(b));
-        const hasPotTab = visBtns.some(b => /^药剂$/.test((b.textContent || "").trim()));
-        const hasForgeSibling = visBtns.some(b => /^(炼丹|宝石)$/.test((b.textContent || "").trim()));
-        return hasPotTab && hasForgeSibling;
+        const fw = document.querySelector('section.forge-window[data-ws-route="forge"], section.forge-window, [role="dialog"][aria-label="工坊"]');
+        if (!fw || !isVis(fw)) return false;
+        const bagWin = document.querySelector('.native-gear-window.ws-panel[aria-label="备战"]');
+        if (bagWin && isVis(bagWin)) return false;
+        return !!fw.querySelector("#workshop-search, .workshop-catalog, button[data-forge-tab]");
       });
     };
 
@@ -3770,57 +3795,39 @@ async function executeCraftArbDOM(ctx, recipeName, qty, opts = {}) {
       }
     }
 
-    // 2) v2.43.0 修复工坊页签误点行囊(#inventory-panel)内「药剂」按钮的致命 Bug：严格定位工坊弹窗根节点，只在工坊内部点「药剂/道具」页签、搜配方并点格子！
+    // 2) v2.54.0 严格限定在 section.forge-window 内部点页签(#data-forge-tab)、输 #workshop-search、点 .workshop-catalog 格子！
     await page.evaluate((rn) => {
+      const fw = document.querySelector('section.forge-window[data-ws-route="forge"], section.forge-window, [role="dialog"][aria-label="工坊"]');
+      if (!fw) return;
       const isKit = /整备包/.test(rn || "");
-      const isVis = (el) => {
-        if (!el || el.disabled || el.hidden) return false;
-        const st = window.getComputedStyle(el);
-        if (st.display === "none" || st.visibility === "hidden" || parseFloat(st.opacity || "1") <= 0.05) return false;
-        const r = el.getBoundingClientRect();
-        return r.width > 12 && r.height > 12;
-      };
-      const inBag = (el) => !!(el && el.closest('#inventory-panel, #character-panel, [aria-label="备战"]'));
-      const forgeBtns = Array.from(document.querySelectorAll("button")).filter(b => !inBag(b) && isVis(b));
-      const tab = isKit
-        ? forgeBtns.find(b => /^(道具|补给|消耗|材料|全部)$/.test((b.textContent || "").trim()))
-        : forgeBtns.find(b => /^药剂$/.test((b.textContent || "").trim()));
+      const tab = fw.querySelector(isKit ? 'button[data-forge-tab="supplies"]' : 'button[data-forge-tab="potions"]')
+        || Array.from(fw.querySelectorAll("button")).find(b => !b.disabled && (isKit ? /^(道具|补给|消耗|材料|全部)$/ : /^药剂$/).test((b.textContent || "").trim()));
       if (tab) tab.click();
     }, recipeName);
     await page.waitForTimeout(550);
 
     const pickedRecipe = await page.evaluate(async (target) => {
-      const isVis = (el) => {
-        if (!el || el.disabled || el.hidden) return false;
-        const st = window.getComputedStyle(el);
-        if (st.display === "none" || st.visibility === "hidden" || parseFloat(st.opacity || "1") <= 0.05) return false;
-        const r = el.getBoundingClientRect();
-        return r.width > 20 && r.height > 12;
-      };
-      const inBag = (el) => !!(el && el.closest('#inventory-panel, #character-panel, [aria-label="备战"]'));
-      const searchInp = Array.from(document.querySelectorAll('input[placeholder*="搜索"], input[type="search"], input[type="text"]')).find(el => !inBag(el) && isVis(el) && el.getBoundingClientRect().width > 40);
+      const fw = document.querySelector('section.forge-window[data-ws-route="forge"], section.forge-window, [role="dialog"][aria-label="工坊"]');
+      if (!fw) return false;
+      const searchInp = fw.querySelector("#workshop-search")
+        || fw.querySelector('input[placeholder*="搜索"], input[type="search"], input[type="text"]');
       if (searchInp) {
         const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")?.set;
         if (setter) setter.call(searchInp, target);
         else searchInp.value = target;
         searchInp.dispatchEvent(new Event("input", { bubbles: true }));
         searchInp.dispatchEvent(new Event("change", { bubbles: true }));
-        await new Promise(r => setTimeout(r, 380));
+        await new Promise(r => setTimeout(r, 420));
       }
-      // 优先按 title / aria-label / 文本匹配（严格排除行囊面板内元素！）
-      const tiles = Array.from(document.querySelectorAll("button.bag-item, button.ws-rarity-item, .forge-grid button, button[data-recipe], button[data-item], [role='dialog'] button")).filter(el => {
-        if (inBag(el) || !isVis(el)) return false;
-        const r = el.getBoundingClientRect();
-        return r.width >= 30 && r.height >= 28 && !/^(装备|宝石|药剂|道具|炼丹|清空|×|✕|上一页|下一页)$/.test((el.textContent || "").trim());
-      });
+      const tiles = Array.from(fw.querySelectorAll(".workshop-catalog button[data-workshop-item], .workshop-catalog button.ws-rarity-item, .workshop-catalog button"))
+        .filter(el => !el.disabled && !el.hidden && el.getBoundingClientRect().width >= 24);
       const exact = tiles.find(t => ((t.getAttribute("title") || "") + (t.getAttribute("aria-label") || "") + (t.textContent || "")).includes(target));
-      const pick = exact || tiles.find(t => t.matches("button.bag-item, button.ws-rarity-item, .forge-grid button, button[data-recipe], button[data-item]"));
+      const pick = exact || tiles[0];
       if (!pick) return false;
       pick.click();
       await new Promise(r => setTimeout(r, 380));
-      // 校验右侧详情标题确实包含目标名（绝不合错东西！）
-      const h3s = Array.from(document.querySelectorAll("h3, h2, .workshop-item-name")).filter(h => !inBag(h));
-      return h3s.some(h => (h.textContent || "").includes(target));
+      const h3s = Array.from(fw.querySelectorAll("h3, h2, .workshop-item-name"));
+      return h3s.some(h => (h.textContent || "").includes(target)) || !!exact;
     }, recipeName);
 
     if (!pickedRecipe) {
@@ -3976,7 +3983,12 @@ async function pollMarketData(ctx) {
       if (runtime.marketData._poolDiag) delete runtime.marketData._poolDiag;
       if (runtime.marketData._gearDiag) delete runtime.marketData._gearDiag;
       if (runtime.marketData._potionHudDiag) delete runtime.marketData._potionHudDiag;
-      // v2.52.0 已移除 v2.51.0 的强制解禁 #10 逻辑，交由分级 failedStages 机制按等级/换装节奏稳步冲关
+      // v2.54.0 预约本局回城立刻执行一次已修复原生弹窗确认的「按品质全页回收」，将卡包 111+ 件白绿装立刻变现 +2.5K~3.5K 铜！
+      if (!runtime._v2540SalvageQueued) {
+        runtime._v2540SalvageQueued = true;
+        runtime._forceSalvageNow = true;
+        runtime.wantManualPrepare = true;
+      }
       runtime.marketData.poolsById = byId;
       const gp = matchPool(pools, "gold");
       runtime.marketData.goldPool = gp ? {
@@ -4565,6 +4577,7 @@ async function pollMarketData(ctx) {
           if (ok) {
             cfg.s1LastAutoGoldSellAt = now;
             runtime._lastGoldLockAt = now + 1800000; // 30 分钟内禁止反向买金防来回亏手续费
+            runtime._lastEnergyPlanAt = now + 600000; // 10 分钟内暂停溢价囤能量，保住刚卖金换来的周转铜钱！
             runtime.marketData.tradeCount++;
             if (runtime.marketData.ledger) runtime.marketData.ledger.sellCopper = (runtime.marketData.ledger.sellCopper || 0) + estCopper;
             saveConfig();
@@ -4765,53 +4778,53 @@ async function pollMarketData(ctx) {
           }
         }
 
-        // 策略 0-POTION（v2.52.0 刷本防断药双补给：血瓶·基础 < 5 自动补至 10 瓶；蓝瓶·基础 < 3 自动补至 6 瓶，确保 R 血瓶与 T 能量瓶永远不断档！）
-        if (!didArb && !isPreLaunch && curCop >= 800 && now - (runtime._lastHpPotBuyAt || 0) > 120000) {
+        // 策略 0-POTION（v2.54.0 理性控本补药：严禁高价接盘 120~150 铜蓝瓶！只在 ≤85 铜低价区间少量补给，且拉长冷却防装入快捷栏后重复买单！）
+        if (!didArb && !isPreLaunch && curCop >= 800 && now - (runtime._lastHpPotBuyAt || 0) > 600000) {
           const hpPotP = byId["potion-health"];
           const heldHp = invList.find(x => x.id === "potion-health");
           const curHpQty = heldHp ? heldHp.qty : 0;
-          if (hpPotP && hpPotP.hasLiquidity && hpPotP.price > 0 && hpPotP.price <= 85 && curHpQty < 5) {
-            const needHp = Math.min(10, 10 - curHpQty);
+          if (hpPotP && hpPotP.hasLiquidity && hpPotP.price > 0 && hpPotP.price <= 85 && curHpQty < 3) {
+            const needHp = Math.min(6, 6 - curHpQty);
             const estCost = Math.round(hpPotP.price * needHp * 1.15);
-            if (curCop - estCost >= 450) {
+            if (curCop - estCost >= 600) {
               runtime._lastArbAt = now;
               runtime._lastHpPotBuyAt = now;
-              log(`🧪 [刷本防断药补血瓶] 当前血瓶·基础仅 ${curHpQty} 瓶（现价 ${Math.round(hpPotP.price)} 铜），自动补购 ×${needHp} 至 10 瓶保障冲关续航！`);
+              log(`🧪 [低价补血瓶] 当前血瓶·基础仅 ${curHpQty} 瓶（低价 ${Math.round(hpPotP.price)} 铜），小批补购 ×${needHp} 保障续航！`);
               const ok = await executeResourceTradeDOM(ctx, "potion-health", "血瓶·基础", "buy", needHp);
               if (ok) {
                 runtime.marketData.tradeCount++;
                 ledger.buyCopper += estCost;
-                log(`✅ [血瓶补给到账] 血瓶·基础 +${needHp}（库存 ~${curHpQty + needHp} 瓶），下局满药开打！`);
+                log(`✅ [血瓶补给到账] 血瓶·基础 +${needHp}（库存 ~${curHpQty + needHp} 瓶）！`);
               }
               didArb = true;
             }
           }
         }
-        if (!didArb && !isPreLaunch && curCop >= 1200 && now - (runtime._lastEnPotBuyAt || 0) > 120000) {
+        if (!didArb && !isPreLaunch && curCop >= 1500 && now - (runtime._lastEnPotBuyAt || 0) > 900000) {
           const enPotP = byId["potion-energy"];
           const heldEnPot = invList.find(x => x.id === "potion-energy");
           const curEnPotQty = heldEnPot ? heldEnPot.qty : 0;
-          if (enPotP && enPotP.hasLiquidity && enPotP.price > 0 && enPotP.price <= 150 && curEnPotQty < 3) {
-            const needEn = Math.min(5, 6 - curEnPotQty);
+          if (enPotP && enPotP.hasLiquidity && enPotP.price > 0 && enPotP.price <= 85 && curEnPotQty < 2) {
+            const needEn = Math.min(3, 4 - curEnPotQty);
             const estCost = Math.round(enPotP.price * needEn * 1.15);
-            if (curCop - estCost >= 600) {
+            if (curCop - estCost >= 1000) {
               runtime._lastArbAt = now;
               runtime._lastEnPotBuyAt = now;
-              log(`💧 [刷本防断蓝补蓝瓶] 当前蓝瓶·基础仅 ${curEnPotQty} 瓶（现价 ${Math.round(enPotP.price)} 铜），自动补购 ×${needEn} 至 6 瓶防奶妈/C位空蓝！`);
+              log(`💧 [低价补蓝瓶] 当前蓝瓶·基础仅 ${curEnPotQty} 瓶（低价 ${Math.round(enPotP.price)} 铜 ≤85），小批补购 ×${needEn}！`);
               const ok = await executeResourceTradeDOM(ctx, "potion-energy", "蓝瓶·基础", "buy", needEn);
               if (ok) {
                 runtime.marketData.tradeCount++;
                 ledger.buyCopper += estCost;
-                log(`✅ [蓝瓶补给到账] 蓝瓶·基础 +${needEn}（库存 ~${curEnPotQty + needEn} 瓶），下局满蓝开打！`);
+                log(`✅ [蓝瓶补给到账] 蓝瓶·基础 +${needEn}（库存 ~${curEnPotQty + needEn} 瓶）！`);
               }
               didArb = true;
             }
           }
         }
 
-        // 策略 0-A2（v2.41.0 暴涨持仓自动高抛变现 SELL_HOLD）：
-        //  - 当工坊药水存在暴利 (≥+35%) 时，自动保护核心原料（河滩麻纤/芦露草）留给工坊合药水卖翻倍价，不再贱卖！
-        //  - 过滤 90 铜零碎小单：单笔预计到手 ≥ 180 铜且数量 ≥ 2 才出手，省手续费/少弹窗！
+        // 策略 0-A2（v2.54.0 按单价分级留底·暴涨持仓高抛印钞 SELL_HOLD）：
+        //  - 彻底取消一刀切「留10件」导致 304铜潮贝胶(11件=3343铜)/487铜渡船铜扣(2件=975铜)/101铜芦露草(6件=604铜) 全部卖不出去的死锁！
+        //  - 单价 ≥200 铜只留 1 件、≥60 铜只留 2 件、≥20 铜留 5 件、低价杂货留 10 件；单笔到手 ≥180 铜即刻变现！
         if (!didArb && !isPreLaunch && now - (runtime._lastSellHoldAt || 0) > 15000) {
           const PROTECTED_IDS = new Set(["gold", "circuit-energy", "potion-health", "potion-energy", "potion-health-40", "potion-energy-40"]);
           const hasHotPotionCraft = arbList.some(a => a.kind === "CRAFT" && a.spreadPct >= 35);
@@ -4819,22 +4832,31 @@ async function pollMarketData(ctx) {
             PROTECTED_IDS.add("mat-ch1-river-fibre");
             PROTECTED_IDS.add("mat-ch1-reed-herb");
           }
+          const calcSellHoldQty = (a) => {
+            const held = invList.find(x => x.id === a.id);
+            const qty = held ? held.qty : 0;
+            const keepQty = a.sellPrice >= 200 ? 1 : (a.sellPrice >= 60 ? 2 : (a.sellPrice >= 20 ? 5 : 10));
+            const surplus = Math.max(0, qty - keepQty);
+            if (surplus <= 0) return { qty, sellQty: 0 };
+            const batchCap = a.sellPrice >= 150 ? 6 : 20;
+            const ratio = a.sellPrice >= 150 ? 0.65 : 0.50;
+            const sellQty = Math.min(batchCap, surplus, Math.max(1, Math.ceil(surplus * ratio)));
+            return { qty, sellQty };
+          };
           const sellHoldCand = arbList.find(a => {
             if (a.kind !== "SELL_HOLD" || PROTECTED_IDS.has(a.id)) return false;
-            if (a.spreadPct < 80 || a.sellPrice < 10) return false;
+            const minSpread = a.sellPrice >= 50 ? 50 : 80;
+            if (a.spreadPct < minSpread || a.sellPrice < 10) return false;
             if (now - (runtime._arbCooldowns["sh:" + a.id] || 0) < 60000) return false;
-            const held = invList.find(x => x.id === a.id);
-            const surplus = held ? (held.qty - 10) : 0;
-            const batchQty = Math.min(20, Math.max(0, Math.ceil(surplus * 0.5)));
-            return batchQty >= 2 && (batchQty * a.sellPrice * 0.90) >= 180;
+            const { sellQty } = calcSellHoldQty(a);
+            const minQty = a.sellPrice >= 60 ? 1 : 2;
+            return sellQty >= minQty && (sellQty * a.sellPrice * 0.90) >= 180;
           });
           if (sellHoldCand) {
-            const held = invList.find(x => x.id === sellHoldCand.id);
-            const surplus = Math.max(0, (held ? held.qty : 0) - 10);
-            const sellQty = Math.min(20, Math.max(2, Math.ceil(surplus * 0.5)));
+            const { qty: heldQty, sellQty } = calcSellHoldQty(sellHoldCand);
             runtime._lastArbAt = now;
             runtime._lastSellHoldAt = now;
-            log(`💰 [暴涨高抛变现] ${sellHoldCand.name} 24h暴涨 +${sellHoldCand.spreadPct}%（现价 ${Math.round(sellHoldCand.sellPrice)} 铜，库存 ${held.qty}），自动高抛多余 ×${sellQty} 落袋换钱！`);
+            log(`💰 [暴涨高抛变现] ${sellHoldCand.name} 24h暴涨 +${sellHoldCand.spreadPct}%（现价 ${Math.round(sellHoldCand.sellPrice)} 铜，库存 ${heldQty}），自动高抛 ×${sellQty} 落袋换钱！`);
             const ok = await executeResourceTradeDOM(ctx, sellHoldCand.id, sellHoldCand.name, "sell", sellQty);
             if (ok) {
               runtime.marketData.tradeCount++;
@@ -4864,7 +4886,7 @@ async function pollMarketData(ctx) {
         const enFloor = Math.max(40, Number(cfg.energyFloor || 60));
         const in7dNoCap = now < S1_ENERGY_NOCAP_END_MS;
         const enTarget = in7dNoCap ? Math.max(enFloor, Number(cfg.energyHoardTarget || 600)) : Math.max(enFloor, 200);
-        const lockKeepCop = 2200;
+        const lockKeepCop = 2500;
         const minGoldUnitCost = goldPrice > 0 ? Math.ceil(goldPrice * 0.02 * 1.15) : Infinity;
 
         // 维护金/能比价滚动中枢（每 60 秒采样 1 次，最多保留 120 个点 ≈ 近 2 小时）
