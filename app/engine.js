@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.63.0";
+const VER = "2.64.0";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -3887,6 +3887,201 @@ async function executeExchangeSnipeDOM(ctx, kind, itemName, maxPrice, listingId 
 }
 
 // v2.31.0 全自动抢头矿建池（市场 → 资源 → 选中空池 → 做市 [data-tab="lp"] → 填入整备包数量+对应铜钱 → 确认建池，吃全服 10% 手续费！）
+async function executeLimitOrderDOM(ctx, assetId, assetName, side, limitPrice, qty, opts = {}) {
+  const { page, runtime, log } = ctx;
+  if ((!opts.fromFsm && runtime._tickBusy) || runtime.tradingLock || (runtime.snap && runtime.snap.captchaOpen)) return false;
+  runtime.tradingLock = true;
+  try {
+    const alreadyOpen = await page.evaluate(() => !!document.querySelector('#ew-trade-equipment-modal:not([hidden]), section.ew-exchange[role="dialog"][aria-label="交易"]:not([hidden])'));
+    if (!alreadyOpen) {
+      const opened = await page.evaluate(() => {
+        const mb = document.querySelector('button[data-ember-trade]:not(:disabled)')
+          || Array.from(document.querySelectorAll("button")).find(b => /^市场$|交易市场/.test((b.textContent || "").trim()) && !b.disabled);
+        if (mb) { mb.click(); return true; }
+        return false;
+      });
+      if (!opened) return false;
+      await page.waitForTimeout(800);
+    }
+
+    await page.evaluate(() => {
+      const dlg = document.querySelector('#ew-trade-equipment-modal, section.ew-exchange[role="dialog"][aria-label="交易"]');
+      if (!dlg) return;
+      const t = dlg.querySelector('nav.ex-main-tabs button[data-main="resource"]')
+        || Array.from(dlg.querySelectorAll("button")).find(b => /^资源$/.test((b.textContent || "").trim()));
+      if (t) t.click();
+    });
+    await page.waitForTimeout(650);
+
+    const findAndClickPool = async () => {
+      return await page.evaluate(({ id, name }) => {
+        const exact = id ? document.querySelector(`button[data-cm="pool"][data-pool="${id}"]`) : null;
+        if (exact && !exact.disabled && exact.getBoundingClientRect().width > 0) { exact.click(); return true; }
+        const all = Array.from(document.querySelectorAll('button[data-cm="pool"]')).filter(b => !b.disabled && b.getBoundingClientRect().width > 0);
+        const hit = all.find(b => (b.getAttribute("title") === name) || (b.getAttribute("aria-label") === name) || (b.textContent || "").includes(name));
+        if (hit) { hit.click(); return true; }
+        return false;
+      }, { id: assetId, name: assetName });
+    };
+    let picked = await findAndClickPool();
+    if (!picked) {
+      await page.evaluate((name) => {
+        const dlg = document.querySelector('#ew-trade-equipment-modal, section.ew-exchange[role="dialog"][aria-label="交易"]') || document;
+        const allTab = Array.from(dlg.querySelectorAll("button")).find(b => !b.disabled && b.getBoundingClientRect().width > 12 && /^全部$/.test((b.textContent || "").trim()));
+        if (allTab) allTab.click();
+        const searchInp = Array.from(dlg.querySelectorAll('input[type="search"], input[type="text"], input[placeholder*="搜索"], input[data-cm*="search"]')).find(el => {
+          const r = el.getBoundingClientRect();
+          return !el.disabled && !el.hidden && el.id !== "cm-amount" && r.width > 40 && r.height > 12;
+        });
+        if (searchInp && name) {
+          const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")?.set;
+          if (setter) setter.call(searchInp, name);
+          else searchInp.value = name;
+          searchInp.dispatchEvent(new Event("input", { bubbles: true }));
+          searchInp.dispatchEvent(new Event("change", { bubbles: true }));
+        }
+      }, assetName);
+      await page.waitForTimeout(550);
+      picked = await findAndClickPool();
+    }
+    if (!picked) {
+      await closeMarketModalOnly(page);
+      return false;
+    }
+    await page.waitForTimeout(550);
+
+    // 切到右侧 aside.cm-ticket 的「挂单」页签（优先 Playwright 真实鼠标点击）
+    let tabOk = false;
+    for (let t = 0; t < 2 && !tabOk; t++) {
+      try {
+        const loc = page.locator('aside.cm-ticket button[data-cm="ticket-tab"][data-tab="orders"]').first();
+        if (await loc.count() > 0) await loc.click({ timeout: 2500 });
+      } catch (e) { }
+      await page.waitForTimeout(500);
+      tabOk = await page.evaluate(() => {
+        const b = document.querySelector('aside.cm-ticket button[data-cm="ticket-tab"][data-tab="orders"]');
+        return !!(b && b.getAttribute("aria-pressed") === "true");
+      });
+    }
+    if (!tabOk) {
+      if (!runtime._obMissShotV264) { runtime._obMissShotV264 = true; await captureDebug(ctx, "orderbook_tab_miss"); }
+      await closeMarketModalOnly(page);
+      return false;
+    }
+
+    // 选择买入/卖出方向
+    await page.evaluate((s) => {
+      const ticket = document.querySelector("aside.cm-ticket") || document;
+      const modeBtn = ticket.querySelector(`button[data-cm="mode"][data-mode="${s}"]`)
+        || Array.from(ticket.querySelectorAll("button")).find(b => !b.disabled && (s === "buy" ? /^买单$|^挂买$|^买入$/ : /^卖单$|^挂卖$|^卖出$/).test((b.textContent || "").trim()));
+      if (modeBtn && modeBtn.getAttribute("aria-pressed") !== "true") modeBtn.click();
+    }, side);
+    await page.waitForTimeout(400);
+
+    // 校验提交前真实铜钱余额，杜绝假阳性成交
+    const copBefore = await page.evaluate(async () => {
+      try {
+        const r = await fetch("/api/resource-market?market=resource&asset=scrap", { credentials: "same-origin", cache: "no-store" });
+        if (!r.ok) return -1;
+        const j = await r.json();
+        return Number(j && j.balance && j.balance.copper != null ? j.balance.copper : -1);
+      } catch (e) { return -1; }
+    });
+
+    // 填入单价与数量
+    const filled = await page.evaluate(({ pr, q }) => {
+      const ticket = document.querySelector("aside.cm-ticket");
+      if (!ticket) return { ok: false, reason: "no_ticket" };
+      const inputs = Array.from(ticket.querySelectorAll('input[type="text"], input[type="number"], input[inputmode="decimal"], input[inputmode="numeric"]')).filter(el => {
+        if (el.disabled || el.hidden || el.type === "range" || el.type === "checkbox") return false;
+        const r = el.getBoundingClientRect();
+        const aria = (el.getAttribute("aria-label") || "");
+        return r.width > 30 && r.height > 12 && !/比例/.test(aria);
+      });
+      if (inputs.length < 2) return { ok: false, reason: "few_inputs_" + inputs.length };
+      const setVal = (el, val) => {
+        el.focus();
+        const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")?.set;
+        if (setter) setter.call(el, String(val));
+        else el.value = String(val);
+        el.dispatchEvent(new Event("input", { bubbles: true }));
+        el.dispatchEvent(new Event("change", { bubbles: true }));
+      };
+      const metaOf = (el) => ((el.id || "") + " " + (el.name || "") + " " + (el.placeholder || "") + " " + (el.getAttribute("aria-label") || "") + " " + (el.closest("label")?.textContent || "")).trim();
+      let priceInp = inputs.find(i => /单价|价格|限价|price/i.test(metaOf(i)));
+      let qtyInp = inputs.find(i => i !== priceInp && /数量|份数|amount|qty/i.test(metaOf(i)));
+      if (!priceInp || !qtyInp) {
+        priceInp = inputs[0];
+        qtyInp = inputs[1];
+      }
+      setVal(priceInp, pr);
+      setVal(qtyInp, q);
+      return { ok: true, count: inputs.length };
+    }, { pr: limitPrice, q: qty });
+
+    if (!filled.ok) {
+      if (!runtime._obInputShotV264) { runtime._obInputShotV264 = true; await captureDebug(ctx, "orderbook_inputs_miss"); }
+      await closeMarketModalOnly(page);
+      return false;
+    }
+    await page.waitForTimeout(450);
+
+    // 提交挂单 + 二次确认
+    const clickedSub = await page.evaluate(() => {
+      const ticket = document.querySelector("aside.cm-ticket") || document;
+      const btn = ticket.querySelector('button[data-cm="quote"], button[data-cm="order-submit"], button[data-cm="place-order"], button[data-cm="submit"]')
+        || Array.from(ticket.querySelectorAll("button")).find(b => !b.disabled && !b.hidden && /^(确认报价|确认挂单|提交挂单|发布挂单|挂单买入|挂单卖出|下单)$/.test((b.textContent || "").trim()));
+      if (btn && !btn.disabled) { btn.click(); return (btn.textContent || "").trim(); }
+      return "";
+    });
+    if (!clickedSub) {
+      if (!runtime._obSubShotV264) { runtime._obSubShotV264 = true; await captureDebug(ctx, "orderbook_submit_miss"); }
+      await closeMarketModalOnly(page);
+      return false;
+    }
+    await page.waitForTimeout(650);
+
+    // 确认最终审查弹窗
+    await page.evaluate(() => {
+      const ok = document.querySelector('button[data-market-confirm="true"], button[data-cm="confirm"]')
+        || Array.from(document.querySelectorAll(".cm-final-review button, [role='dialog'] button, button")).find(b => !b.disabled && !b.hidden && b.getBoundingClientRect().width > 20 && /^(确认挂单|确认下单|确认交易|确认委托|确认|确定)$/.test((b.textContent || "").trim()));
+      if (ok && !ok.disabled) ok.click();
+    });
+    await page.waitForTimeout(950);
+
+    const checkRes = await page.evaluate(async () => {
+      const bodyTxt = (document.body && document.body.innerText) || "";
+      const passBlocked = /至少持有\s*1\s*张\s*PASS|需要持有.*PASS/i.test(bodyTxt);
+      let copAfter = -1;
+      try {
+        const r = await fetch("/api/resource-market?market=resource&asset=scrap", { credentials: "same-origin", cache: "no-store" });
+        if (r.ok) {
+          const j = await r.json();
+          copAfter = Number(j && j.balance && j.balance.copper != null ? j.balance.copper : -1);
+        }
+      } catch (e) { }
+      return { passBlocked, copAfter };
+    });
+    if (checkRes.passBlocked) {
+      ctx.cfg.s1OrderbookPassLocked = true;
+      ctx.saveConfig();
+      if (log) log("🔒 [订单簿适配] 服务端提示资源限价挂单需要 PASS，已自动关闭挂单做市避免空转", "WARN");
+      await closeMarketModalOnly(page);
+      return false;
+    }
+    await closeMarketModalOnly(page);
+    if (side === "buy" && copBefore >= 0 && checkRes.copAfter >= 0) {
+      return checkRes.copAfter < copBefore;
+    }
+    return true;
+  } catch (e) {
+    await closeMarketModalOnly(page);
+    return false;
+  } finally {
+    runtime.tradingLock = false;
+  }
+}
+
 async function executeSeedEmptyPoolDOM(ctx, assetId, assetName, assetQty, copperAmt) {
   const { page, runtime } = ctx;
   runtime.tradingLock = true;
@@ -3904,9 +4099,10 @@ async function executeSeedEmptyPoolDOM(ctx, assetId, assetName, assetQty, copper
     }
 
     await page.evaluate(() => {
-      const dlg = document.querySelector('[role="dialog"][aria-label="交易"], .modal');
+      const dlg = document.querySelector('#ew-trade-equipment-modal, section.ew-exchange[role="dialog"][aria-label="交易"]');
       if (!dlg) return;
-      const t = Array.from(dlg.querySelectorAll("button")).find(b => /^资源$/.test((b.textContent || "").trim()));
+      const t = dlg.querySelector('nav.ex-main-tabs button[data-main="resource"]')
+        || Array.from(dlg.querySelectorAll("button")).find(b => /^资源$/.test((b.textContent || "").trim()));
       if (t) t.click();
     });
     await page.waitForTimeout(650);
@@ -4070,27 +4266,29 @@ async function executeCraftArbDOM(ctx, recipeName, qty, opts = {}) {
       }
     }
 
-    // 2) v2.62.0 用 Playwright 真实鼠标点击(isTrusted:true) 切到工坊「药剂/道具」页签，并最多重试 3 次核验 aria-pressed="true" 才开始搜配方，彻底根治刚弹窗时点早了停留在「装备」页签的问题！
-    const wantForgeTab = /整备包/.test(recipeName || "") ? "supplies" : "potions";
+    // 2) v2.64.0 支持「药剂 / 道具(整备包与战术) / 炼丹(丹药)」三类工坊页签，真实鼠标点击并最多重试 3 次核验 aria-pressed="true"！
+    const isPillRecipe = /丹$/.test(recipeName || "");
+    const wantForgeTab = /整备包|回春香|灵泉盏|战鼓旗|震荡雷|护灯符|裂罡钉/.test(recipeName || "") ? "supplies" : "potions";
+    const tabSel = isPillRecipe
+      ? 'section.forge-window button[data-pill-op="craft"]'
+      : `section.forge-window button[data-forge-tab="${wantForgeTab}"]`;
     for (let tTry = 0; tTry < 3; tTry++) {
       try {
-        const tabLoc = page.locator(`section.forge-window button[data-forge-tab="${wantForgeTab}"]`).first();
+        const tabLoc = page.locator(tabSel).first();
         if (await tabLoc.count() > 0) {
           await tabLoc.click({ timeout: 2500 });
         }
       } catch (e) { }
       await page.waitForTimeout(420);
-      const isPressed = await page.evaluate((wt) => {
-        const fw = document.querySelector('section.forge-window[data-ws-route="forge"], section.forge-window, [role="dialog"][aria-label="工坊"]');
-        const b = fw && fw.querySelector(`button[data-forge-tab="${wt}"]`);
+      const isPressed = await page.evaluate((sel) => {
+        const b = document.querySelector(sel);
         return !!(b && b.getAttribute("aria-pressed") === "true");
-      }, wantForgeTab);
+      }, tabSel);
       if (isPressed) break;
-      await page.evaluate((wt) => {
-        const fw = document.querySelector('section.forge-window[data-ws-route="forge"], section.forge-window, [role="dialog"][aria-label="工坊"]');
-        const b = fw && fw.querySelector(`button[data-forge-tab="${wt}"]`);
+      await page.evaluate((sel) => {
+        const b = document.querySelector(sel);
         if (b && !b.disabled) b.click();
-      }, wantForgeTab);
+      }, tabSel);
       await page.waitForTimeout(420);
     }
 
@@ -4506,12 +4704,15 @@ async function pollMarketData(ctx) {
         }
       }
 
-      // ③ 工坊合成套利扫描（v2.62.0 同时比对第1章/第2章双配方，自动择优选择成本最低配方如 brew-2-energy 103铜→卖240铜 暴利+110%！）
+      // ③ 工坊全品类合成套利扫描（v2.64.0 支持第1/2章基础血蓝瓶 + Lv.20 精制血蓝瓶 + 第2~4章整备包 + 高需求丹药/战术道具自动探测！）
       const CRAFT_RECIPES = [
         { outId: "potion-health", outName: "血瓶·基础", recipeValue: "brew-1-health", fee: 15, mats: [{ id: "mat-ch1-river-fibre", qty: 2 }, { id: "mat-ch1-reed-herb", qty: 1 }] },
         { outId: "potion-health", outName: "血瓶·基础", recipeValue: "brew-2-health", fee: 15, mats: [{ id: "mat-ch2-furnace-slag", qty: 2 }, { id: "mat-ch2-ash-flower", qty: 1 }, { id: "mat-ch1-river-fibre", qty: 1 }] },
         { outId: "potion-energy", outName: "蓝瓶·基础", recipeValue: "brew-1-energy", fee: 15, mats: [{ id: "mat-ch1-river-fibre", qty: 2 }, { id: "mat-ch1-reed-herb", qty: 1 }] },
         { outId: "potion-energy", outName: "蓝瓶·基础", recipeValue: "brew-2-energy", fee: 15, mats: [{ id: "mat-ch2-furnace-slag", qty: 2 }, { id: "mat-ch2-ash-flower", qty: 1 }, { id: "mat-ch1-river-fibre", qty: 1 }] },
+        // Lv.20 精制药水（开池且有成交即自动纳入扫描，具体材料由工坊真实可合成数兜底）
+        { outId: "potion-health-20", outName: "血瓶·精制", recipeValue: "", fee: 35, mats: [{ id: "mat-ch2-furnace-slag", qty: 2 }, { id: "mat-ch2-ash-flower", qty: 2 }] },
+        { outId: "potion-energy-20", outName: "蓝瓶·精制", recipeValue: "", fee: 35, mats: [{ id: "mat-ch2-furnace-slag", qty: 2 }, { id: "mat-ch2-ash-flower", qty: 2 }] },
       ];
       const evalCraftDemand = (rec) => {
         const outP = byId[rec.outId];
@@ -4634,6 +4835,31 @@ async function pollMarketData(ctx) {
             note: `整备包暴利开池！卖价 ${Math.round(sellP)} 铜（预估净利 +${Math.max(50, pct)}%），自动工坊合成→秒卖！`,
           });
         }
+      }
+
+      // ③-C v2.64.0 高需求丹药/战术道具工坊扫描（一旦全服开池有成交 turnover≥3000 且池价≥80，自动纳入工坊印钞候选！）
+      const EXTRA_FORGE_OUTS = [
+        { id: "tactical-incense", name: "回春香" },
+        { id: "tactical-spring", name: "灵泉盏" },
+        { id: "tactical-banner", name: "战鼓旗" },
+        { id: "tactical-thunder", name: "震荡雷" },
+        { id: "elixir-healing", name: "回春丹" },
+        { id: "elixir-vitality", name: "固元丹" },
+        { id: "elixir-edge", name: "淬锋丹" },
+        { id: "elixir-spirit", name: "蕴灵丹" },
+      ];
+      for (const eo of EXTRA_FORGE_OUTS) {
+        const ep = byId[eo.id];
+        if (!ep || !ep.hasLiquidity || ep.price < 80 || (ep.turnover || 0) < 3000) continue;
+        arbList.push({
+          kind: "CRAFT_KIT",
+          id: eo.id,
+          name: eo.name,
+          buyPrice: Math.round(ep.price * 0.45),
+          sellPrice: Math.round(ep.price),
+          spreadPct: 75,
+          note: `热门丹药/战术开池高价 ${Math.round(ep.price)} 铜（24h成交 ${Math.round(ep.turnover)}），工坊可顺手合卖！`,
+        });
       }
 
       // ④ 自由市场「均价偏离 ≥38%」错价捡漏扫描（宝石 + 皮肤 + 装备[含遗珍/刷宝戒] + 图纸，每 12 秒高频扫一次）
@@ -4916,6 +5142,11 @@ async function pollMarketData(ctx) {
           return;
         }
       }
+
+      // v2.64.0 清理旧探针字段，正式启用实盘订单簿低挂做市引擎(BOOK_MM) + 全品类工坊扩展
+      if (runtime.marketData._obProbe) delete runtime.marketData._obProbe;
+      if (runtime.marketData._obProbe2) delete runtime.marketData._obProbe2;
+      if (runtime.marketData._obProbe3) delete runtime.marketData._obProbe3;
 
       // v2.57.0 城镇空闲时立刻自动巡检一次「游戏向导」（即使当前暂停刷本也会马上查清并自动领取所有可领奖励！）
       if (canTownTrade && !runtime._guideAutoRunV257) {
@@ -5468,7 +5699,46 @@ async function pollMarketData(ctx) {
           }
         }
 
-        // 策略 0-C2（v2.33.1 已开池整备包暴利合成→秒卖，按真实可合成份数封顶，零锁仓不建池！）
+        // 策略 0-BOOKMM（v2.64.0 实盘订单簿低挂接漏做市 · 仅 5% 手续费！）：
+        //  - 专盯高频高成交刚需品（潮贝胶 / 河滩麻纤 / 蓝瓶·基础 / 血瓶·基础 / 烬绒花 / 渡灯心，24h成交 ≥12,000 铜）；
+        //  - 在低于 AMM 市价 28%~38% 的安全价位挂限价买单（排在别人买一前面接急卖党！单笔封顶 650 铜、永远保留 ≥1,800 铜流动现金）；
+        //  - 一旦成交，自动计入持仓，随后可转手 AMM 卖掉白吃 +25%~+40% 无风险差价，或将低价麻纤/烬绒花送进工坊合蓝瓶翻倍赚！
+        if (!didArb && !isPreLaunch && !cfg.s1OrderbookPassLocked && totalEnPot >= 10 && totalHpPot >= 10 && curCop >= 2200 && now - (runtime._lastBookMmAt || 0) > 180000) {
+          const MM_WHITELIST = ["alk-fine-1", "mat-ch1-river-fibre", "potion-energy", "potion-health", "mat-ch2-ash-flower", "mat-ch1-ferry-heart"];
+          for (const mid of MM_WHITELIST) {
+            if (now - (runtime._arbCooldowns["mm:" + mid] || 0) < 1800000) continue; // 同品种 30 分钟最多挂 1 笔防重复锁资金
+            const mp = byId[mid];
+            if (!mp || !mp.hasLiquidity || mp.price < 15 || (mp.turnover || 0) < 12000) continue;
+            // 安全做市买价：严控在 AMM 现价的 62%~72%（扣 5% 挂单买费 + 10% AMM 卖费后仍稳赚 +18%~+35%！）
+            const rawBid = Math.max(Math.round((mp.bestBid || 0) + 1), Math.floor(mp.price * 0.64));
+            const maxSafeBid = Math.floor(mp.price * 0.72);
+            const bidPrice = Math.min(maxSafeBid, rawBid);
+            if (bidPrice < 8 || bidPrice >= mp.price * 0.75) continue;
+            const mmBudget = Math.min(650, curCop - 1800);
+            const qty = Math.min(12, Math.floor(mmBudget / (bidPrice * 1.06)));
+            if (qty < 1 || qty * bidPrice < 120) continue;
+            runtime._lastArbAt = now;
+            runtime._lastBookMmAt = now;
+            runtime._arbCooldowns["mm:" + mid] = now;
+            const estEdge = Math.round(((mp.price * 0.90) / (bidPrice * 1.05) - 1) * 100);
+            log(`📋 [订单簿做市挂买] ${mp.name} AMM=${Math.round(mp.price)}铜(买一 ${Math.round(mp.bestBid || 0)})，在 ${bidPrice} 铜挂限价买单 ×${qty}（仅5%费，接到即赚 ~+${estEdge}%）！`);
+            const ok = await executeLimitOrderDOM(ctx, mp.id, mp.name, "buy", bidPrice, qty);
+            if (ok) {
+              runtime.marketData.tradeCount++;
+              ledger.buyCopper += Math.round(bidPrice * qty * 1.05);
+              if (mp.id !== "potion-energy" && mp.id !== "potion-health") {
+                runtime._arbPositions[mp.id] = { buyPrice: Math.round(bidPrice * 1.05), qty, at: now };
+              }
+              log(`✅ [限价挂单已上簿] ${mp.name} 买单 ${bidPrice} 铜 ×${qty} 挂单成功！成交后自动进工坊或按 AMM 高价变现！`);
+            } else {
+              log(`ℹ [订单簿挂买] ${mp.name} 本轮未确认上簿（已自动抓拍供核对，30 分钟后再试）`);
+            }
+            didArb = true;
+            break;
+          }
+        }
+
+        // 策略 0-C2（v2.64.0 已开池整备包 + 热门丹药/战术道具暴利合成→秒卖，按真实可合成份数封顶，零锁仓不建池！）
         if (!didArb && !isPreLaunch && canTownTrade && now - (runtime._lastCraftArbAt || 0) > 20000) {
           const kitCand = arbList.find(a => a.kind === "CRAFT_KIT" && now - (runtime._arbCooldowns["kitcraft:" + a.id] || 0) > 120000);
           if (kitCand) {
