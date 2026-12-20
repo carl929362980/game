@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.61.0";
+const VER = "2.61.1";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -280,13 +280,15 @@ async function readPageSnapshot(page) {
         if (maxM > 0) heroMpPcts.push(Math.round((curM / maxM) * 100));
       }
     }
-    // v2.60.0 读取底部快捷栏 R(血瓶) / T(蓝瓶) 实时剩余瓶数与空槽状态，彻底杜绝「快捷栏有瓶却重复买」和「蓝瓶空槽硬进本」
+    // v2.61.1 只读按钮本体显示的数字堆叠数(b.textContent 去小数冷却与快捷键字母)，绝不误读 title/aria-label 里的「回复 103 生命 / 60 法力」！
     const parsePotSlot = (sel) => {
       const b = document.querySelector(sel);
       if (!b) return { present: false, empty: false, count: 0, ready: false };
       const empty = b.classList.contains("empty");
-      const raw = ((b.textContent || "") + " " + (b.getAttribute("aria-label") || "") + " " + (b.getAttribute("title") || "")).replace(/\b[RTYP]\b/g, " ");
-      const cm = raw.match(/(?:×|x|X|\s)(\d{1,3})\b/) || (b.textContent || "").match(/(\d{1,3})/);
+      const countEl = b.querySelector(".count, .stack, .qty, .ws-stack-count, small, b");
+      const rawTxt = countEl ? (countEl.textContent || "") : (b.textContent || "");
+      const cleaned = rawTxt.replace(/\d+\.\d+/g, " ").replace(/[RTYP×xX]/g, " ").trim();
+      const cm = cleaned.match(/\b(\d{1,3})\b/);
       const count = empty ? 0 : (cm ? parseInt(cm[1], 10) : 1);
       const ready = !empty && !b.disabled && !b.classList.contains("cooling") && !b.classList.contains("cooldown");
       return { present: true, empty, count, ready };
