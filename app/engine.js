@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.61.2";
+const VER = "2.62.0";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -4070,24 +4070,29 @@ async function executeCraftArbDOM(ctx, recipeName, qty, opts = {}) {
       }
     }
 
-    // 2) v2.57.0 用 Playwright 真实鼠标点击(isTrusted:true) 切到工坊「药剂/道具」页签（解决 data-remote-key 按钮合成 click 切不过去停留在「装备」页签的问题！）
+    // 2) v2.62.0 用 Playwright 真实鼠标点击(isTrusted:true) 切到工坊「药剂/道具」页签，并最多重试 3 次核验 aria-pressed="true" 才开始搜配方，彻底根治刚弹窗时点早了停留在「装备」页签的问题！
     const wantForgeTab = /整备包/.test(recipeName || "") ? "supplies" : "potions";
-    try {
-      const tabLoc = page.locator(`section.forge-window button[data-forge-tab="${wantForgeTab}"]`).first();
-      if (await tabLoc.count() > 0) {
-        await tabLoc.click({ timeout: 2500 });
-        await page.waitForTimeout(450);
-      }
-    } catch (e) { }
-    const tabSwitched = await page.evaluate((wt) => {
-      const fw = document.querySelector('section.forge-window[data-ws-route="forge"], section.forge-window, [role="dialog"][aria-label="工坊"]');
-      if (!fw) return false;
-      const b = fw.querySelector(`button[data-forge-tab="${wt}"]`);
-      if (b && b.getAttribute("aria-pressed") === "true") return true;
-      if (b) b.click();
-      return true;
-    }, wantForgeTab);
-    await page.waitForTimeout(tabSwitched ? 450 : 600);
+    for (let tTry = 0; tTry < 3; tTry++) {
+      try {
+        const tabLoc = page.locator(`section.forge-window button[data-forge-tab="${wantForgeTab}"]`).first();
+        if (await tabLoc.count() > 0) {
+          await tabLoc.click({ timeout: 2500 });
+        }
+      } catch (e) { }
+      await page.waitForTimeout(420);
+      const isPressed = await page.evaluate((wt) => {
+        const fw = document.querySelector('section.forge-window[data-ws-route="forge"], section.forge-window, [role="dialog"][aria-label="工坊"]');
+        const b = fw && fw.querySelector(`button[data-forge-tab="${wt}"]`);
+        return !!(b && b.getAttribute("aria-pressed") === "true");
+      }, wantForgeTab);
+      if (isPressed) break;
+      await page.evaluate((wt) => {
+        const fw = document.querySelector('section.forge-window[data-ws-route="forge"], section.forge-window, [role="dialog"][aria-label="工坊"]');
+        const b = fw && fw.querySelector(`button[data-forge-tab="${wt}"]`);
+        if (b && !b.disabled) b.click();
+      }, wantForgeTab);
+      await page.waitForTimeout(420);
+    }
 
     const pickedRecipe = await page.evaluate(async (target) => {
       const fw = document.querySelector('section.forge-window[data-ws-route="forge"], section.forge-window, [role="dialog"][aria-label="工坊"]');
@@ -4501,10 +4506,12 @@ async function pollMarketData(ctx) {
         }
       }
 
-      // ③ 工坊合成套利扫描（v2.43.0 按真实市场需求「24h成交额 + AMM池深 + 恒定乘积精确滑点」计算最优批量，绝不看虚高标价盲目砸浅池！）
+      // ③ 工坊合成套利扫描（v2.62.0 同时比对第1章/第2章双配方，自动择优选择成本最低配方如 brew-2-energy 103铜→卖240铜 暴利+110%！）
       const CRAFT_RECIPES = [
-        { outId: "potion-health", outName: "血瓶·基础", fee: 15, mats: [{ id: "mat-ch1-river-fibre", qty: 2 }, { id: "mat-ch1-reed-herb", qty: 1 }] },
-        { outId: "potion-energy", outName: "蓝瓶·基础", fee: 15, mats: [{ id: "mat-ch1-river-fibre", qty: 2 }, { id: "mat-ch1-reed-herb", qty: 1 }] },
+        { outId: "potion-health", outName: "血瓶·基础", recipeValue: "brew-1-health", fee: 15, mats: [{ id: "mat-ch1-river-fibre", qty: 2 }, { id: "mat-ch1-reed-herb", qty: 1 }] },
+        { outId: "potion-health", outName: "血瓶·基础", recipeValue: "brew-2-health", fee: 15, mats: [{ id: "mat-ch2-furnace-slag", qty: 2 }, { id: "mat-ch2-ash-flower", qty: 1 }, { id: "mat-ch1-river-fibre", qty: 1 }] },
+        { outId: "potion-energy", outName: "蓝瓶·基础", recipeValue: "brew-1-energy", fee: 15, mats: [{ id: "mat-ch1-river-fibre", qty: 2 }, { id: "mat-ch1-reed-herb", qty: 1 }] },
+        { outId: "potion-energy", outName: "蓝瓶·基础", recipeValue: "brew-2-energy", fee: 15, mats: [{ id: "mat-ch2-furnace-slag", qty: 2 }, { id: "mat-ch2-ash-flower", qty: 1 }, { id: "mat-ch1-river-fibre", qty: 1 }] },
       ];
       const evalCraftDemand = (rec) => {
         const outP = byId[rec.outId];
@@ -4572,14 +4579,22 @@ async function pollMarketData(ctx) {
           spotSpreadPct,
         };
       };
+      const bestCraftByOut = {};
       for (const rec of CRAFT_RECIPES) {
         const dm = evalCraftDemand(rec);
         if (!dm || dm.realSpreadPct < 15) continue;
+        if (!bestCraftByOut[rec.outId] || dm.realSpreadPct > bestCraftByOut[rec.outId].dm.realSpreadPct) {
+          bestCraftByOut[rec.outId] = { rec, dm };
+        }
+      }
+      for (const { rec, dm } of Object.values(bestCraftByOut)) {
         const turnStr = dm.turnover >= 1000 ? `${(dm.turnover / 1000).toFixed(1)}K` : `${Math.round(dm.turnover)}`;
+        const chTag = /brew-2/.test(rec.recipeValue || "") ? "2章配方" : "1章配方";
         arbList.push({
           kind: "CRAFT",
           id: rec.outId,
           name: rec.outName,
+          recipeValue: rec.recipeValue || "",
           buyPrice: Math.round(dm.spotMatCost),
           sellPrice: Math.round(dm.outP.price),
           realSellNet: Math.round(dm.realAvgNet),
@@ -4589,7 +4604,7 @@ async function pollMarketData(ctx) {
           optBuyQty: dm.optBuyQty,
           turnover: Math.round(dm.turnover),
           poolQty: Math.round(dm.X),
-          note: `原料≈${Math.round(dm.spotMatCost)} → 池价 ${Math.round(dm.outP.price)}（24h成交 ${turnStr} · 池深 ${Math.round(dm.X)}瓶 · 最优批 ×${dm.optInvQty} · 滑点后实净 +${dm.realSpreadPct}%）`,
+          note: `${chTag}原料≈${Math.round(dm.spotMatCost)} → 池价 ${Math.round(dm.outP.price)}（24h成交 ${turnStr} · 池深 ${Math.round(dm.X)}瓶 · 最优批 ×${dm.optInvQty} · 滑点后实净 +${dm.realSpreadPct}%）`,
         });
       }
 
@@ -5246,11 +5261,12 @@ async function pollMarketData(ctx) {
           const calcSellHoldQty = (a) => {
             const held = invList.find(x => x.id === a.id);
             const qty = held ? held.qty : 0;
-            const keepQty = a.sellPrice >= 200 ? 1 : (a.sellPrice >= 60 ? 2 : (a.sellPrice >= 20 ? 5 : 10));
+            // v2.62.0 修复 35~59 铜暴涨 +200%~+3000% 材料(如潮汐露 58铜×7、渡灯铸印 88铜×4)留 5 件卖不掉的盲区！
+            const keepQty = a.sellPrice >= 200 ? 1 : ((a.sellPrice >= 60 || (a.sellPrice >= 35 && a.spreadPct >= 200)) ? 2 : (a.sellPrice >= 20 ? 5 : 10));
             const surplus = Math.max(0, qty - keepQty);
             if (surplus <= 0) return { qty, sellQty: 0 };
             const batchCap = a.sellPrice >= 150 ? 6 : 20;
-            const ratio = a.sellPrice >= 150 ? 0.65 : 0.50;
+            const ratio = a.sellPrice >= 150 ? 0.65 : 0.60;
             const sellQty = Math.min(batchCap, surplus, Math.max(1, Math.ceil(surplus * ratio)));
             return { qty, sellQty };
           };
@@ -5260,8 +5276,9 @@ async function pollMarketData(ctx) {
             if (a.spreadPct < minSpread || a.sellPrice < 10) return false;
             if (now - (runtime._arbCooldowns["sh:" + a.id] || 0) < 60000) return false;
             const { sellQty } = calcSellHoldQty(a);
-            const minQty = a.sellPrice >= 60 ? 1 : 2;
-            return sellQty >= minQty && (sellQty * a.sellPrice * 0.90) >= 180;
+            const minQty = (a.sellPrice >= 35 && a.spreadPct >= 200) || a.sellPrice >= 60 ? 1 : 2;
+            const minGross = a.spreadPct >= 200 ? 140 : 180;
+            return sellQty >= minQty && (sellQty * a.sellPrice * 0.90) >= minGross;
           });
           if (sellHoldCand) {
             const { qty: heldQty, sellQty } = calcSellHoldQty(sellHoldCand);
@@ -5409,20 +5426,44 @@ async function pollMarketData(ctx) {
           }
         }
 
-        // ④ 超额能量暴涨止盈（前 7 天无上限窗口期内只囤不卖！过 7 天且余额 > 目标+50 且能量相对金币极贵时高抛多余部分换金币）
-        const enTakeProfitMin = goldPrice > 0 ? Math.max(700, Math.round(goldPrice * 0.0065)) : 700;
-        if (!didArb && !isPreLaunch && !in7dNoCap && enPrice >= enTakeProfitMin && realEnergy > enTarget + 50 && now - (runtime._lastEnergyPlanAt || 0) > 60000) {
-          const sellQty = Math.min(12, realEnergy - enTarget);
+        // ④ v2.62.0 电路能量「双向大波段收割」（全服 1,592 万铜最大流动性池！彻底打破此前 536→242 坐过山车一分不赚的 7 天禁卖死锁！）
+        //  - 永远硬保护 35 点刷本刚需底仓绝不卖穿；
+        //  - 暴涨止盈：当单价 ≥ 460 铜（或 1金 ≤ 370 能 且单价 ≥ 420 铜）且余额 > 40 时，分批高抛超额部分的 50%（最多 15 个/笔）落袋换铜/锁金！
+        //  - 暴跌插针抄底：当单价 ≤ 265 铜且 1金 ≥ 580 能（如 242 铜 · 741能/金）且现金充足（留 1,000 铜）时，优先低吸波段能量等冲高再收割！
+        const enSwingHigh = (enPrice >= 460) || (enPerGold <= 370 && enPrice >= 420);
+        const enSwingHardFloor = 35;
+        if (!didArb && !isPreLaunch && enSwingHigh && realEnergy > enSwingHardFloor + 5 && now - (runtime._lastEnergySwingSellAt || 0) > 120000) {
+          const sellQty = Math.min(15, Math.max(1, Math.ceil((realEnergy - enSwingHardFloor) * 0.5)));
           if (sellQty >= 1) {
             runtime._lastArbAt = now;
-            runtime._lastEnergyPlanAt = now;
-            log(`🚀 [超额能量止盈] 余额 ${realEnergy} > 目标 ${enTarget} 且单价涨至 ${Math.round(enPrice)} 铜（≥${enTakeProfitMin}），高抛多余 ×${sellQty} 换金！`);
+            runtime._lastEnergySwingSellAt = now;
+            runtime._lastEnergyPlanAt = now + 180000; // 高抛后 3 分钟内不反向追买
+            log(`🚀 [能量大波段高抛] 能量暴涨至 ${Math.round(enPrice)} 铜（1金=${Math.round(enPerGold)}能），高抛超额 ×${sellQty}（硬留 ≥${enSwingHardFloor} 点不断电）锁定暴利等回调接回！`);
             const ok = await executeResourceTradeDOM(ctx, "circuit-energy", "电路能量", "sell", sellQty);
             if (ok) {
               runtime.marketData.tradeCount++;
               const gross = Math.round(enPrice * sellQty * 0.90);
               ledger.sellCopper += gross;
-              log(`✅ [超额能量变现] 电路能量 ×${sellQty} 落袋约 +${gross} 铜（保留 ≥${enTarget} 点自用）！`);
+              ledger.arbProfit += Math.round(gross * 0.30);
+              triggerBeep("能量波段高抛落袋");
+              log(`✅ [能量高抛落袋] 电路能量 ×${sellQty} 到账约 +${gross} 铜（现可低位锁金或等回调 <300 铜接回多赚 50% 数量）！`);
+            }
+            didArb = true;
+          }
+        }
+        const enSwingDeepDip = (enPrice > 0 && enPrice <= 275 && enPerGold >= 580);
+        if (!didArb && !isPreLaunch && enSwingDeepDip && realEnergy < 120 && curCop >= 1000 + enPrice * 1.15 && now - (runtime._lastEnergyPlanAt || 0) > 35000) {
+          const buyQty = Math.min(12, 120 - realEnergy, Math.floor((curCop - 1000) / (enPrice * 1.15)));
+          if (buyQty >= 1) {
+            runtime._lastArbAt = now;
+            runtime._lastEnergyPlanAt = now;
+            log(`📉⚡ [能量深坑抄底] 能量暴跌至 ${Math.round(enPrice)} 铜（1金=${Math.round(enPerGold)}能 · 黄金深坑），低吸波段能量 ×${buyQty}（目标冲高 ≥460 铜收割）！`);
+            const ok = await executeResourceTradeDOM(ctx, "circuit-energy", "电路能量", "buy", buyQty);
+            if (ok) {
+              runtime.marketData.tradeCount++;
+              ledger.buyCopper += Math.round(enPrice * buyQty * 1.10);
+              ledger.boughtEnergy += buyQty;
+              log(`✅ [深坑抄底成功] 电路能量 +${buyQty}（均价 ${Math.round(enPrice)} 铜），静待冲高收割！`);
             }
             didArb = true;
           }
@@ -5512,7 +5553,8 @@ async function pollMarketData(ctx) {
         if (!didArb && !isPreLaunch && now - (runtime._lastCraftArbAt || 0) > craftCd) {
           const craftCand = arbList.find(a => a.kind === "CRAFT" && a.spreadPct >= 20 && (a.optInvQty || 0) >= 1 && now - (runtime._arbCooldowns["craft:" + a.id] || 0) > 60000);
           if (craftCand) {
-            const rec = CRAFT_RECIPES.find(r => r.outId === craftCand.id);
+            const rec = CRAFT_RECIPES.find(r => r.outId === craftCand.id && (!craftCand.recipeValue || r.recipeValue === craftCand.recipeValue))
+              || CRAFT_RECIPES.find(r => r.outId === craftCand.id);
             if (rec) {
               // 1) 按市场需求与 AMM 滑点反推的精确最优批量 optInvQty 封顶（不再拍脑袋固定 5 或 15！）
               const demandCap = Math.max(1, Number(craftCand.optInvQty || 5));
@@ -5576,6 +5618,7 @@ async function pollMarketData(ctx) {
                 runtime.pendingCraftArb = {
                   outId: rec.outId,
                   outName: rec.outName,
+                  recipeValue: rec.recipeValue || "",
                   qty: projectedMake,
                   sellPrice: craftCand.sellPrice,
                   buyPrice: craftCand.buyPrice,
@@ -5589,7 +5632,7 @@ async function pollMarketData(ctx) {
                 runtime._lastArbAt = now;
                 runtime._lastCraftArbAt = now;
                 log(`⚗ [需求工坊套利] ${rec.outName}（池深 ${craftCand.poolQty} 瓶 · 24h成交 ${craftCand.turnover} 铜 · 滑点后实净 +${craftCand.spreadPct}%），精准合成 ×${maxMake} 秒卖！`);
-                const craftedQty = await executeCraftArbDOM(ctx, rec.outName, maxMake);
+                const craftedQty = await executeCraftArbDOM(ctx, rec.outName, maxMake, { recipeValue: rec.recipeValue || "" });
                 if (craftedQty > 0) {
                   await page.waitForTimeout(900);
                   const sold = await executeResourceTradeDOM(ctx, rec.outId, rec.outName, "sell", craftedQty);
@@ -5671,19 +5714,20 @@ async function pollMarketData(ctx) {
             didArb = true;
           }
         }
-        // 寻找高值盘口套利 / 短时插针低买单（v2.33.0：必须先保证能量 ≥ 底仓，且只做高价差 ≥35%、单笔价值 ≥300 铜的大单，拒绝 20 铜小苍蝇单！）
-        if (!didArb && !isFinal5h && realEnergy >= enFloor && curCop - lockKeepCop >= 350) {
+        // 寻找高值盘口套利 / 短时插针低买单（v2.62.0 解除 2,500 铜与 60 能量死门槛：留 1,200 铜周转即可捕捉 ≥30% 暴跌插针与盘口套利！）
+        const arbKeepFloor = 1200;
+        if (!didArb && !isFinal5h && realEnergy >= enFloorTrigger && curCop - arbKeepFloor >= 350) {
           const cand = arbList.find(a =>
             (a.kind === "ARB" || a.kind === "BOOK" || a.kind === "DIP_BUY") &&
             a.id !== "circuit-energy" &&
             a.buyPrice >= 25 &&
-            a.buyPrice <= Math.min(maxBudget, curCop - lockKeepCop) &&
-            a.spreadPct >= 35 &&
+            a.buyPrice <= Math.min(maxBudget, curCop - arbKeepFloor) &&
+            a.spreadPct >= 30 &&
             now - (runtime._arbCooldowns[a.id] || 0) > 60000
           );
           if (cand) {
             const maxCap = 15;
-            const qty = Math.max(1, Math.min(maxCap, Math.floor(Math.min(dynOrderBudget, curCop - lockKeepCop) / (cand.buyPrice * 1.1))));
+            const qty = Math.max(1, Math.min(maxCap, Math.floor(Math.min(dynOrderBudget, curCop - arbKeepFloor) / (cand.buyPrice * 1.1))));
             if (qty * cand.buyPrice >= 300) {
               runtime._lastArbAt = now;
               log(`🏪 [经商抄底] 发现高值套利：${cand.name} ${cand.note}，尝试低买 ×${qty}`);
