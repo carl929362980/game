@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.61.1";
+const VER = "2.61.2";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -3037,12 +3037,18 @@ async function stepFSM(ctx) {
       }
 
       if (!s.mapOpen) runtime._v457PrepCheckedThisOpen = false;
-      // v2.60.0 防空瓶进图：只要快捷栏 R(血瓶) 或 T(蓝瓶) 为空，且仓库里已有对应药水，立刻触发整备装入快捷栏再出征（绝不带着空蓝槽进图！）
+      // v2.61.2 防死循环修复：每局回城最多触发一次空瓶自动装槽（按 runCount 去重 + 10 分钟冷却），彻底杜绝整备耗时 >60s 导致无限循环换装不进图！
       const invArrNow = (runtime.marketData && Array.isArray(runtime.marketData.inventory)) ? runtime.marketData.inventory : [];
       const bagEnPotQty = (invArrNow.find(x => x.id === "potion-energy") || {}).qty || 0;
       const bagHpPotQty = (invArrNow.find(x => x.id === "potion-health") || {}).qty || 0;
-      const needEquipPotNow = ((s.hudEnPotEmpty && bagEnPotQty > 0) || (s.hudHpPotEmpty && bagHpPotQty > 0)) && now - (runtime._lastPotAutoEquipAt || 0) > 60000;
-      if (needEquipPotNow) runtime._lastPotAutoEquipAt = now;
+      const needEquipPotNow =
+        runtime._potEquipAttemptedRun !== runtime.runCount &&
+        ((s.hudEnPotEmpty && bagEnPotQty > 0) || (s.hudHpPotEmpty && bagHpPotQty > 0)) &&
+        now - (runtime._lastPotAutoEquipAt || 0) > 600000;
+      if (needEquipPotNow) {
+        runtime._potEquipAttemptedRun = runtime.runCount;
+        runtime._lastPotAutoEquipAt = now;
+      }
       const needPrep = runtime.wantManualPrepare ||
         needEquipPotNow ||
         !runtime._v2470SupplyChecked ||
