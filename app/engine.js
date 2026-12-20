@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.59.0";
+const VER = "2.60.0";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -249,7 +249,8 @@ async function readPageSnapshot(page) {
 
     const heroLvs = [];
     const heroHpPcts = [];
-    // v2.40.0 兼容读取左下角主控角色 + 左上角 3 名同行队友（去重元素，防漏读主控等级）
+    const heroMpPcts = [];
+    // v2.40.0 兼容读取左下角主控角色 + 左上角 3 名同行队友（去重元素，防漏读主控等级、血量与蓝量/能量）
     const hudSet = new Set();
     const hudNodes = [];
     for (const h of document.querySelectorAll(".player-card, .leader-card, #player-hud, #player-vitals, [id*='player-card'], [class*='player-status'], #party-vitals .party-health")) {
@@ -265,13 +266,33 @@ async function readPageSnapshot(page) {
         const v = parseInt(m[1], 10);
         if (v >= 1 && v <= 99) heroLvs.push(v);
       }
-      const hm = (h.innerText || "").match(/生命\s*(\d+)\s*\/\s*(\d+)|HP\s*(\d+)\s*\/\s*(\d+)/i);
+      const txt = h.innerText || "";
+      const hm = txt.match(/生命\s*(\d+)\s*\/\s*(\d+)|HP\s*(\d+)\s*\/\s*(\d+)/i);
       if (hm) {
         const curH = parseInt(hm[1] || hm[3] || "0", 10);
         const maxH = parseInt(hm[2] || hm[4] || "0", 10);
         if (maxH > 0) heroHpPcts.push(Math.round((curH / maxH) * 100));
       }
+      const mm = txt.match(/(?:能量|法力|MP)\s*(\d+)\s*\/\s*(\d+)/i);
+      if (mm) {
+        const curM = parseInt(mm[1] || "0", 10);
+        const maxM = parseInt(mm[2] || "0", 10);
+        if (maxM > 0) heroMpPcts.push(Math.round((curM / maxM) * 100));
+      }
     }
+    // v2.60.0 读取底部快捷栏 R(血瓶) / T(蓝瓶) 实时剩余瓶数与空槽状态，彻底杜绝「快捷栏有瓶却重复买」和「蓝瓶空槽硬进本」
+    const parsePotSlot = (sel) => {
+      const b = document.querySelector(sel);
+      if (!b) return { present: false, empty: false, count: 0, ready: false };
+      const empty = b.classList.contains("empty");
+      const raw = ((b.textContent || "") + " " + (b.getAttribute("aria-label") || "") + " " + (b.getAttribute("title") || "")).replace(/\b[RTYP]\b/g, " ");
+      const cm = raw.match(/(?:×|x|X|\s)(\d{1,3})\b/) || (b.textContent || "").match(/(\d{1,3})/);
+      const count = empty ? 0 : (cm ? parseInt(cm[1], 10) : 1);
+      const ready = !empty && !b.disabled && !b.classList.contains("cooling") && !b.classList.contains("cooldown");
+      return { present: true, empty, count, ready };
+    };
+    const hpSlot = parsePotSlot("button.skill.heal");
+    const enSlot = parsePotSlot("button.skill.energy-potion");
     // 兜底：若只读到 3 名同行队友、漏了左下角主控，从屏幕左下角区域补读主控 Lv.N
     if (heroLvs.length === 3) {
       const wh = window.innerHeight || 780;
@@ -323,7 +344,10 @@ async function readPageSnapshot(page) {
       resultOpen, resultText, resultButtons,
       returnSummaryOpen, returnSummaryTitle, bagFullOpen, energyLowOpen, kitLowOpen, mapTitle,
       mapOpen, atlasOpen, unlockedStages, lastNodeCleared, selectedDungeonId, selectedStageName, currentDiff, startBtnInfo,
-      fatigue, fatigueMax, energy, heroLvs, heroHpPcts, disconnected, autoReconnecting,
+      fatigue, fatigueMax, energy, heroLvs, heroHpPcts, heroMpPcts,
+      hudHpPotEmpty: hpSlot.empty, hudHpPotCount: hpSlot.count, hudHpPotReady: hpSlot.ready,
+      hudEnPotEmpty: enSlot.empty, hudEnPotCount: enSlot.count, hudEnPotReady: enSlot.ready,
+      disconnected, autoReconnecting,
     };
   });
 }
@@ -1605,7 +1629,7 @@ async function autoPrepareAndSalvage(ctx) {
           }
         }
 
-        // 2) 若战术槽 Y(道具3) / P(道具4) 为空，切到「战术」页签自动装入：道具3=回春香(群奶)/护灯符(护盾)，道具4=战鼓旗(群攻Buff)/震荡雷(破防)！
+        // 2) v2.60.0 战术槽防空蓝优先配置：道具3(Y)=灵泉盏(团队回蓝!)→回春香(群奶)→护灯符(护盾)，道具4(P)=回春香/战鼓旗/震荡雷！
         if (supplyState.tac0Empty || supplyState.tac1Empty) {
           await page.evaluate(() => {
             const btn = document.querySelector('#bag-filters button[data-bag-filter="tactical"]');
@@ -1613,8 +1637,8 @@ async function autoPrepareAndSalvage(ctx) {
           });
           await page.waitForTimeout(450);
           const slotPlans = [
-            { need: supplyState.tac0Empty, idx: "0", picks: [{ key: "tactical-incense", name: "回春香" }, { key: "tactical-ward", name: "护灯符" }, { key: "tactical-spring", name: "灵泉盏" }] },
-            { need: supplyState.tac1Empty, idx: "1", picks: [{ key: "tactical-banner", name: "战鼓旗" }, { key: "tactical-thunder", name: "震荡雷" }, { key: "tactical-sunder", name: "裂罡钉" }] },
+            { need: supplyState.tac0Empty, idx: "0", picks: [{ key: "tactical-spring", name: "灵泉盏" }, { key: "tactical-incense", name: "回春香" }, { key: "tactical-ward", name: "护灯符" }] },
+            { need: supplyState.tac1Empty, idx: "1", picks: [{ key: "tactical-incense", name: "回春香" }, { key: "tactical-banner", name: "战鼓旗" }, { key: "tactical-thunder", name: "震荡雷" }, { key: "tactical-sunder", name: "裂罡钉" }] },
           ];
           for (const sp of slotPlans) {
             if (!sp.need) continue;
@@ -2840,6 +2864,46 @@ async function stepFSM(ctx) {
       const mm = String(Math.floor(elapsedSec / 60)).padStart(2, "0");
       const ss = String(elapsedSec % 60).padStart(2, "0");
       runtime.status = `⚔ 副本自动战斗中（房间 #${s.room} · ${runtime.activeStageName || ""} · ${mm}:${ss}）`;
+      // v2.60.0 副本战斗中「防空蓝/防暴毙主动补药」：
+      // 实时监控全队蓝量(heroMpPcts)与血量(heroHpPcts)，一旦有人蓝量 < 32% 或全队均蓝 < 42%，主动触发 T(蓝瓶) 与 Y(灵泉盏群回蓝)，彻底根治放不出技能卡关！
+      if (elapsedSec >= 6 && s.heroMpPcts && s.heroMpPcts.length >= 1) {
+        const minMp = Math.min(...s.heroMpPcts);
+        const avgMp = Math.round(s.heroMpPcts.reduce((a, b) => a + b, 0) / s.heroMpPcts.length);
+        if ((minMp <= 32 || avgMp <= 42) && s.hudEnPotReady && now - (runtime._lastAutoDrinkMpAt || 0) >= 10000) {
+          runtime._lastAutoDrinkMpAt = now;
+          const drank = await page.evaluate(() => {
+            const b = document.querySelector("button.skill.energy-potion:not(.empty):not(:disabled)");
+            if (b) { b.click(); return true; }
+            return false;
+          }).catch(() => false);
+          if (drank) {
+            log(`💧 [战斗自动喝蓝] 检测到队友蓝量告急（最低 ${minMp}% / 均蓝 ${avgMp}%），已自动使用 T(蓝瓶) 保障技能不断档！`);
+          }
+        }
+        if (avgMp <= 45 && now - (runtime._lastAutoSpringAt || 0) >= 15000) {
+          const usedSpring = await page.evaluate(() => {
+            const btns = Array.from(document.querySelectorAll("button.tactical-quick:not(.empty):not(:disabled)"));
+            const sp = btns.find(b => /灵泉盏/.test((b.getAttribute("title") || "") + (b.getAttribute("aria-label") || "") + (b.textContent || "")));
+            if (sp && !sp.classList.contains("cooling") && !sp.classList.contains("cooldown")) { sp.click(); return true; }
+            return false;
+          }).catch(() => false);
+          if (usedSpring) {
+            runtime._lastAutoSpringAt = now;
+            log(`⛲ [团队回蓝] 全队均蓝降至 ${avgMp}%，自动激活「灵泉盏」全队回蓝！`);
+          }
+        }
+      }
+      if (elapsedSec >= 6 && s.heroHpPcts && s.heroHpPcts.length >= 1) {
+        const minHpNow = Math.min(...s.heroHpPcts);
+        if (minHpNow > 0 && minHpNow <= 45 && s.hudHpPotReady && now - (runtime._lastAutoDrinkHpAt || 0) >= 10000) {
+          runtime._lastAutoDrinkHpAt = now;
+          await page.evaluate(() => {
+            const b = document.querySelector("button.skill.heal:not(.empty):not(:disabled)");
+            if (b) b.click();
+          }).catch(() => {});
+        }
+      }
+
       // v2.9.0 15 秒零损耗防送头探测：进本 3~12 秒内若有人暴毙(HP=0)或主控血量<45%且全队均血<60%，立刻撤退全额退还 20 体力 + 2 电路能量！
       if (elapsedSec >= 3 && elapsedSec <= 12 && s.heroHpPcts && s.heroHpPcts.length >= 2 && now - (runtime._lastBailoutAt || 0) > 20000) {
         const hasDead = s.heroHpPcts.some(p => p <= 0);
@@ -2971,7 +3035,14 @@ async function stepFSM(ctx) {
       }
 
       if (!s.mapOpen) runtime._v457PrepCheckedThisOpen = false;
+      // v2.60.0 防空瓶进图：只要快捷栏 R(血瓶) 或 T(蓝瓶) 为空，且仓库里已有对应药水，立刻触发整备装入快捷栏再出征（绝不带着空蓝槽进图！）
+      const invArrNow = (runtime.marketData && Array.isArray(runtime.marketData.inventory)) ? runtime.marketData.inventory : [];
+      const bagEnPotQty = (invArrNow.find(x => x.id === "potion-energy") || {}).qty || 0;
+      const bagHpPotQty = (invArrNow.find(x => x.id === "potion-health") || {}).qty || 0;
+      const needEquipPotNow = ((s.hudEnPotEmpty && bagEnPotQty > 0) || (s.hudHpPotEmpty && bagHpPotQty > 0)) && now - (runtime._lastPotAutoEquipAt || 0) > 60000;
+      if (needEquipPotNow) runtime._lastPotAutoEquipAt = now;
       const needPrep = runtime.wantManualPrepare ||
+        needEquipPotNow ||
         !runtime._v2470SupplyChecked ||
         ((cfg.autoPrepare || cfg.autoSalvage) && (runtime.runCount - runtime.lastPrepareRun >= Math.max(1, cfg.prepareEveryRuns || 3)));
       if (needPrep && !s.mapOpen) {
@@ -4963,44 +5034,55 @@ async function pollMarketData(ctx) {
           }
         }
 
-        // 策略 0-POTION（v2.54.0 理性控本补药：严禁高价接盘 120~150 铜蓝瓶！只在 ≤85 铜低价区间少量补给，且拉长冷却防装入快捷栏后重复买单！）
-        if (!didArb && !isPreLaunch && curCop >= 800 && now - (runtime._lastHpPotBuyAt || 0) > 600000) {
-          const hpPotP = byId["potion-health"];
-          const heldHp = invList.find(x => x.id === "potion-health");
-          const curHpQty = heldHp ? heldHp.qty : 0;
-          if (hpPotP && hpPotP.hasLiquidity && hpPotP.price > 0 && hpPotP.price <= 85 && curHpQty < 3) {
-            const needHp = Math.min(6, 6 - curHpQty);
-            const estCost = Math.round(hpPotP.price * needHp * 1.15);
-            if (curCop - estCost >= 600) {
+        // 策略 0-POTION（v2.60.0 精准双槽防断蓝/断血补给）：
+        //  - 合并计算「背包库存 + 快捷栏 R/T 实时余量」，绝不会因为装入快捷栏就重复狂买！
+        //  - 蓝瓶·基础：总余量 < 6 且单价 ≤ 165 铜自动补至 10 瓶（蓝不够放不出技能是卡关核心痛点，必须保证不断蓝！）
+        //  - 血瓶·基础：总余量 < 6 且单价 ≤ 135 铜自动补至 10 瓶！
+        const hudEnPotCnt = Number((runtime.snap && runtime.snap.hudEnPotCount) || 0);
+        const hudHpPotCnt = Number((runtime.snap && runtime.snap.hudHpPotCount) || 0);
+        if (!didArb && !isPreLaunch && curCop >= 550 && now - (runtime._lastEnPotBuyAt || 0) > 180000) {
+          const enPotP = byId["potion-energy"];
+          const heldEnPot = invList.find(x => x.id === "potion-energy");
+          const curEnPotQty = heldEnPot ? heldEnPot.qty : 0;
+          const totalEnPot = curEnPotQty + hudEnPotCnt;
+          if (enPotP && enPotP.hasLiquidity && enPotP.price > 0 && enPotP.price <= 165 && totalEnPot < 6) {
+            const needEn = Math.min(8, 10 - totalEnPot);
+            const maxAfford = Math.floor((curCop - 350) / (enPotP.price * 1.15));
+            const buyEn = Math.min(needEn, maxAfford);
+            if (buyEn >= 1) {
+              const estCost = Math.round(enPotP.price * buyEn * 1.15);
               runtime._lastArbAt = now;
-              runtime._lastHpPotBuyAt = now;
-              log(`🧪 [低价补血瓶] 当前血瓶·基础仅 ${curHpQty} 瓶（低价 ${Math.round(hpPotP.price)} 铜），小批补购 ×${needHp} 保障续航！`);
-              const ok = await executeResourceTradeDOM(ctx, "potion-health", "血瓶·基础", "buy", needHp);
+              runtime._lastEnPotBuyAt = now;
+              log(`💧 [防空蓝补蓝瓶] 当前蓝瓶总余量仅 ${totalEnPot} 瓶（包${curEnPotQty}+栏${hudEnPotCnt} · 现价 ${Math.round(enPotP.price)} 铜），自动补购 ×${buyEn} 保障全队放技能！`);
+              const ok = await executeResourceTradeDOM(ctx, "potion-energy", "蓝瓶·基础", "buy", buyEn);
               if (ok) {
                 runtime.marketData.tradeCount++;
                 ledger.buyCopper += estCost;
-                log(`✅ [血瓶补给到账] 血瓶·基础 +${needHp}（库存 ~${curHpQty + needHp} 瓶）！`);
+                log(`✅ [蓝瓶补给到账] 蓝瓶·基础 +${buyEn}（总余量 ~${totalEnPot + buyEn} 瓶），下局自动装入 T 栏满蓝开打！`);
               }
               didArb = true;
             }
           }
         }
-        if (!didArb && !isPreLaunch && curCop >= 1500 && now - (runtime._lastEnPotBuyAt || 0) > 900000) {
-          const enPotP = byId["potion-energy"];
-          const heldEnPot = invList.find(x => x.id === "potion-energy");
-          const curEnPotQty = heldEnPot ? heldEnPot.qty : 0;
-          if (enPotP && enPotP.hasLiquidity && enPotP.price > 0 && enPotP.price <= 85 && curEnPotQty < 2) {
-            const needEn = Math.min(3, 4 - curEnPotQty);
-            const estCost = Math.round(enPotP.price * needEn * 1.15);
-            if (curCop - estCost >= 1000) {
+        if (!didArb && !isPreLaunch && curCop >= 550 && now - (runtime._lastHpPotBuyAt || 0) > 180000) {
+          const hpPotP = byId["potion-health"];
+          const heldHp = invList.find(x => x.id === "potion-health");
+          const curHpQty = heldHp ? heldHp.qty : 0;
+          const totalHpPot = curHpQty + hudHpPotCnt;
+          if (hpPotP && hpPotP.hasLiquidity && hpPotP.price > 0 && hpPotP.price <= 135 && totalHpPot < 6) {
+            const needHp = Math.min(8, 10 - totalHpPot);
+            const maxAfford = Math.floor((curCop - 350) / (hpPotP.price * 1.15));
+            const buyHp = Math.min(needHp, maxAfford);
+            if (buyHp >= 1) {
+              const estCost = Math.round(hpPotP.price * buyHp * 1.15);
               runtime._lastArbAt = now;
-              runtime._lastEnPotBuyAt = now;
-              log(`💧 [低价补蓝瓶] 当前蓝瓶·基础仅 ${curEnPotQty} 瓶（低价 ${Math.round(enPotP.price)} 铜 ≤85），小批补购 ×${needEn}！`);
-              const ok = await executeResourceTradeDOM(ctx, "potion-energy", "蓝瓶·基础", "buy", needEn);
+              runtime._lastHpPotBuyAt = now;
+              log(`🧪 [防断血补血瓶] 当前血瓶总余量仅 ${totalHpPot} 瓶（包${curHpQty}+栏${hudHpPotCnt} · 现价 ${Math.round(hpPotP.price)} 铜），自动补购 ×${buyHp} 保障续航！`);
+              const ok = await executeResourceTradeDOM(ctx, "potion-health", "血瓶·基础", "buy", buyHp);
               if (ok) {
                 runtime.marketData.tradeCount++;
                 ledger.buyCopper += estCost;
-                log(`✅ [蓝瓶补给到账] 蓝瓶·基础 +${needEn}（库存 ~${curEnPotQty + needEn} 瓶）！`);
+                log(`✅ [血瓶补给到账] 血瓶·基础 +${buyHp}（总余量 ~${totalHpPot + buyHp} 瓶）！`);
               }
               didArb = true;
             }
