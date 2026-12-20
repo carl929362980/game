@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.60.0";
+const VER = "2.61.0";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -2864,12 +2864,12 @@ async function stepFSM(ctx) {
       const mm = String(Math.floor(elapsedSec / 60)).padStart(2, "0");
       const ss = String(elapsedSec % 60).padStart(2, "0");
       runtime.status = `⚔ 副本自动战斗中（房间 #${s.room} · ${runtime.activeStageName || ""} · ${mm}:${ss}）`;
-      // v2.60.0 副本战斗中「防空蓝/防暴毙主动补药」：
-      // 实时监控全队蓝量(heroMpPcts)与血量(heroHpPcts)，一旦有人蓝量 < 32% 或全队均蓝 < 42%，主动触发 T(蓝瓶) 与 Y(灵泉盏群回蓝)，彻底根治放不出技能卡关！
+      // v2.61.0 副本战斗中「防空蓝/防暴毙主动补药」：
+      // 实时监控全队蓝量(heroMpPcts)与血量(heroHpPcts)，一旦有人蓝量 ≤ 35% 或全队均蓝 ≤ 45% 主动喝 T(蓝瓶) + 放灵泉盏，血 ≤ 50% 主动喝 R(血瓶)！
       if (elapsedSec >= 6 && s.heroMpPcts && s.heroMpPcts.length >= 1) {
         const minMp = Math.min(...s.heroMpPcts);
         const avgMp = Math.round(s.heroMpPcts.reduce((a, b) => a + b, 0) / s.heroMpPcts.length);
-        if ((minMp <= 32 || avgMp <= 42) && s.hudEnPotReady && now - (runtime._lastAutoDrinkMpAt || 0) >= 10000) {
+        if ((minMp <= 35 || avgMp <= 45) && s.hudEnPotReady && now - (runtime._lastAutoDrinkMpAt || 0) >= 10000) {
           runtime._lastAutoDrinkMpAt = now;
           const drank = await page.evaluate(() => {
             const b = document.querySelector("button.skill.energy-potion:not(.empty):not(:disabled)");
@@ -2880,7 +2880,7 @@ async function stepFSM(ctx) {
             log(`💧 [战斗自动喝蓝] 检测到队友蓝量告急（最低 ${minMp}% / 均蓝 ${avgMp}%），已自动使用 T(蓝瓶) 保障技能不断档！`);
           }
         }
-        if (avgMp <= 45 && now - (runtime._lastAutoSpringAt || 0) >= 15000) {
+        if (avgMp <= 48 && now - (runtime._lastAutoSpringAt || 0) >= 15000) {
           const usedSpring = await page.evaluate(() => {
             const btns = Array.from(document.querySelectorAll("button.tactical-quick:not(.empty):not(:disabled)"));
             const sp = btns.find(b => /灵泉盏/.test((b.getAttribute("title") || "") + (b.getAttribute("aria-label") || "") + (b.textContent || "")));
@@ -2895,7 +2895,7 @@ async function stepFSM(ctx) {
       }
       if (elapsedSec >= 6 && s.heroHpPcts && s.heroHpPcts.length >= 1) {
         const minHpNow = Math.min(...s.heroHpPcts);
-        if (minHpNow > 0 && minHpNow <= 45 && s.hudHpPotReady && now - (runtime._lastAutoDrinkHpAt || 0) >= 10000) {
+        if (minHpNow > 0 && minHpNow <= 50 && s.hudHpPotReady && now - (runtime._lastAutoDrinkHpAt || 0) >= 10000) {
           runtime._lastAutoDrinkHpAt = now;
           await page.evaluate(() => {
             const b = document.querySelector("button.skill.heal:not(.empty):not(:disabled)");
@@ -3055,6 +3055,28 @@ async function stepFSM(ctx) {
         return;
       }
 
+      // v2.61.0 回城最高优先级(P0)：优先执行预约的自用低成本血/蓝瓶合成（第2章便宜配方 / 免费绑定库存），合成完直接留作刷本自用绝不卖出！
+      if (runtime.pendingSelfPotionCraft && !s.mapOpen && !s.resultOpen && !s.captchaOpen && now - (runtime.pendingSelfPotionCraft.at || 0) < 600000) {
+        const pjob = runtime.pendingSelfPotionCraft;
+        runtime.pendingSelfPotionCraft = null;
+        runtime.fsm = "PREFLIGHT";
+        runtime.status = `🧪 回城自造省钱药水：${pjob.outName} ×${pjob.qty}…`;
+        log(`🧪 [P0自用造药] 回城使用「${pjob.useBound ? "免费绑定库存" : (pjob.recipeLabel || "低价配方")}」合成自用 ${pjob.outName} ×${pjob.qty}（${pjob.note || "充实药库"}）！`);
+        const madeQty = await executeCraftArbDOM(ctx, pjob.outName, pjob.qty, {
+          fromFsm: true,
+          recipeValue: pjob.recipeValue || "",
+          useBound: !!pjob.useBound,
+        });
+        if (madeQty > 0) {
+          runtime.lastMarketPollAt = 0;
+          if (s.hudEnPotEmpty || s.hudHpPotEmpty) runtime.wantManualPrepare = true;
+          log(`✅ [P0自用造药成功] 已自造 ${pjob.outName} +${madeQty} 瓶入库（零中间商差价，满药冲高级图）！`);
+        } else if (madeQty === 0) {
+          log(`ℹ [P0自用造药] ${pjob.outName}（${pjob.useBound ? "绑定库存" : (pjob.recipeLabel || "配方")}）当前可合成为 0，转由市场/其他通道补给`);
+        }
+        return;
+      }
+
       // v2.42.0 回城顺手秒印工坊暴利单（TTL 放宽到 10 分钟适配第2章+长副本，绝不过期；且区分布局未打开 vs 真的可合成为 0！）
       if (runtime.pendingCraftArb && !s.mapOpen && !s.resultOpen && !s.captchaOpen && now - (runtime.pendingCraftArb.at || 0) < 600000) {
         const job = runtime.pendingCraftArb;
@@ -3062,21 +3084,32 @@ async function stepFSM(ctx) {
         runtime.fsm = "PREFLIGHT";
         runtime.status = `⚗ 回城顺手工坊印钞：${job.outName} ×${job.qty}…`;
         log(`⚗ [回城顺手印钞] 执行预约工坊单 ${job.outName}（+${job.spreadPct}%，卖价 ${job.sellPrice} 铜），自动合成 ×${job.qty} → 秒卖池子！`);
-        const craftedQty = await executeCraftArbDOM(ctx, job.outName, job.qty, { fromFsm: true });
+        const craftedQty = await executeCraftArbDOM(ctx, job.outName, job.qty, { fromFsm: true, recipeValue: job.recipeValue || "" });
         if (craftedQty > 0) {
+          // v2.61.0 卖前强制留足 15 瓶自用血/蓝瓶底仓，绝不为了套利把自用蓝瓶卖穿！
+          const invNowC = (runtime.marketData && Array.isArray(runtime.marketData.inventory)) ? runtime.marketData.inventory : [];
+          const heldOutNow = (invNowC.find(x => x.id === job.outId) || {}).qty || 0;
+          const hudSlotCnt = job.outId === "potion-energy" ? (s.hudEnPotCount || 0) : (job.outId === "potion-health" ? (s.hudHpPotCount || 0) : 0);
+          const isSelfPot = (job.outId === "potion-energy" || job.outId === "potion-health");
+          const sellableQty = isSelfPot ? Math.max(0, Math.min(craftedQty, (heldOutNow + hudSlotCnt + craftedQty) - 15)) : craftedQty;
+          if (sellableQty <= 0) {
+            log(`🛡 [P0药库保护] 合成 ${job.outName} ×${craftedQty} 全部留作自用补足 15 瓶底仓，暂不外售！`);
+            runtime.lastMarketPollAt = 0;
+            return;
+          }
           await page.waitForTimeout(700);
-          const sold = await executeResourceTradeDOM(ctx, job.outId, job.outName, "sell", craftedQty, { fromFsm: true });
+          const sold = await executeResourceTradeDOM(ctx, job.outId, job.outName, "sell", sellableQty, { fromFsm: true });
           if (sold) {
             runtime.marketData.tradeCount++;
-            const gross = Math.round(job.sellPrice * craftedQty * 0.90);
-            const estNet = Math.round(gross - (job.buyPrice || 0) * craftedQty);
+            const gross = Math.round(job.sellPrice * sellableQty * 0.90);
+            const estNet = Math.round(gross - (job.buyPrice || 0) * sellableQty);
             if (runtime.marketData.ledger) {
               runtime.marketData.ledger.sellCopper = (runtime.marketData.ledger.sellCopper || 0) + gross;
               runtime.marketData.ledger.arbProfit = (runtime.marketData.ledger.arbProfit || 0) + estNet;
             }
             runtime.lastMarketPollAt = 0;
             triggerBeep("工坊套利落袋");
-            log(`✅ [回城印钞落袋] 合成并卖出 ${job.outName} ×${craftedQty}，到账 ~${gross} 铜（净赚约 +${estNet} 铜）！`);
+            log(`✅ [回城印钞落袋] 合成 ${job.outName} ×${craftedQty}、卖出 ×${sellableQty}，到账 ~${gross} 铜（净赚约 +${estNet} 铜）！`);
           } else {
             log(`⚠ [回城印钞] 已合成 ${job.outName} ×${craftedQty}，卖出未确认（留待市场轮询继续卖）`, "WARN");
           }
@@ -4089,13 +4122,28 @@ async function executeCraftArbDOM(ctx, recipeName, qty, opts = {}) {
       await captureDebug(ctx, "forge_potion_detail");
     }
 
-    // 3) 先读取页面真实「可合成 N 份」(.workshop-craftable)，自动把合成数量封顶到可合成上限，避免超量导致按钮变成「购买材料并合成」而卡死！
-    const prepInfo = await page.evaluate((wantQty) => {
-      // 确保「使用绑定库存」未勾选（否则成品绑定不能卖！）
-      const cbs = Array.from(document.querySelectorAll('input[type="checkbox"]'));
+    // 3) v2.61.0 支持切换「第1章 / 第2章材料配方」(opts.recipeValue) 与「绑定库存自用勾选」(opts.useBound)！
+    if (opts.recipeValue) {
+      await page.evaluate((rv) => {
+        const fw = document.querySelector('section.forge-window[data-ws-route="forge"], section.forge-window, [role="dialog"][aria-label="工坊"]') || document;
+        const sel = fw.querySelector('select[aria-label="材料配方"]');
+        if (sel && sel.querySelector(`option[value="${rv}"]`) && sel.value !== rv) {
+          sel.value = rv;
+          sel.dispatchEvent(new Event("input", { bubbles: true }));
+          sel.dispatchEvent(new Event("change", { bubbles: true }));
+        }
+      }, opts.recipeValue);
+      await page.waitForTimeout(420);
+    }
+    const prepInfo = await page.evaluate(({ wantQty, wantBound }) => {
+      // 按需勾选/取消勾选「使用绑定库存（自用铜币 300）」：自用造药勾选白嫖绑定库存，套利外售务必取消勾选！
+      const cbs = Array.from(document.querySelectorAll('input[data-ew-bind-choice], input[type="checkbox"]'));
       for (const cb of cbs) {
         const lbl = (cb.closest("label")?.textContent || cb.parentElement?.textContent || "");
-        if (/绑定/.test(lbl) && cb.checked) cb.click();
+        if (cb.hasAttribute("data-ew-bind-choice") || /绑定/.test(lbl)) {
+          if (wantBound && !cb.checked) cb.click();
+          else if (!wantBound && cb.checked) cb.click();
+        }
       }
       const craftableTxt = (document.querySelector(".workshop-craftable")?.textContent || "").trim();
       const cm = craftableTxt.match(/可合成\s*(\d+)\s*份/);
@@ -4123,7 +4171,7 @@ async function executeCraftArbDOM(ctx, recipeName, qty, opts = {}) {
         }
       }
       return { ok: true, maxCraftable, actualQty, craftableTxt };
-    }, qty);
+    }, { wantQty: qty, wantBound: !!opts.useBound });
     if (!prepInfo || !prepInfo.ok || prepInfo.actualQty <= 0) {
       await closeWorkspaceModals(page);
       return 0;
@@ -4802,38 +4850,45 @@ async function pollMarketData(ctx) {
         return;
       }
 
-      // v2.46.0 缺铜自动少量卖金补血：当铜钱 < 1,200 且金币余额 ≥ 0.15（硬保留 ≥0.10 金压舱，20 分钟冷却防刷屏），自动按当前金价卖出 ~0.04~0.06 金换取 ~5,000 铜活钱用于全队强化+补能量+经商周转，且 30 分钟内禁止反向买金防来回损耗手续费！
+      // v2.61.0 P1 流动周转铜钱池补血：
+      //  - 放宽卖金门槛至 gold ≥ 0.08（硬保留 ≥0.05 金压舱），彻底解除此前 0.12 金却因现金卡 440 铜买不起血蓝瓶的死锁！
+      //  - 血/蓝瓶缺口时铜钱 < 1,600 即触发，平常 < 1,200 触发，每次仅卖 0.02~0.03 金换回 ~3,200~4,800 铜优先喂饱 20 瓶血蓝药与冲级！
       const curCopCheck = Number(runtime.marketData.copper || 0);
       const curGoldCheck = Number(runtime.marketData.goldBalance || 0);
+      const quickEnPotTot = ((invList.find(x => x.id === "potion-energy") || {}).qty || 0) + Number((runtime.snap && runtime.snap.hudEnPotCount) || 0);
+      const quickHpPotTot = ((invList.find(x => x.id === "potion-health") || {}).qty || 0) + Number((runtime.snap && runtime.snap.hudHpPotCount) || 0);
+      const needPotCop = (quickEnPotTot < 12 || quickHpPotTot < 12);
+      const copTopupLine = needPotCop ? 1600 : 1200;
       if (
         !isPreLaunch &&
         canDomTrade &&
-        curCopCheck < 1200 &&
-        curGoldCheck >= 0.15 &&
+        curCopCheck < copTopupLine &&
+        curGoldCheck >= 0.08 &&
         goldPrice >= 50000 &&
-        now - (cfg.s1LastAutoGoldSellAt || 0) >= 20 * 60 * 1000 &&
+        now - (cfg.s1LastAutoGoldSellAt || 0) >= 15 * 60 * 1000 &&
         now - (runtime._lastAutoGoldSellTryAt || 0) >= 35000
       ) {
         runtime._lastAutoGoldSellTryAt = now;
-        const maxSellable = Math.floor((curGoldCheck - 0.10) * 100) / 100;
-        const wantGold = Math.round((5000 / (goldPrice * 0.90)) * 100) / 100;
-        const sellGoldAmt = Math.min(maxSellable, Math.max(0.03, Math.min(0.06, wantGold)));
+        const maxSellable = Math.floor((curGoldCheck - 0.05) * 100) / 100;
+        const targetCopNeed = needPotCop ? 4500 : 3600;
+        const wantGold = Math.round((targetCopNeed / (goldPrice * 0.90)) * 100) / 100;
+        const sellGoldAmt = Math.min(maxSellable, Math.max(0.02, Math.min(0.04, wantGold)));
         if (sellGoldAmt >= 0.02) {
           const estCopper = Math.round(goldPrice * sellGoldAmt * 0.90);
-          log(`💰 [缺铜自动卖金补血] 当前铜钱 ${curCopCheck} < 1,200、金价高位 ${Math.round(goldPrice)} 铜，自动卖出「金币」×${sellGoldAmt} 换取约 +${estCopper} 铜（保留 ${(curGoldCheck - sellGoldAmt).toFixed(2)} 金压舱）…`);
+          log(`💰 [P1周转补铜] 当前铜钱 ${curCopCheck} < ${copTopupLine}（血瓶${quickHpPotTot}/蓝瓶${quickEnPotTot} · 金价 ${Math.round(goldPrice)}），自动小额卖金 ×${sellGoldAmt} 换取约 +${estCopper} 铜（保留 ${(curGoldCheck - sellGoldAmt).toFixed(2)} 金压舱）…`);
           const ok = await executeResourceTradeDOM(ctx, "gold", "金币", "sell", sellGoldAmt);
           if (ok) {
             cfg.s1LastAutoGoldSellAt = now;
             runtime._lastGoldLockAt = now + 1800000; // 30 分钟内禁止反向买金防来回亏手续费
-            runtime._lastEnergyPlanAt = now + 600000; // 10 分钟内暂停溢价囤能量，保住刚卖金换来的周转铜钱！
+            runtime._lastEnergyPlanAt = now + 600000; // 10 分钟内暂停溢价囤能量，保住刚卖金换来的买药与周转铜钱！
             runtime.marketData.tradeCount++;
             if (runtime.marketData.ledger) runtime.marketData.ledger.sellCopper = (runtime.marketData.ledger.sellCopper || 0) + estCopper;
             saveConfig();
             runtime.lastMarketPollAt = 0;
             triggerBeep("缺铜卖金补血到账");
-            log(`✅ [卖金补血成功] 已卖出金币 ×${sellGoldAmt} 到账约 +${estCopper} 铜！全队强化、电路能量补给与工坊周转全面恢复满血！`);
+            log(`✅ [P1补铜成功] 已卖出金币 ×${sellGoldAmt} 到账约 +${estCopper} 铜！立刻优先补足血瓶/蓝瓶至 20 瓶全速冲级！`);
           } else {
-            log(`⚠ [缺铜卖金] 卖出金币 ×${sellGoldAmt} 未确认，35 秒后重试`, "WARN");
+            log(`⚠ [P1补铜] 卖出金币 ×${sellGoldAmt} 未确认，35 秒后重试`, "WARN");
           }
           return;
         }
@@ -4998,7 +5053,7 @@ async function pollMarketData(ctx) {
             { id: "alk-common-2", name: "硫火砂", maxBuy: 0, maxBudget: 600, batchMax: 25, tpMult: 1.08, keepMin: 0, reserveCop: dynReserve },
             { id: "alk-essence-2", name: "赤硫精", maxBuy: 0, maxBudget: 600, batchMax: 20, tpMult: 1.08, keepMin: 0, reserveCop: dynReserve },
             { id: "awakening-dust", name: "凝辉砂", maxBuy: 0, maxBudget: 800, batchMax: 30, tpMult: 1.08, keepMin: 10, reserveCop: dynReserve },
-            { id: "potion-energy", name: "蓝瓶·基础", maxBuy: 0, maxBudget: 800, batchMax: 15, tpMult: 1.08, keepMin: 8, reserveCop: dynReserve },
+            { id: "potion-energy", name: "蓝瓶·基础", maxBuy: 0, maxBudget: 800, batchMax: 15, tpMult: 1.08, keepMin: 15, reserveCop: dynReserve },
             { id: "potion-energy-40", name: "蓝瓶·高阶", maxBuy: 0, maxBudget: 1500, batchMax: 12, tpMult: 1.08, keepMin: 2, reserveCop: dynReserve },
           ];
           if (now - (runtime._lastWaveTradeAt || 0) > 20000) {
@@ -5034,50 +5089,131 @@ async function pollMarketData(ctx) {
           }
         }
 
-        // 策略 0-POTION（v2.60.0 精准双槽防断蓝/断血补给）：
-        //  - 合并计算「背包库存 + 快捷栏 R/T 实时余量」，绝不会因为装入快捷栏就重复狂买！
-        //  - 蓝瓶·基础：总余量 < 6 且单价 ≤ 165 铜自动补至 10 瓶（蓝不够放不出技能是卡关核心痛点，必须保证不断蓝！）
-        //  - 血瓶·基础：总余量 < 6 且单价 ≤ 135 铜自动补至 10 瓶！
+        // 策略 0-POTION（v2.61.0 P0 最高优先级：血瓶 15~25 瓶 + 蓝瓶 15~25 瓶三路比价最省钱补给！）
+        //  ① 免费绑定库存白嫖：定期预约用「自用铜币+绑定材料」合免费自用蓝/血瓶；
+        //  ② 动态三路比价（市场直买 vs 第2章低价配方 brew-2 vs 第1章配方 brew-1，封顶 210 铜防贵过系统商店 216 铜）：
+        //     - 若第2章配方（炉底焦渣×2+烬绒花×1+河滩麻纤×1+15铜）比市场便宜 ≥20%，优先补足缺口麻纤并预约回城低价自造！
+        //     - 否则（如血瓶市场 91 铜远低于合成 164 铜，或库存 < 5 急需救场），直接从市场补至 20 瓶！
+        //  ③ 血蓝瓶均 ≥ 10 瓶后，自动把此前切去「简单 (easy)」的难度恢复为「普通 (2.15×经验)」全速冲 Lv.20！
         const hudEnPotCnt = Number((runtime.snap && runtime.snap.hudEnPotCount) || 0);
         const hudHpPotCnt = Number((runtime.snap && runtime.snap.hudHpPotCount) || 0);
-        if (!didArb && !isPreLaunch && curCop >= 550 && now - (runtime._lastEnPotBuyAt || 0) > 180000) {
+        const heldEnPot = invList.find(x => x.id === "potion-energy");
+        const heldHpPot = invList.find(x => x.id === "potion-health");
+        const curEnPotQty = heldEnPot ? heldEnPot.qty : 0;
+        const curHpPotQty = heldHpPot ? heldHpPot.qty : 0;
+        const totalEnPot = curEnPotQty + hudEnPotCnt;
+        const totalHpPot = curHpPotQty + hudHpPotCnt;
+
+        // 满药自动从「简单」恢复「普通 (2.15×经验)」一次，提速冲 Lv.20 转职！
+        if (!cfg.s1V2610AutoNormalDone && cfg.difficulty === "easy" && totalEnPot >= 10 && totalHpPot >= 10) {
+          cfg.s1V2610AutoNormalDone = true;
+          cfg.difficulty = "normal";
+          saveConfig();
+          log(`🚀 [P3满药提速] 血瓶(${totalHpPot}) 与 蓝瓶(${totalEnPot}) 均已充裕！自动从「简单」切回「普通难度 (2.15×经验)」加速冲 Lv.20 转职！`);
+        }
+
+        // ① 免费绑定库存造自用蓝瓶（每 30 分钟检查一次，把 300 绑定自用铜币 + 绑定材料变成免费自用蓝瓶！）
+        if (!runtime.pendingSelfPotionCraft && totalEnPot < 18 && now - (runtime._lastBoundPotCraftAt || 0) > 1800000) {
+          runtime._lastBoundPotCraftAt = now;
+          runtime.pendingSelfPotionCraft = {
+            outName: "蓝瓶·基础",
+            qty: 10,
+            recipeValue: "brew-2-energy",
+            recipeLabel: "第2章配方(绑定)",
+            useBound: true,
+            note: "零可交易铜钱成本，白嫖自用铜币与绑定材料",
+            at: now,
+          };
+        }
+
+        // ② 蓝瓶·基础补给（目标 20 瓶，低于 12 瓶即补：优先比价第2章低价配方 vs 市场直买）
+        if (!didArb && !isPreLaunch && totalEnPot < 12 && curCop >= 450 && now - (runtime._lastEnPotBuyAt || 0) > 90000) {
           const enPotP = byId["potion-energy"];
-          const heldEnPot = invList.find(x => x.id === "potion-energy");
-          const curEnPotQty = heldEnPot ? heldEnPot.qty : 0;
-          const totalEnPot = curEnPotQty + hudEnPotCnt;
-          if (enPotP && enPotP.hasLiquidity && enPotP.price > 0 && enPotP.price <= 165 && totalEnPot < 6) {
-            const needEn = Math.min(8, 10 - totalEnPot);
-            const maxAfford = Math.floor((curCop - 350) / (enPotP.price * 1.15));
+          const mktEnPrice = (enPotP && enPotP.hasLiquidity && enPotP.price > 0) ? enPotP.price : 999;
+          const fibreP = byId["mat-ch1-river-fibre"];
+          const slagQty = (invList.find(x => x.id === "mat-ch2-furnace-slag") || {}).qty || 0;
+          const ashQty = (invList.find(x => x.id === "mat-ch2-ash-flower") || {}).qty || 0;
+          const fibreQty = (invList.find(x => x.id === "mat-ch1-river-fibre") || {}).qty || 0;
+          const ch2MaxByLocalMats = Math.min(Math.floor(slagQty / 2), ashQty);
+          const fibrePrice = (fibreP && fibreP.hasLiquidity && fibreP.price > 0) ? fibreP.price : 999;
+          const ch2CraftUnit = ((byId["mat-ch2-furnace-slag"]?.price || 0.5) * 2) + (byId["mat-ch2-ash-flower"]?.price || 15) + fibrePrice + 15;
+          const needEn = Math.min(10, 20 - totalEnPot);
+
+          // 当第2章配方比市场便宜 ≥ 20% 且我们已有充足焦渣+烬绒花、且库存 ≥ 3 瓶不急着秒进图时：走「第2章低价配方」省 40%！
+          if (ch2MaxByLocalMats >= 4 && ch2CraftUnit < mktEnPrice * 0.80 && totalEnPot >= 3 && !runtime.pendingSelfPotionCraft) {
+            const wantMake = Math.min(needEn, ch2MaxByLocalMats, 10);
+            if (fibreQty >= Math.min(4, wantMake)) {
+              const canNow = Math.min(wantMake, fibreQty);
+              runtime._lastEnPotBuyAt = now;
+              runtime.pendingSelfPotionCraft = {
+                outName: "蓝瓶·基础",
+                qty: canNow,
+                recipeValue: "brew-2-energy",
+                recipeLabel: "第2章配方",
+                useBound: false,
+                note: `单瓶成本仅 ~${Math.round(ch2CraftUnit)} 铜，比市场 ${Math.round(mktEnPrice)} 铜省 ${Math.round(mktEnPrice - ch2CraftUnit)} 铜`,
+                at: now,
+              };
+              log(`🧪 [P0比价→第2章自造蓝瓶] 已有焦渣/烬绒花/麻纤，预约回城用第2章配方合 蓝瓶·基础 ×${canNow}（~${Math.round(ch2CraftUnit)} 铜/瓶 vs 市场 ${Math.round(mktEnPrice)} 铜）！`);
+            } else if (fibreP && fibreP.hasLiquidity && fibrePrice <= 110) {
+              const buyFibre = Math.min(wantMake - fibreQty, Math.floor((curCop - 300) / (fibrePrice * 1.15)));
+              if (buyFibre >= 2) {
+                const estF = Math.round(fibrePrice * buyFibre * 1.15);
+                runtime._lastArbAt = now;
+                runtime._lastEnPotBuyAt = now;
+                log(`🛒 [P0省钱造蓝瓶·买麻纤] 第2章配方合蓝瓶仅 ~${Math.round(ch2CraftUnit)} 铜（比市场 ${Math.round(mktEnPrice)} 铜便宜 40%），先买 河滩麻纤 ×${buyFibre}（现价 ${Math.round(fibrePrice)} 铜）回城自造！`);
+                const okF = await executeResourceTradeDOM(ctx, "mat-ch1-river-fibre", "河滩麻纤", "buy", buyFibre);
+                if (okF) {
+                  runtime.marketData.tradeCount++;
+                  ledger.buyCopper += estF;
+                  runtime.pendingSelfPotionCraft = {
+                    outName: "蓝瓶·基础",
+                    qty: Math.min(ch2MaxByLocalMats, fibreQty + buyFibre),
+                    recipeValue: "brew-2-energy",
+                    recipeLabel: "第2章配方",
+                    useBound: false,
+                    note: `第2章配方低价自造`,
+                    at: now,
+                  };
+                  log(`✅ [麻纤到账] 已预约回城用第2章配方合成 蓝瓶·基础 ×${Math.min(ch2MaxByLocalMats, fibreQty + buyFibre)}！`);
+                }
+                didArb = true;
+              }
+            }
+          }
+
+          // 否则（或总蓝瓶 < 5 紧急缺蓝）直接从市场补购（封顶 210 铜，低于系统商店 216 铜）
+          if (!didArb && enPotP && enPotP.hasLiquidity && enPotP.price > 0 && enPotP.price <= 210) {
+            const maxAfford = Math.floor((curCop - 250) / (enPotP.price * 1.15));
             const buyEn = Math.min(needEn, maxAfford);
             if (buyEn >= 1) {
               const estCost = Math.round(enPotP.price * buyEn * 1.15);
               runtime._lastArbAt = now;
               runtime._lastEnPotBuyAt = now;
-              log(`💧 [防空蓝补蓝瓶] 当前蓝瓶总余量仅 ${totalEnPot} 瓶（包${curEnPotQty}+栏${hudEnPotCnt} · 现价 ${Math.round(enPotP.price)} 铜），自动补购 ×${buyEn} 保障全队放技能！`);
+              log(`💧 [P0补蓝瓶] 当前蓝瓶总余量 ${totalEnPot} < 12（包${curEnPotQty}+栏${hudEnPotCnt} · 现价 ${Math.round(enPotP.price)} 铜），自动补购 ×${buyEn} 朝 20 瓶底仓补齐！`);
               const ok = await executeResourceTradeDOM(ctx, "potion-energy", "蓝瓶·基础", "buy", buyEn);
               if (ok) {
                 runtime.marketData.tradeCount++;
                 ledger.buyCopper += estCost;
-                log(`✅ [蓝瓶补给到账] 蓝瓶·基础 +${buyEn}（总余量 ~${totalEnPot + buyEn} 瓶），下局自动装入 T 栏满蓝开打！`);
+                log(`✅ [蓝瓶补给到账] 蓝瓶·基础 +${buyEn}（总余量 ~${totalEnPot + buyEn} 瓶）！`);
               }
               didArb = true;
             }
           }
         }
-        if (!didArb && !isPreLaunch && curCop >= 550 && now - (runtime._lastHpPotBuyAt || 0) > 180000) {
+
+        // ③ 血瓶·基础补给（目标 20 瓶，低于 12 瓶即补：市场现价 ~91 铜远低于合成 164 铜，优先市场直买，封顶 155 铜！）
+        if (!didArb && !isPreLaunch && totalHpPot < 12 && curCop >= 350 && now - (runtime._lastHpPotBuyAt || 0) > 90000) {
           const hpPotP = byId["potion-health"];
-          const heldHp = invList.find(x => x.id === "potion-health");
-          const curHpQty = heldHp ? heldHp.qty : 0;
-          const totalHpPot = curHpQty + hudHpPotCnt;
-          if (hpPotP && hpPotP.hasLiquidity && hpPotP.price > 0 && hpPotP.price <= 135 && totalHpPot < 6) {
-            const needHp = Math.min(8, 10 - totalHpPot);
-            const maxAfford = Math.floor((curCop - 350) / (hpPotP.price * 1.15));
+          if (hpPotP && hpPotP.hasLiquidity && hpPotP.price > 0 && hpPotP.price <= 155) {
+            const needHp = Math.min(10, 20 - totalHpPot);
+            const maxAfford = Math.floor((curCop - 250) / (hpPotP.price * 1.15));
             const buyHp = Math.min(needHp, maxAfford);
             if (buyHp >= 1) {
               const estCost = Math.round(hpPotP.price * buyHp * 1.15);
               runtime._lastArbAt = now;
               runtime._lastHpPotBuyAt = now;
-              log(`🧪 [防断血补血瓶] 当前血瓶总余量仅 ${totalHpPot} 瓶（包${curHpQty}+栏${hudHpPotCnt} · 现价 ${Math.round(hpPotP.price)} 铜），自动补购 ×${buyHp} 保障续航！`);
+              log(`🧪 [P0补血瓶] 当前血瓶总余量 ${totalHpPot} < 12（包${curHpPotQty}+栏${hudHpPotCnt} · 现价 ${Math.round(hpPotP.price)} 铜），自动补购 ×${buyHp} 朝 20 瓶底仓补齐！`);
               const ok = await executeResourceTradeDOM(ctx, "potion-health", "血瓶·基础", "buy", buyHp);
               if (ok) {
                 runtime.marketData.tradeCount++;
@@ -5192,17 +5328,21 @@ async function pollMarketData(ctx) {
 
         const enFloorMax = goldPrice > 0 ? Math.max(350, Math.min(800, Math.round(goldPrice * 0.006))) : 450;
         const enAbsMax = goldPrice > 0 ? Math.max(400, Math.min(800, Math.round(goldPrice * 0.005))) : 400;
-        // v2.41.0 滞回补仓：跌破 enFloor - 10 (50点) 才触发刚需补给，并一口气补到 enFloor + 12 (72点)，彻底解决卡在 57~59 挡住金/能动态比价 & 频繁买×1 的问题！
-        const enFloorTrigger = Math.max(25, enFloor - 10);
-        const enFloorTopUp = enFloor + 12;
-        const canBuyEnFloor = !!(enPrice > 0 && enPrice <= enFloorMax && realEnergy < enFloorTrigger && curCop >= 600 + enPrice * 1.15 && now - (runtime._lastEnergyPlanAt || 0) > 25000);
-        const canHoardEnNow = !!(enPrice > 0 && enPrice <= enAbsMax && !runtime.wantManualPrepare && realEnergy >= enFloorTrigger && realEnergy < effEnTarget && curCop >= lockKeepCop + enPrice * 1.15 && now - (runtime._lastEnergyPlanAt || 0) > 35000);
-        const canLockGoldNow = !!(goldPrice > 0 && realEnergy >= enFloorTrigger && curCop >= lockKeepCop + minGoldUnitCost && now >= (runtime._lastGoldLockAt || 0) && now - (runtime._lastGoldLockAt || 0) > 45000);
+        // v2.61.0 P2 弹性电路能量底仓：
+        //  - 高位（enPrice > 420 铜，如当前 536 铜偏贵）：只保 30→40 点不断电且必须留 ≥1,500 铜给血蓝药，绝不高位硬补 72 点抢走买药预算！
+        //  - 低位（enPrice ≤ 420 铜）：恢复 50→72 点厚底仓并积极囤能量！
+        const enHighPriceMode = enPrice > 420;
+        const enFloorTrigger = enHighPriceMode ? 30 : Math.max(25, enFloor - 10);
+        const enFloorTopUp = enHighPriceMode ? 40 : (enFloor + 12);
+        const enFloorKeepCop = enHighPriceMode ? 1500 : 600;
+        const canBuyEnFloor = !!(enPrice > 0 && enPrice <= enFloorMax && realEnergy < enFloorTrigger && curCop >= enFloorKeepCop + enPrice * 1.15 && now - (runtime._lastEnergyPlanAt || 0) > 25000);
+        const canHoardEnNow = !!(enPrice > 0 && enPrice <= enAbsMax && !enHighPriceMode && !runtime.wantManualPrepare && realEnergy >= enFloorTrigger && realEnergy < effEnTarget && curCop >= lockKeepCop + enPrice * 1.15 && now - (runtime._lastEnergyPlanAt || 0) > 35000);
+        const canLockGoldNow = !!(goldPrice > 0 && realEnergy >= enFloorTrigger && totalEnPot >= 12 && totalHpPot >= 12 && curCop >= lockKeepCop + minGoldUnitCost && now >= (runtime._lastGoldLockAt || 0) && now - (runtime._lastGoldLockAt || 0) > 45000);
 
-        // ① 最高优先级：刚需底仓跌破 50 → 一口气补满至 72，免得频繁买 ×1 挡住比价引擎
+        // ① 弹性刚需底仓补给（不抢 P0 血蓝瓶预算！）
         if (!didArb && !isPreLaunch && canBuyEnFloor) {
           const needFloor = enFloorTopUp - realEnergy;
-          const buyQty = Math.min(12, needFloor, Math.floor((curCop - 600) / (enPrice * 1.15)));
+          const buyQty = Math.min(12, needFloor, Math.floor((curCop - enFloorKeepCop) / (enPrice * 1.15)));
           if (buyQty >= 1) {
             runtime._lastArbAt = now;
             runtime._lastEnergyPlanAt = now;
