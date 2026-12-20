@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.62.0";
+const VER = "2.63.0";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -5299,22 +5299,20 @@ async function pollMarketData(ctx) {
           }
         }
 
-        // 策略 0-EN & 0-B（v2.34.0 「金币 vs 电路能量」动态性价比比价引擎）：
-        //  ① 刷本硬底仓（realEnergy < 60）：最高优先级，永不卖穿，保证刷本不断电；
-        //  ② 实时金/能比价（realEnergy ≥ 60）：
-        //     - 计算实时比价 enPerGold = goldPrice / enPrice（1 金能换多少电路能量）
-        //     - 对比近 2 小时滚动比价中枢 + 基准锚(360能/金) + 24h相对涨跌差 + 前7天无上限红利 → 算出 energyValueScore
-        //     - energyValueScore ≥ 0 且未满囤仓目标：电路能量更便宜/更有性价比 → 优先囤电路能量！
-        //     - energyValueScore < 0（如金币急跌回撤）或能量已满囤仓目标：金币更有性价比 → 攒够 0.02 金优先锁金币！
-        //  ③ 过 7 天窗口后若能量超标 (>目标+50) 且价格暴涨 (enPerGold 极低 / 单价 ≥ max(700, 0.0065 金))：分批高抛多余能量换金币！
+        // 策略 0-EN & 0-B（v2.63.0 防能量宏观调控强制砸盘 · 轻仓刚需 + 逢高减仓 + 全力锁金币！）：
+        //  - 2 天后系统将开启能量宏观调控砸盘：立即停止囤能量(600/72/120)与接飞刀抄底！
+        //  - 刷本刚需极简底仓：只保 12 → 20 点（够连刷 6~10 局不断电），跌破 12 才补到 20；
+        //  - 抢跑避险减仓：持仓 > 22 且能量反抽 ≥ 290 铜（或 ≥ 350 铜加速），分批把超出 20 点的多余能量高抛变现；
+        //  - 全部超额铜钱利润（含减仓款、工坊蓝瓶套利、高抛材料款）在留足 1,800 铜周转与血蓝瓶底仓后，100% 优先锁硬通货「金币」！
         const enInvItem = invList.find(x => x.id === "circuit-energy");
         const realEnergy = (enInvItem && Number.isFinite(enInvItem.qty))
           ? enInvItem.qty
           : (runtime.snap && runtime.snap.energy != null ? Number(runtime.snap.energy) : 0);
-        const enFloor = Math.max(40, Number(cfg.energyFloor || 60));
+        const enMacroDumpGuard = true; // 系统即将宏观调控砸盘：全局锁死轻仓模式，绝不囤能量接飞刀！
+        const enFloor = enMacroDumpGuard ? 20 : Math.max(40, Number(cfg.energyFloor || 60));
         const in7dNoCap = now < S1_ENERGY_NOCAP_END_MS;
-        const enTarget = in7dNoCap ? Math.max(enFloor, Number(cfg.energyHoardTarget || 600)) : Math.max(enFloor, 200);
-        const lockKeepCop = 2500;
+        const enTarget = enMacroDumpGuard ? 20 : (in7dNoCap ? Math.max(enFloor, Number(cfg.energyHoardTarget || 600)) : Math.max(enFloor, 200));
+        const lockKeepCop = 1800;
         const minGoldUnitCost = goldPrice > 0 ? Math.ceil(goldPrice * 0.02 * 1.15) : Infinity;
 
         // 维护金/能比价滚动中枢（每 60 秒采样 1 次，最多保留 120 个点 ≈ 近 2 小时）
@@ -5337,133 +5335,84 @@ async function pollMarketData(ctx) {
         const score24h = Math.max(-20, Math.min(20, (gChg - eChg) * 0.25));
         const scoreWindow = (in7dNoCap && realEnergy < enTarget) ? 8 : 0;
         const energyValueScore = Math.round(scoreHist + scoreAnchor + score24h + scoreWindow);
-        // 极端便宜加仓上限：若 1 金能换 ≥ 520 能量，即使已到 600 也允许继续多囤至 800
-        const effEnTarget = (in7dNoCap && enPerGold >= 520) ? Math.max(enTarget, 800) : enTarget;
-        const preferEnergy = (goldPrice <= 0) || (energyValueScore >= 0 && realEnergy < effEnTarget);
+        const effEnTarget = enTarget;
+        const preferEnergy = false; // v2.63.0 宏观调控防砸盘期：所有超额利润一律锁「金币」，绝不囤电路能量！
 
         // 记录比价状态供控制台/排障查看
         runtime.marketData.goldVsEnergy = {
           enPerGold: Math.round(enPerGold),
           avgRatio,
           score: energyValueScore,
-          pick: realEnergy < enFloor ? "energy_floor" : (preferEnergy ? "energy" : "gold"),
+          pick: realEnergy < 12 ? "energy_floor" : "gold",
           realEnergy,
           enTarget: effEnTarget,
         };
 
         const enFloorMax = goldPrice > 0 ? Math.max(350, Math.min(800, Math.round(goldPrice * 0.006))) : 450;
-        const enAbsMax = goldPrice > 0 ? Math.max(400, Math.min(800, Math.round(goldPrice * 0.005))) : 400;
-        // v2.61.0 P2 弹性电路能量底仓：
-        //  - 高位（enPrice > 420 铜，如当前 536 铜偏贵）：只保 30→40 点不断电且必须留 ≥1,500 铜给血蓝药，绝不高位硬补 72 点抢走买药预算！
-        //  - 低位（enPrice ≤ 420 铜）：恢复 50→72 点厚底仓并积极囤能量！
-        const enHighPriceMode = enPrice > 420;
-        const enFloorTrigger = enHighPriceMode ? 30 : Math.max(25, enFloor - 10);
-        const enFloorTopUp = enHighPriceMode ? 40 : (enFloor + 12);
-        const enFloorKeepCop = enHighPriceMode ? 1500 : 600;
+        const enFloorTrigger = 12;
+        const enFloorTopUp = 20;
+        const enFloorKeepCop = 500;
         const canBuyEnFloor = !!(enPrice > 0 && enPrice <= enFloorMax && realEnergy < enFloorTrigger && curCop >= enFloorKeepCop + enPrice * 1.15 && now - (runtime._lastEnergyPlanAt || 0) > 25000);
-        const canHoardEnNow = !!(enPrice > 0 && enPrice <= enAbsMax && !enHighPriceMode && !runtime.wantManualPrepare && realEnergy >= enFloorTrigger && realEnergy < effEnTarget && curCop >= lockKeepCop + enPrice * 1.15 && now - (runtime._lastEnergyPlanAt || 0) > 35000);
+        const canHoardEnNow = false; // v2.63.0 禁止在系统调控砸盘前囤货接飞刀！
         const canLockGoldNow = !!(goldPrice > 0 && realEnergy >= enFloorTrigger && totalEnPot >= 12 && totalHpPot >= 12 && curCop >= lockKeepCop + minGoldUnitCost && now >= (runtime._lastGoldLockAt || 0) && now - (runtime._lastGoldLockAt || 0) > 45000);
 
-        // ① 弹性刚需底仓补给（不抢 P0 血蓝瓶预算！）
+        // ① 极简刚需保底（跌破 12 点才补到 20 点不断电，绝不多囤 1 个！）
         if (!didArb && !isPreLaunch && canBuyEnFloor) {
           const needFloor = enFloorTopUp - realEnergy;
-          const buyQty = Math.min(12, needFloor, Math.floor((curCop - enFloorKeepCop) / (enPrice * 1.15)));
+          const buyQty = Math.min(8, needFloor, Math.floor((curCop - enFloorKeepCop) / (enPrice * 1.15)));
           if (buyQty >= 1) {
             runtime._lastArbAt = now;
             runtime._lastEnergyPlanAt = now;
-            log(`⚡ [能量底仓批量补给] 当前能量 ${realEnergy} < ${enFloorTrigger}，单价 ${Math.round(enPrice)} 铜，批量补购 ×${buyQty}（目标 ${enFloorTopUp}）！`);
+            log(`⚡ [轻仓能量保底] 当前能量 ${realEnergy} < ${enFloorTrigger}，现价 ${Math.round(enPrice)} 铜，仅补刚需 ×${buyQty} 至 ${enFloorTopUp}（防系统砸盘不囤货）！`);
             const ok = await executeResourceTradeDOM(ctx, "circuit-energy", "电路能量", "buy", buyQty);
             if (ok) {
               runtime.marketData.tradeCount++;
               ledger.buyCopper += Math.round(enPrice * buyQty * 1.10);
               ledger.boughtEnergy += buyQty;
-              log(`✅ [能量底仓到账] 电路能量 +${buyQty}（预计余额 ~${realEnergy + buyQty}/${enFloorTopUp}）！`);
+              log(`✅ [刚需保底到账] 电路能量 +${buyQty}（余额 ~${realEnergy + buyQty}/${enFloorTopUp}）！`);
             }
             didArb = true;
           }
         }
 
-        // ② 动态比价胜出：电路能量性价比更高 → 留 1,500 铜周转，优先低吸囤电路能量！
-        if (!didArb && !isPreLaunch && preferEnergy && canHoardEnNow) {
-          const excessForEn = Math.max(0, curCop - lockKeepCop);
-          const buyQty = Math.min(12, effEnTarget - realEnergy, Math.floor(excessForEn / (enPrice * 1.15)));
-          if (buyQty >= 1) {
+        // ② 抢跑避险减仓：砸盘前趁能量反抽 ≥ 290 铜，把超出 20 点刚需底仓的多余能量分批变现转锁「金币」！
+        const enSafeKeep = 20;
+        if (!didArb && !isPreLaunch && realEnergy > enSafeKeep + 2 && enPrice >= 290 && now - (runtime._lastEnergySwingSellAt || 0) > 90000) {
+          const maxBatch = enPrice >= 350 ? 12 : 8;
+          const sellQty = Math.min(maxBatch, realEnergy - enSafeKeep);
+          if (sellQty >= 1) {
             runtime._lastArbAt = now;
-            runtime._lastEnergyPlanAt = now;
-            log(`⚖⚡ [金能比价→囤能量] 1金≈${Math.round(enPerGold)}能(中枢${avgRatio} · 能量优势 +${energyValueScore}) | 现价 ${Math.round(enPrice)} 铜，优先低吸电路能量 ×${buyQty}（${realEnergy}/${effEnTarget}）！`);
-            const ok = await executeResourceTradeDOM(ctx, "circuit-energy", "电路能量", "buy", buyQty);
+            runtime._lastEnergySwingSellAt = now;
+            runtime._lastEnergyPlanAt = now + 180000;
+            log(`🛡🚀 [防能量砸盘·逢高减仓] 能量现价 ${Math.round(enPrice)} 铜（≥290），抢在系统调控砸盘前卖出超额 ×${sellQty}（硬留 ${enSafeKeep} 点刷本不断电），变现回笼转锁金币！`);
+            const ok = await executeResourceTradeDOM(ctx, "circuit-energy", "电路能量", "sell", sellQty);
             if (ok) {
               runtime.marketData.tradeCount++;
-              ledger.buyCopper += Math.round(enPrice * buyQty * 1.10);
-              ledger.boughtEnergy += buyQty;
-              log(`✅ [比价囤能成功] 电路能量 +${buyQty}（约 ${realEnergy + buyQty}/${effEnTarget}）！`);
+              const gross = Math.round(enPrice * sellQty * 0.90);
+              ledger.sellCopper += gross;
+              triggerBeep("能量避险减仓落袋");
+              log(`✅ [避险减仓落袋] 电路能量 ×${sellQty} 变现约 +${gross} 铜（剩余 ~${realEnergy - sellQty} 点），准备转锁硬通货金币！`);
             }
             didArb = true;
           }
         }
 
-        // ③ 动态比价胜出：金币性价比更高（或能量已囤满目标）→ 留 1,500 铜周转，超额铜钱优先锁金币！
-        if (!didArb && !isPreLaunch && !preferEnergy && canLockGoldNow) {
+        // ③ 利润全力锁硬通货「金币」（留 1,800 铜买药/周转，其余超额铜钱全部锁金币避险！）
+        if (!didArb && !isPreLaunch && canLockGoldNow) {
           const excess = curCop - lockKeepCop;
           const buyGoldAmt = Math.min(0.30, Math.floor((excess / (goldPrice * 1.15)) * 100) / 100);
           if (buyGoldAmt >= 0.02) {
             runtime._lastArbAt = now;
             runtime._lastGoldLockAt = now;
-            const reasonTag = realEnergy >= effEnTarget
-              ? `能量已囤满 ${realEnergy}/${effEnTarget}`
-              : `1金≈${Math.round(enPerGold)}能(中枢${avgRatio} · 金币优势 +${Math.abs(energyValueScore)})`;
-            log(`⚖🏆 [金能比价→锁金币] ${reasonTag} | 金价 ${Math.round(goldPrice)} 铜，优先将超额铜钱买入「金币」×${buyGoldAmt}！`);
+            log(`🏆 [防砸盘·全力锁金币] 血蓝瓶与能量底仓已稳，金价 ${Math.round(goldPrice)} 铜，立即将超额铜钱换购「金币」×${buyGoldAmt} 锁定利润！`);
             const ok = await executeResourceTradeDOM(ctx, "gold", "金币", "buy", buyGoldAmt);
             if (ok) {
               runtime.marketData.tradeCount++;
               ledger.buyCopper += Math.round(goldPrice * buyGoldAmt * 1.10);
               cfg.s1LockedGold = Math.round(((cfg.s1LockedGold || 0) + buyGoldAmt) * 1000) / 1000;
               saveConfig();
-              triggerBeep("比价锁金成功");
+              triggerBeep("利润锁金成功");
               log(`✅ [S1利润锁金成功] 已把利润换回「金币」×${buyGoldAmt}（累计锁金 ${cfg.s1LockedGold} 金）！`);
-            }
-            didArb = true;
-          }
-        }
-
-        // ④ v2.62.0 电路能量「双向大波段收割」（全服 1,592 万铜最大流动性池！彻底打破此前 536→242 坐过山车一分不赚的 7 天禁卖死锁！）
-        //  - 永远硬保护 35 点刷本刚需底仓绝不卖穿；
-        //  - 暴涨止盈：当单价 ≥ 460 铜（或 1金 ≤ 370 能 且单价 ≥ 420 铜）且余额 > 40 时，分批高抛超额部分的 50%（最多 15 个/笔）落袋换铜/锁金！
-        //  - 暴跌插针抄底：当单价 ≤ 265 铜且 1金 ≥ 580 能（如 242 铜 · 741能/金）且现金充足（留 1,000 铜）时，优先低吸波段能量等冲高再收割！
-        const enSwingHigh = (enPrice >= 460) || (enPerGold <= 370 && enPrice >= 420);
-        const enSwingHardFloor = 35;
-        if (!didArb && !isPreLaunch && enSwingHigh && realEnergy > enSwingHardFloor + 5 && now - (runtime._lastEnergySwingSellAt || 0) > 120000) {
-          const sellQty = Math.min(15, Math.max(1, Math.ceil((realEnergy - enSwingHardFloor) * 0.5)));
-          if (sellQty >= 1) {
-            runtime._lastArbAt = now;
-            runtime._lastEnergySwingSellAt = now;
-            runtime._lastEnergyPlanAt = now + 180000; // 高抛后 3 分钟内不反向追买
-            log(`🚀 [能量大波段高抛] 能量暴涨至 ${Math.round(enPrice)} 铜（1金=${Math.round(enPerGold)}能），高抛超额 ×${sellQty}（硬留 ≥${enSwingHardFloor} 点不断电）锁定暴利等回调接回！`);
-            const ok = await executeResourceTradeDOM(ctx, "circuit-energy", "电路能量", "sell", sellQty);
-            if (ok) {
-              runtime.marketData.tradeCount++;
-              const gross = Math.round(enPrice * sellQty * 0.90);
-              ledger.sellCopper += gross;
-              ledger.arbProfit += Math.round(gross * 0.30);
-              triggerBeep("能量波段高抛落袋");
-              log(`✅ [能量高抛落袋] 电路能量 ×${sellQty} 到账约 +${gross} 铜（现可低位锁金或等回调 <300 铜接回多赚 50% 数量）！`);
-            }
-            didArb = true;
-          }
-        }
-        const enSwingDeepDip = (enPrice > 0 && enPrice <= 275 && enPerGold >= 580);
-        if (!didArb && !isPreLaunch && enSwingDeepDip && realEnergy < 120 && curCop >= 1000 + enPrice * 1.15 && now - (runtime._lastEnergyPlanAt || 0) > 35000) {
-          const buyQty = Math.min(12, 120 - realEnergy, Math.floor((curCop - 1000) / (enPrice * 1.15)));
-          if (buyQty >= 1) {
-            runtime._lastArbAt = now;
-            runtime._lastEnergyPlanAt = now;
-            log(`📉⚡ [能量深坑抄底] 能量暴跌至 ${Math.round(enPrice)} 铜（1金=${Math.round(enPerGold)}能 · 黄金深坑），低吸波段能量 ×${buyQty}（目标冲高 ≥460 铜收割）！`);
-            const ok = await executeResourceTradeDOM(ctx, "circuit-energy", "电路能量", "buy", buyQty);
-            if (ok) {
-              runtime.marketData.tradeCount++;
-              ledger.buyCopper += Math.round(enPrice * buyQty * 1.10);
-              ledger.boughtEnergy += buyQty;
-              log(`✅ [深坑抄底成功] 电路能量 +${buyQty}（均价 ${Math.round(enPrice)} 铜），静待冲高收割！`);
             }
             didArb = true;
           }
