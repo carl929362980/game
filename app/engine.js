@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.69.0";
+const VER = "2.69.1";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -876,19 +876,8 @@ async function autoPrepareAndSalvage(ctx) {
           { id: "1", name: "霜" },
           { id: "7", name: "祈禾" },
         ];
-        // 武器交给游戏自带「一键配装」按职业武器类型严格匹配（不跨职业乱塞枪/重锤/法典），这里只补齐防具与饰品空槽/低级装！
-        const PART_MAP = [
-          { slot: "weapon", partRe: /weapon|武器/i },
-          { slot: "armor", partRe: /armor|chest|胸甲|战衣|护甲/i },
-          { slot: "helmet", partRe: /helmet|head|头盔|冠/i },
-          { slot: "legs", partRe: /legs|腿甲|护腿/i },
-          { slot: "boots", partRe: /boots|shoes|鞋|靴/i },
-          { slot: "gloves", partRe: /gloves|hand|手套|护手/i },
-          { slot: "cloak", partRe: /cloak|披风/i },
-          { slot: "charm", partRe: /charm|饰品|护符|信物/i },
-          { slot: "ring1", partRe: /ring|戒指/i },
-          { slot: "ring2", partRe: /ring|戒指/i },
-        ];
+        // v2.69.1 按指令完全使用游戏官方「一键配装」(#quick-prepare-equipment)，关闭耗时 35 秒的自定义逐部位换装（不与官方配装来回打架！），仅快速读取 4 人装等日志
+        const PART_MAP = [];
         const swappedList = [];
         const heroGearSummary = [];
         const heroWepLvs = [];
