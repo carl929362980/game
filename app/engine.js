@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.71.2";
+const VER = "2.71.3";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -3547,40 +3547,51 @@ async function stepFSM(ctx) {
           const bGems = (runtime.marketData && Array.isArray(runtime.marketData.bountyGems)) ? runtime.marketData.bountyGems : [];
           const roomToChap = (rm) => rm <= 8 ? 1 : (rm <= 40 ? Math.floor((rm - 9) / 4) + 2 : 10);
           if (hhmm >= 2030 && hhmm <= 2145) {
-            const openB = bGems.find(g => g.count < 3 && g.estShare >= 800 && roomToChap(Number(g.room)) <= curChapIdx && !sniped.includes(String(g.room)));
+            // v2.71.3 偷空榜防翻车门禁：困难空榜必须全队均级 ≥ 章节×10+10（如第1章困难需 Lv.20+）才自动偷；普通/简单空榜稳过即可偷！
+            const openB = bGems.find(g => {
+              const ch = roomToChap(Number(g.room));
+              if (g.count >= 3 || g.estShare < 800 || ch > curChapIdx || sniped.includes(String(g.room))) return false;
+              if ((g.mode || "normal") === "hard" && curAvgLv < ch * 10 + 10) return false;
+              return true;
+            });
             if (openB) {
               const ch = roomToChap(Number(openB.room));
               runtime.activeFarmTask = {
                 kind: "bounty",
                 targetChapIdx: ch - 1,
                 targetDungeonId: String(openB.room),
-                targetDiff: openB.mode || "hard",
+                targetDiff: openB.mode || "normal",
                 runsLeft: 1,
                 returnChapIdx: curChapIdx,
                 prevDiff: cfg.difficulty,
                 reason: `22:00空榜赏金 ${openB.mapName}[${openB.mode}] ${openB.count}/3人 ≈+${openB.estShare}铜`,
               };
-              log(`🏆 [自动偷空榜启动] 发现低章肥肉空榜：${runtime.activeFarmTask.reason}！打完 1 把立刻回主线章！`);
+              log(`🏆 [自动偷空榜启动] 发现稳过低章空榜：${runtime.activeFarmTask.reason}！打完 1 把立刻回主线章！`);
               return;
             }
           }
-          // 判定 2：全天候动态系统收益判定 — 任意已通关低章的实时期望材料净收益 ≥1,500 铜/局（且有 ≥800 铜高成交爆款料），每 2 小时自动切去收割 2 局！
+          // 判定 2：全天候动态系统收益判定 — 默认用「普通模式」（0 整备包、少耗 1 电路省 510 铜、100% 稳过不翻车！）；仅碾压 ≥12 级且已有库存整备包才开困难！
           const fRadar = (runtime.marketData && Array.isArray(runtime.marketData.farmRadar)) ? runtime.marketData.farmRadar : [];
           const hotChap = fRadar.find(fr => fr.chapter <= curChapIdx && fr.estNetCopper >= 1500 && fr.topPrice >= 800);
           if (hotChap && now - (cfg.s1LastDynFarmAt || 0) >= 2 * 3600 * 1000) {
             cfg.s1LastDynFarmAt = now;
             saveConfig();
+            const kitInv = (runtime.marketData && Array.isArray(runtime.marketData.inventory))
+              ? (runtime.marketData.inventory.find(x => x.id === `expedition-kit-ch${hotChap.chapter}`)?.qty || 0)
+              : 0;
+            const useHard = (curAvgLv >= hotChap.chapter * 10 + 12) && kitInv >= 2;
+            const farmDiff = useHard ? "hard" : "normal";
             runtime.activeFarmTask = {
               kind: "hotmat",
               targetChapIdx: hotChap.chapter - 1,
               targetDungeonId: "",
-              targetDiff: "hard",
+              targetDiff: farmDiff,
               runsLeft: 2,
               returnChapIdx: curChapIdx,
               prevDiff: cfg.difficulty,
-              reason: `第${hotChap.chapter}章爆款「${hotChap.topMat} ${hotChap.topPrice}铜」估算 +${hotChap.estNetCopper}铜/局`,
+              reason: `第${hotChap.chapter}章爆款「${hotChap.topMat} ${hotChap.topPrice}铜」[${farmDiff}] 估算 +${hotChap.estNetCopper}铜/局`,
             };
-            log(`💎 [系统判定高收益打宝] ${runtime.activeFarmTask.reason}！自动切去打 2 局高爆率困难本收割，打完立刻回主线冲级！`);
+            log(`💎 [系统判定高收益打宝] ${runtime.activeFarmTask.reason}！自动切去稳刷 2 局（${useHard ? "碾压困难" : "0整备包普通稳刷"}），打完立刻回主线冲级！`);
             return;
           }
         }
