@@ -337,6 +337,14 @@
       $("m-price-lbl").textContent = snipe ? "最高捡漏价 (铜钱)" : "触发单价 (铜钱)";
     });
 
+    function escHtml(s) {
+      return String(s == null ? "" : s)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
     function playBeep() {
       try {
         const AC = window.AudioContext || window.webkitAudioContext;
@@ -475,9 +483,15 @@
     }
 
     async function refresh() {
+      let d;
       try {
         const r = await fetch("/api/state");
-        const d = await r.json();
+        d = await r.json();
+      } catch (e) {
+        $("v-status").textContent = "⚠ 与本地引擎断开连接";
+        return;
+      }
+      try {
         if (d.uiMtime) {
           if (lastUiMtime && d.uiMtime !== lastUiMtime) { location.reload(); return; }
           lastUiMtime = d.uiMtime;
@@ -566,8 +580,10 @@
           const waveTxt = isOff
             ? `<div style="color:#ffd98a;font-size:11px;margin-top:2px">本金状态：${s1.splitDone ? "✅ 0.3金本金已到位" : "⏳ 回城自动拆 0.3 金启动"} · 能量波段仓：<b>${s1.waveQty || 0}/60</b>${s1.waveAvg ? `（均价 ${s1.waveAvg}铜 → 止盈 ${Math.round(s1.waveAvg * 1.9)}铜）` : "（≤180铜自动分批建仓）"}</div><div style="color:#9fe09a;font-size:10.5px;margin-top:2px">🏆 自动利润锁金：可用铜钱 > 18K 自动把超出利润换回金币（累计已锁 <b>+${s1.lockedGold || 0} 金</b>）</div>`
             : "";
+          const amb = mk.ambushSummary;
+          const ambLine = amb ? `<div style="color:#9fe09a;font-size:10.5px;margin-top:2px">🎯 后期卡脖子料慢吸潜伏仓：已投 <b>${fmtNum(amb.spent)} / ${fmtNum(amb.cap)} 铜</b>（${amb.targets || 10} 标的 · ≤12%池深防滑点）</div>` : "";
           const phaseLine = mk.s1Phase ? `<div style="color:#b8a37e;font-size:10.5px;margin-top:2px">${mk.s1Phase}</div>` : "";
-          $("v-s1-cmp").innerHTML = `<div>电路能量 <b>${fmtNum(s1.enPrice)}</b> 铜 · 金币 <b>${fmtNum(s1.goldPrice)}</b> 铜${gemTxt}</div><div style="color:#9fe09a;font-weight:700">${s1.recommend}</div>${waveTxt}${phaseLine}`;
+          $("v-s1-cmp").innerHTML = `<div>电路能量 <b>${fmtNum(s1.enPrice)}</b> 铜 · 金币 <b>${fmtNum(s1.goldPrice)}</b> 铜${gemTxt}</div><div style="color:#9fe09a;font-weight:700">${s1.recommend}</div>${waveTxt}${ambLine}${phaseLine}`;
         }
 
         // 渲染 4 合一套利/做市/工坊/错价捡漏/高抛机会榜
@@ -694,7 +710,7 @@
         const lb = $("v-logs");
         lb.textContent = (d.logs && d.logs.length) ? d.logs.slice().reverse().join("\n") : "暂无日志";
       } catch (e) {
-        $("v-status").textContent = "⚠ 与本地引擎断开连接";
+        console.error("UI render error:", e);
       }
     }
 
