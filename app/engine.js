@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.76.1";
+const VER = "2.76.2";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -409,7 +409,22 @@ async function closeWorkspaceModals(page) {
       }
     });
     await page.waitForTimeout(300);
-    // 若备战/行囊或工坊窗口仍未关掉，补发一次 Esc 彻底退回城镇主视野
+    // 若备战/行囊/工坊或「合成完成 → 知道了」弹窗仍未关掉，补点一次「知道了」或发 Esc 彻底退回城镇主视野
+    const stillGotIt = await page.evaluate(() => {
+      const btn = Array.from(document.querySelectorAll("button")).find(b => {
+        if (b.disabled || b.hidden || b.closest(".regional-map-modal") || b.closest(".wallet-panel") || b.closest(".ew-human-check")) return false;
+        const r = b.getBoundingClientRect();
+        return r.width > 20 && r.height > 14 && /^知道了$/.test((b.textContent || "").trim());
+      });
+      if (!btn) return null;
+      const r = btn.getBoundingClientRect();
+      try { btn.click(); } catch (e) { }
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    });
+    if (stillGotIt) {
+      try { await page.mouse.click(stillGotIt.x, stillGotIt.y); } catch (e) { }
+      await page.waitForTimeout(250);
+    }
     const stillOpen = await page.evaluate(() => {
       const el = document.querySelector(".native-gear-window.ws-panel, section.forge-window, #ew-trade-equipment-modal.both-open");
       if (!el || el.hidden) return false;
@@ -3170,6 +3185,31 @@ async function stepFSM(ctx) {
 
     // ④ 城镇流程
     if (s.inTown) {
+      // v2.76.2 全局城镇防卡屏守卫：若工坊延迟弹出「合成完成 / 操作完成 → 知道了」提示窗（绝不碰验证/钱包/地图框），立刻真实鼠标点击关闭！
+      if (!s.captchaOpen && !s.resultOpen && !s.returnSummaryOpen && !runtime.tradingLock) {
+        const strayGotIt = await page.evaluate(() => {
+          const btn = Array.from(document.querySelectorAll("button")).find(b => {
+            if (b.disabled || b.hidden || b.closest(".regional-map-modal") || b.closest(".wallet-panel") || b.closest(".ew-human-check")) return false;
+            const st = window.getComputedStyle(b);
+            if (st.display === "none" || st.visibility === "hidden" || parseFloat(st.opacity || "1") < 0.1) return false;
+            const r = b.getBoundingClientRect();
+            return r.width > 24 && r.height > 14 && /^知道了$/.test((b.textContent || "").trim());
+          });
+          if (!btn) return null;
+          const dlg = btn.closest('[role="dialog"], .modal, section, div');
+          const title = (dlg && (dlg.textContent || "").slice(0, 30).replace(/\s+/g, " ")) || "提示弹窗";
+          const r = btn.getBoundingClientRect();
+          try { btn.click(); } catch (e) { }
+          return { x: r.left + r.width / 2, y: r.top + r.height / 2, title };
+        });
+        if (strayGotIt) {
+          try { await page.mouse.click(strayGotIt.x, strayGotIt.y); } catch (e) { }
+          await page.waitForTimeout(300);
+          log(`🧹 [城镇弹窗自清] 自动点击「知道了」关掉残留弹窗（${strayGotIt.title}），防止卡屏！`);
+          return;
+        }
+      }
+
       if (now < runtime.enteringUntil) {
         runtime.fsm = "ENTERING";
         runtime.alertLevel = "normal";
@@ -4862,8 +4902,35 @@ async function executeCraftArbDOM(ctx, recipeName, qty, opts = {}) {
       const toast = (document.querySelector("#toast, .toast, [role='status']")?.textContent || "").trim();
       return toast || "direct_ok";
     });
-    await page.waitForTimeout(1000);
+    // v2.76.2 合成确认后主动轮询等待「合成完成 → 知道了」弹窗（最长 3.6 秒），出现即真实点击关闭，彻底根治工坊合成完卡在「合成完成」界面！
+    const dismissCraftDone = async () => {
+      const hit = await page.evaluate(() => {
+        const btn = Array.from(document.querySelectorAll("button")).find(b => {
+          if (b.disabled || b.hidden || b.closest(".regional-map-modal") || b.closest(".wallet-panel") || b.closest(".ew-human-check")) return false;
+          const st = window.getComputedStyle(b);
+          if (st.display === "none" || st.visibility === "hidden") return false;
+          const r = b.getBoundingClientRect();
+          return r.width > 24 && r.height > 14 && /^知道了$/.test((b.textContent || "").trim());
+        });
+        if (!btn) return null;
+        const r = btn.getBoundingClientRect();
+        try { btn.click(); } catch (e) { }
+        return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+      });
+      if (hit) {
+        try { await page.mouse.click(hit.x, hit.y); } catch (e) { }
+        await page.waitForTimeout(250);
+        return true;
+      }
+      return false;
+    };
+    for (let wi = 0; wi < 12; wi++) {
+      await page.waitForTimeout(300);
+      if (await dismissCraftDone()) break;
+    }
     await closeWorkspaceModals(page);
+    await page.waitForTimeout(350);
+    await dismissCraftDone();
     return craftResult !== "bound_cancel" ? finalQty : 0;
   } catch (e) {
     log("⚠ 工坊自动合成异常：" + String(e.message || e), "WARN");
