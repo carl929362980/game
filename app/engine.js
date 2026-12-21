@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.73.1";
+const VER = "2.74.0";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -3531,7 +3531,17 @@ async function stepFSM(ctx) {
         //  - 每一局出征前动态复核实时行情：一旦市场转凉（不再跑赢电路成本或不再大幅领先主线章）、或用户关掉开关，立刻自动切回主线章继续升级！
         if (runtime.activeFarmTask) {
           const ft = runtime.activeFarmTask;
+          // v2.74.0 真实爆率校准 + 防暗改止损：若切去打低章爆款料连打 3 局实际产出的目标料为 0（被暗改掉率），立刻止损退回主线章并冷却 4 小时！
           if (ft.kind === "hotmat") {
+            const curTopQty = (runtime.marketData && Array.isArray(runtime.marketData.inventory))
+              ? (runtime.marketData.inventory.find(x => x.id === ft.topMatId)?.qty || 0)
+              : 0;
+            if ((ft.farmedCount || 0) >= 3 && curTopQty <= (ft.startTopQty || 0)) {
+              ft.runsLeft = 0;
+              runtime._nerfedFarmChapUntil = runtime._nerfedFarmChapUntil || {};
+              runtime._nerfedFarmChapUntil[ft.targetChapIdx] = now + 4 * 3600 * 1000;
+              log(`🛑 [爆率暗改止损] 在第 ${ft.targetChapIdx + 1} 章连刷 3 局未出「${ft.topMatName || "目标爆款料"}」，立刻止损回主线升级（该章冷却 4 小时）！`, "WARN");
+            }
             const fRadarNow = (runtime.marketData && Array.isArray(runtime.marketData.farmRadar)) ? runtime.marketData.farmRadar : [];
             const targetFr = fRadarNow.find(fr => fr.chapter === (ft.targetChapIdx + 1));
             const mainFr = fRadarNow.find(fr => fr.chapter === (ft.returnChapIdx + 1));
@@ -3641,11 +3651,15 @@ async function stepFSM(ctx) {
           const hotChap = fRadar.find(fr =>
             fr.chapter <= curChapIdx &&
             fr.topTurnover >= 20000 &&
+            now >= ((runtime._nerfedFarmChapUntil && runtime._nerfedFarmChapUntil[fr.chapter - 1]) || 0) &&
             fr.estNetCopper >= Math.max(runEnergyCost * 1.15, curChapYield * 2.5)
           );
           if (hotChap && now - (runtime._lastHotMatSwitchFailAt || 0) >= 60000) {
             const kitInv = (runtime.marketData && Array.isArray(runtime.marketData.inventory))
               ? (runtime.marketData.inventory.find(x => x.id === `expedition-kit-ch${hotChap.chapter}`)?.qty || 0)
+              : 0;
+            const startTopQty = (runtime.marketData && Array.isArray(runtime.marketData.inventory))
+              ? (runtime.marketData.inventory.find(x => x.id === hotChap.topId)?.qty || 0)
               : 0;
             const useHard = (curAvgLv >= hotChap.chapter * 10 + 12) && kitInv >= 2;
             const farmDiff = useHard ? "hard" : "normal";
@@ -3655,8 +3669,11 @@ async function stepFSM(ctx) {
               targetChapIdx: hotChap.chapter - 1,
               targetDungeonId: "",
               targetDiff: farmDiff,
-              runsLeft: 999, // 纯行情驱动：热就一直连刷连卖，行情一凉自动收手回主线！
+              runsLeft: 999, // 纯行情驱动：热就一直连刷连卖，行情一凉或3局不出货立刻止损回主线！
               farmedCount: 0,
+              topMatId: hotChap.topId || "",
+              topMatName: hotChap.topMat || "",
+              startTopQty,
               returnChapIdx: curChapIdx,
               prevDiff: cfg.difficulty,
               reason: `第${hotChap.chapter}章火热「${hotChap.topMat} ${hotChap.topPrice}铜 · 成交${Math.round(hotChap.topTurnover / 1000)}K」(${multStr}) [${farmDiff}]`,
@@ -5388,16 +5405,16 @@ async function pollMarketData(ctx) {
         }
       }
 
-      // ④-Z v2.71.1 动态材料收益系统判定器（每轮行情实时更新！全 309 池按官方爆率权重 × 24h 真实成交流动性估算每章单局期望材料收益，不写死任何单一材料！）
+      // ④-Z v2.74.0 真实实测爆率校准（修复 alk-fine 误估 0.95/局 的坑！实测潮贝胶等精良辅剂约 0.12/局，绝不再盲目回低章亏电路费！）
       const chapStats = {};
       const parseMatDropInfo = (id) => {
         let m;
-        if ((m = id.match(/^mat-ch(\d+)-/))) return { ch: parseInt(m[1], 10), expHard: 2.6, tag: "基础/草药" };
-        if ((m = id.match(/^alk-common-(\d+)$/))) return { ch: parseInt(m[1], 10), expHard: 2.4, tag: "炼金粉" };
-        if ((m = id.match(/^alk-fine-(\d+)$/))) return { ch: parseInt(m[1], 10), expHard: 0.95, tag: "精良辅剂" };
-        if ((m = id.match(/^alk-essence-(\d+)$/))) return { ch: parseInt(m[1], 10), expHard: 0.55, tag: "炼金精粹" };
-        if ((m = id.match(/^forge-ch(\d+)-(?:part|temper)$/))) return { ch: parseInt(m[1], 10), expHard: 0.50, tag: "精英锻材" };
-        if ((m = id.match(/^alk-epic-(\d+)$/))) return { ch: parseInt(m[1], 10), expHard: 0.18, tag: "史诗炼金" };
+        if ((m = id.match(/^mat-ch(\d+)-/))) return { ch: parseInt(m[1], 10), expDrop: 1.2, tag: "基础/草药" };
+        if ((m = id.match(/^alk-common-(\d+)$/))) return { ch: parseInt(m[1], 10), expDrop: 1.0, tag: "炼金粉" };
+        if ((m = id.match(/^alk-fine-(\d+)$/))) return { ch: parseInt(m[1], 10), expDrop: 0.12, tag: "精良辅剂" };
+        if ((m = id.match(/^alk-essence-(\d+)$/))) return { ch: parseInt(m[1], 10), expDrop: 0.10, tag: "炼金精粹" };
+        if ((m = id.match(/^forge-ch(\d+)-(?:part|temper)$/))) return { ch: parseInt(m[1], 10), expDrop: 0.12, tag: "精英锻材" };
+        if ((m = id.match(/^alk-epic-(\d+)$/))) return { ch: parseInt(m[1], 10), expDrop: 0.04, tag: "史诗炼金" };
         return null;
       };
       for (const p of pools) {
@@ -5405,7 +5422,7 @@ async function pollMarketData(ctx) {
         const di = parseMatDropInfo(p.id);
         if (!di || di.ch < 1 || di.ch > 10) continue;
         const liqRel = Math.min(1, (p.turnover || 0) / 15000);
-        const yieldCop = p.price * 0.90 * di.expHard * liqRel;
+        const yieldCop = p.price * 0.90 * di.expDrop * liqRel;
         if (!chapStats[di.ch]) chapStats[di.ch] = { chapter: di.ch, estMatCopper: 0, drops: [] };
         chapStats[di.ch].estMatCopper += yieldCop;
         chapStats[di.ch].drops.push({ id: p.id, name: p.name, price: Math.round(p.price), turnover: Math.round(p.turnover || 0), yieldCop: Math.round(yieldCop) });
@@ -5414,12 +5431,13 @@ async function pollMarketData(ctx) {
       const curBounties = Array.isArray(runtime.marketData.bountyGems) ? runtime.marketData.bountyGems : [];
       const farmRadar = Object.values(chapStats).map(cs => {
         cs.drops.sort((a, b) => b.yieldCop - a.yieldCop);
-        const top = cs.drops[0] || { name: "-", price: 0, turnover: 0 };
+        const top = cs.drops[0] || { id: "", name: "-", price: 0, turnover: 0 };
         const openB = curBounties.find(g => g.count < 3 && roomToCh(Number(g.room)) === cs.chapter);
         const estNetCopper = Math.round(cs.estMatCopper);
         return {
           chapter: cs.chapter,
           estNetCopper,
+          topId: top.id || "",
           topMat: top.name,
           topPrice: top.price,
           topTurnover: top.turnover,
