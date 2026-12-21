@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.76.0";
+const VER = "2.76.1";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -6012,18 +6012,18 @@ async function pollMarketData(ctx) {
 
         // 策略 0-A2（v2.76.0 金本位统一战略 · 十倍卡脖子料自产锁仓防卖飞 + 放量暴涨分批兑现 + 常规暴涨高抛）：
         const AMBUSH_CATALOG = [
-          // 赛道 A：跨章顶级战术炼金卡脖子料（灰烬护炉 / 归魂灯芯 / 月镜封印）
-          { id: "alk-fine-2", name: "赤蜥脂", maxBuyPrice: 4, budgetCop: 160, tpPrice: 120, tpTurnover: 15000, tag: "Ch2灰烬护炉" },
-          { id: "alk-fine-3", name: "雪蚕凝胶", maxBuyPrice: 5, budgetCop: 200, tpPrice: 120, tpTurnover: 15000, tag: "Ch3灯芯×2/封印×2" },
-          { id: "alk-common-4", name: "风絮粉", maxBuyPrice: 3, budgetCop: 150, tpPrice: 60, tpTurnover: 15000, tag: "Ch4灯芯×3/封印×3" },
-          { id: "alk-fine-4", name: "轻羽树胶", maxBuyPrice: 5, budgetCop: 120, tpPrice: 100, tpTurnover: 12000, tag: "Ch4战术辅剂" },
-          { id: "alk-fine-5", name: "幽蛛黏液", maxBuyPrice: 6, budgetCop: 150, tpPrice: 120, tpTurnover: 15000, tag: "Ch5灯芯/封印" },
-          { id: "alk-common-5", name: "夜莲屑", maxBuyPrice: 5, budgetCop: 100, tpPrice: 80, tpTurnover: 12000, tag: "Ch5灯芯/封印" },
-          { id: "alk-essence-5", name: "月影汞", maxBuyPrice: 12, budgetCop: 150, tpPrice: 150, tpTurnover: 15000, tag: "Ch5灯芯/封印" },
-          { id: "alk-essence-3", name: "霜盐晶", maxBuyPrice: 4, budgetCop: 100, tpPrice: 80, tpTurnover: 12000, tag: "Ch3炼金精粹" },
+          // 赛道 A：跨章顶级战术炼金卡脖子料（灰烬护炉 / 归魂灯芯 / 月镜封印 · 总配额 12,000 铜 ≈ 0.067 金）
+          { id: "alk-fine-3", name: "雪蚕凝胶", maxBuyPrice: 6, budgetCop: 2000, tpPrice: 120, tpTurnover: 15000, tag: "Ch3灯芯×2/封印×2" },
+          { id: "alk-fine-2", name: "赤蜥脂", maxBuyPrice: 5, budgetCop: 1600, tpPrice: 120, tpTurnover: 15000, tag: "Ch2灰烬护炉" },
+          { id: "alk-common-4", name: "风絮粉", maxBuyPrice: 4, budgetCop: 1500, tpPrice: 60, tpTurnover: 15000, tag: "Ch4灯芯×3/封印×3" },
+          { id: "alk-fine-5", name: "幽蛛黏液", maxBuyPrice: 8, budgetCop: 1500, tpPrice: 120, tpTurnover: 15000, tag: "Ch5灯芯/封印" },
+          { id: "alk-essence-5", name: "月影汞", maxBuyPrice: 15, budgetCop: 1200, tpPrice: 150, tpTurnover: 15000, tag: "Ch5灯芯/封印" },
+          { id: "alk-fine-4", name: "轻羽树胶", maxBuyPrice: 6, budgetCop: 800, tpPrice: 100, tpTurnover: 12000, tag: "Ch4战术辅剂" },
+          { id: "alk-common-5", name: "夜莲屑", maxBuyPrice: 6, budgetCop: 700, tpPrice: 80, tpTurnover: 12000, tag: "Ch5灯芯/封印" },
+          { id: "alk-essence-3", name: "霜盐晶", maxBuyPrice: 5, budgetCop: 700, tpPrice: 80, tpTurnover: 12000, tag: "Ch3炼金精粹" },
           // 赛道 B：高阶药水草药（紧跟 烬绒花+91% / 雪绒苔+701% 的第4~5章下一棒）
-          { id: "mat-ch4-wind-leaf", name: "回风叶", maxBuyPrice: 4, budgetCop: 150, tpPrice: 40, tpTurnover: 15000, tag: "Ch4高阶药草" },
-          { id: "mat-ch5-moon-mushroom", name: "月魄蕈", maxBuyPrice: 5, budgetCop: 150, tpPrice: 45, tpTurnover: 15000, tag: "Ch5高阶药草" },
+          { id: "mat-ch4-wind-leaf", name: "回风叶", maxBuyPrice: 5, budgetCop: 1000, tpPrice: 40, tpTurnover: 15000, tag: "Ch4高阶药草" },
+          { id: "mat-ch5-moon-mushroom", name: "月魄蕈", maxBuyPrice: 6, budgetCop: 1000, tpPrice: 45, tpTurnover: 15000, tag: "Ch5高阶药草" },
         ];
         const AMBUSH_BY_ID = Object.fromEntries(AMBUSH_CATALOG.map(x => [x.id, x]));
         // 已经温和启动的跨3神器精粹（赤硫精）：不追高买，但自己打出来坚决锁仓，等放量 ≥120铜再高抛！
@@ -6130,7 +6130,10 @@ async function pollMarketData(ctx) {
         const enFloor = enMacroDumpGuard ? 20 : Math.max(40, Number(cfg.energyFloor || 60));
         const in7dNoCap = now < S1_ENERGY_NOCAP_END_MS;
         const enTarget = enMacroDumpGuard ? 20 : (in7dNoCap ? Math.max(enFloor, Number(cfg.energyHoardTarget || 600)) : Math.max(enFloor, 200));
-        const lockKeepCop = 2600;
+        if (!cfg.s1AmbushSpent || typeof cfg.s1AmbushSpent !== "object") cfg.s1AmbushSpent = {};
+        const totalAmbushSpent = Object.values(cfg.s1AmbushSpent).reduce((a, b) => a + Number(b || 0), 0);
+        const totalAmbushCap = AMBUSH_CATALOG.reduce((a, x) => a + x.budgetCop, 0);
+        const lockKeepCop = totalAmbushSpent < totalAmbushCap ? 3200 : 2600;
         const minGoldUnitCost = goldPrice > 0 ? Math.ceil(goldPrice * 0.02 * 1.15) : Infinity;
 
         // 维护金/能比价滚动中枢（每 60 秒采样 1 次，最多保留 120 个点 ≈ 近 2 小时）
@@ -6238,15 +6241,12 @@ async function pollMarketData(ctx) {
           }
         }
 
-        // 策略 0-AMBUSH（v2.76.0 跨章节时间差·地板价防滑点慢吸潜伏仓）：
-        //  - 专吃全服推进章节的供给断层（总封顶仅 1,430 铜 ≈ 0.008 金，亏完不痛，命中 1~2 个就是 20×~200× 暴利！）
-        //  - 严格反滑点纪律：单笔最多只吃当前池子库存(resQty)的 12% 且 ≤60 铜，同标的冷却 10 分钟，绝不自己拉飞价格！
-        if (!cfg.s1AmbushSpent || typeof cfg.s1AmbushSpent !== "object") cfg.s1AmbushSpent = {};
-        const totalAmbushSpent = Object.values(cfg.s1AmbushSpent).reduce((a, b) => a + Number(b || 0), 0);
-        const totalAmbushCap = AMBUSH_CATALOG.reduce((a, x) => a + x.budgetCop, 0);
+        // 策略 0-AMBUSH（v2.76.1 跨章节时间差·地板价防滑点慢吸潜伏仓 · 总预算 12,000 铜 ≈ 0.067 金）：
+        //  - 专吃全服推进章节的供给断层（Tier1 重仓 1,200~2,000 铜/标的，Tier2 配 700~1,000 铜/标的，命中 1~2 个即可直接翻倍全账金币！）
+        //  - 严格反滑点纪律：单笔最多只吃当前池子库存(resQty)的 12% 且 ≤150 铜，同标的冷却 5 分钟，绝不自己拉飞价格！
         runtime.marketData.ambushSummary = { spent: Math.round(totalAmbushSpent), cap: totalAmbushCap, targets: AMBUSH_CATALOG.length };
-        if (!didArb && !isPreLaunch && !isFinal5h && curCop >= 1400 && totalAmbushSpent < totalAmbushCap && now - (runtime._lastAmbushBuyAt || 0) > 25000) {
-          // 优先买已投入最少、价格最低的未达上限标的（均衡分散筹码）
+        if (!didArb && !isPreLaunch && !isFinal5h && realEnergy >= 6 && curCop >= 900 && totalAmbushSpent < totalAmbushCap && now - (runtime._lastAmbushBuyAt || 0) > 15000) {
+          // 优先买已投入占比最低、价格最低的未达上限标的（均衡分散吸筹）
           const ambushCands = [];
           for (const item of AMBUSH_CATALOG) {
             const p = byId[item.id];
@@ -6254,16 +6254,16 @@ async function pollMarketData(ctx) {
             const spent = Number(cfg.s1AmbushSpent[item.id] || 0);
             const remain = item.budgetCop - spent;
             if (remain < 8) continue;
-            if (now - (runtime._arbCooldowns["amb:" + item.id] || 0) < 600000) continue;
-            const resCapQty = p.resQty > 0 ? Math.floor(p.resQty * 0.12) : 40;
-            const batchCop = Math.min(60, remain, Math.max(0, curCop - 1200));
+            if (now - (runtime._arbCooldowns["amb:" + item.id] || 0) < 300000) continue;
+            const resCapQty = p.resQty > 0 ? Math.floor(p.resQty * 0.12) : 60;
+            const batchCop = Math.min(150, remain, Math.max(0, curCop - 750));
             const qty = Math.min(resCapQty, Math.floor(batchCop / (p.price * 1.12)));
             const estCost = Math.round(qty * p.price * 1.12);
             if (qty >= 1 && estCost >= 5) {
-              ambushCands.push({ item, p, spent, qty, estCost });
+              ambushCands.push({ item, p, spent, pct: spent / item.budgetCop, qty, estCost });
             }
           }
-          ambushCands.sort((a, b) => (a.spent - b.spent) || (a.p.price - b.p.price));
+          ambushCands.sort((a, b) => (a.pct - b.pct) || (a.p.price - b.p.price));
           const pick = ambushCands[0];
           if (pick) {
             runtime._lastArbAt = now;
