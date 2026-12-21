@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.71.1";
+const VER = "2.71.2";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -3454,6 +3454,12 @@ async function stepFSM(ctx) {
           const townBtn = atlas.querySelector("#atlas-town");
           const bt = (enterBtn && enterBtn.textContent || "").trim();
           const tt = (townBtn && townBtn.textContent || "").trim();
+          // v2.71.2 跨章切图必须优先点「前往XX镇」(#atlas-town，真正传送到目标章节小镇才能出征该章副本！)，已在目标小镇时再点「查看区域地图」(#atlas-chapter)
+          if (townBtn && !townBtn.disabled && /^前往/.test(tt) && !/未解锁|锁定|lock/i.test(tt)) {
+            townBtn.click();
+            await new Promise(r => setTimeout(r, 1500));
+            return { switched: true, traveled: true, region: tid, title: tt, bt, tt };
+          }
           if (enterBtn && !enterBtn.disabled && !/未解锁|锁定|lock/i.test(bt)) {
             enterBtn.click();
             for (let w = 0; w < 5; w++) {
@@ -3504,7 +3510,8 @@ async function stepFSM(ctx) {
                 log(`🎯 [动态打宝切图] 已切入「${moved.title || ("第" + (ft.targetChapIdx + 1) + "章")}」执行高收益打宝（${ft.reason}，剩余 ${ft.runsLeft} 局）！`);
                 return;
               } else {
-                // 切图失败则放弃本轮任务防卡死
+                // 切图失败则放弃本轮任务并归零冷却防浪费 2 小时窗口
+                if (ft.kind === "hotmat") { cfg.s1LastDynFarmAt = 0; saveConfig(); }
                 runtime.activeFarmTask = null;
               }
             } else {
