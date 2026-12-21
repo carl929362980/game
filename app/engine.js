@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.65.0";
+const VER = "2.66.0";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -3591,8 +3591,14 @@ async function executeResourceTradeDOM(ctx, assetId, assetName, side, amount, op
     };
     let picked = await findAndClickPool();
     if (!picked) {
+      await page.waitForTimeout(500);
+      picked = await findAndClickPool();
+    }
+    if (!picked) {
       await page.evaluate((name) => {
         const dlg = document.querySelector('#ew-trade-equipment-modal, section.ew-exchange[role="dialog"][aria-label="交易"]') || document;
+        const pickerBtn = dlg.querySelector('button[data-cm="asset-picker"]');
+        if (pickerBtn && !pickerBtn.disabled && pickerBtn.getAttribute("aria-expanded") !== "true") pickerBtn.click();
         const allTab = Array.from(dlg.querySelectorAll("button")).find(b => !b.disabled && b.getBoundingClientRect().width > 12 && /^全部$/.test((b.textContent || "").trim()));
         if (allTab) allTab.click();
         const searchInp = Array.from(dlg.querySelectorAll('input[type="search"], input[type="text"], input[placeholder*="搜索"], input[data-cm*="search"]')).find(el => {
@@ -3607,7 +3613,7 @@ async function executeResourceTradeDOM(ctx, assetId, assetName, side, amount, op
           searchInp.dispatchEvent(new Event("change", { bubbles: true }));
         }
       }, assetName);
-      await page.waitForTimeout(550);
+      await page.waitForTimeout(600);
       picked = await findAndClickPool();
     }
     if (!picked) {
@@ -3947,8 +3953,14 @@ async function executeLimitOrderDOM(ctx, assetId, assetName, side, limitPrice, q
     };
     let picked = await findAndClickPool();
     if (!picked) {
+      await page.waitForTimeout(500);
+      picked = await findAndClickPool();
+    }
+    if (!picked) {
       await page.evaluate((name) => {
         const dlg = document.querySelector('#ew-trade-equipment-modal, section.ew-exchange[role="dialog"][aria-label="交易"]') || document;
+        const pickerBtn = dlg.querySelector('button[data-cm="asset-picker"]');
+        if (pickerBtn && !pickerBtn.disabled && pickerBtn.getAttribute("aria-expanded") !== "true") pickerBtn.click();
         const allTab = Array.from(dlg.querySelectorAll("button")).find(b => !b.disabled && b.getBoundingClientRect().width > 12 && /^全部$/.test((b.textContent || "").trim()));
         if (allTab) allTab.click();
         const searchInp = Array.from(dlg.querySelectorAll('input[type="search"], input[type="text"], input[placeholder*="搜索"], input[data-cm*="search"]')).find(el => {
@@ -3963,7 +3975,7 @@ async function executeLimitOrderDOM(ctx, assetId, assetName, side, limitPrice, q
           searchInp.dispatchEvent(new Event("change", { bubbles: true }));
         }
       }, assetName);
-      await page.waitForTimeout(550);
+      await page.waitForTimeout(600);
       picked = await findAndClickPool();
     }
     if (!picked) {
@@ -5577,8 +5589,8 @@ async function pollMarketData(ctx) {
           const calcSellHoldQty = (a) => {
             const held = invList.find(x => x.id === a.id);
             const qty = held ? held.qty : 0;
-            // v2.62.0 修复 35~59 铜暴涨 +200%~+3000% 材料(如潮汐露 58铜×7、渡灯铸印 88铜×4)留 5 件卖不掉的盲区！
-            const keepQty = a.sellPrice >= 200 ? 1 : ((a.sellPrice >= 60 || (a.sellPrice >= 35 && a.spreadPct >= 200)) ? 2 : (a.sellPrice >= 20 ? 5 : 10));
+            // v2.66.0 暴涨神品清仓变现：单价 ≥300 铜且暴涨 ≥+150%（如潮贝胶 1,174铜×1）保留 0 件直接落袋换千铜现金！
+            const keepQty = (a.sellPrice >= 300 && a.spreadPct >= 150) ? 0 : (a.sellPrice >= 200 ? 1 : ((a.sellPrice >= 60 || (a.sellPrice >= 35 && a.spreadPct >= 200)) ? 2 : (a.sellPrice >= 20 ? 5 : 10)));
             const surplus = Math.max(0, qty - keepQty);
             if (surplus <= 0) return { qty, sellQty: 0 };
             const batchCap = a.sellPrice >= 150 ? 6 : 20;
