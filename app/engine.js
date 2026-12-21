@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.76.2";
+const VER = "2.76.3";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -6625,7 +6625,7 @@ async function pollMarketData(ctx) {
         //  - 硬止盈：≥ 1.38×（扣双边 10% 税后真实净赚 +12.9%！）
         //  - 移动止盈：曾涨 ≥ 1.35× 且回撤 4% 时，保底 ≥ 1.28× 锁利（真实净赚 ≥ +4.7%！）
         //  - 超时释放资金：仅当真正达到保本线 ≥ 1.24×（原 0.96× 是主动割肉 -21%！）才平本离场！
-        for (const [aid, pos] of Object.entries(runtime._arbPositions)) {
+        if (!didArb) for (const [aid, pos] of Object.entries(runtime._arbPositions)) {
           const p = byId[aid];
           const held = invList.find(x => x.id === aid);
           if (!held || held.qty <= 0) { delete runtime._arbPositions[aid]; continue; }
@@ -6680,34 +6680,36 @@ async function pollMarketData(ctx) {
             didArb = true;
           }
         }
-        // 极端插针/大额套利（v2.76.0 严格过滤平庸波动：留足 2,000 铜周转，仅在大池 24h成交≥30K 且偏离 ≥40% 时出手，绝不给 AMM 送手续费！）
+        // 极端 AMM 池插针抄底（v2.76.3 彻底剔除 ARB/BOOK 假套利 Bug：0-PASS 无挂单簿只能走 AMM 池兑换，绝不再拿「订单簿卖一 100 < 池价 159」去 AMM 高价接盘！仅限真实 AMM 瞬砸 ≥40% 的 DIP_BUY！）
         const arbKeepFloor = 2000;
         if (!didArb && !isFinal5h && realEnergy >= enFloorTrigger && curCop - arbKeepFloor >= 350) {
           const cand = arbList.find(a =>
-            (a.kind === "ARB" || a.kind === "BOOK" || a.kind === "DIP_BUY") &&
+            a.kind === "DIP_BUY" &&
             a.id !== "circuit-energy" &&
             !AMBUSH_BY_ID[a.id] &&
             ((byId[a.id] && byId[a.id].turnover) || 0) >= 30000 &&
+            ((byId[a.id] && byId[a.id].resCopper) || 0) >= 8000 &&
             a.buyPrice >= 25 &&
             a.buyPrice <= Math.min(maxBudget, curCop - arbKeepFloor) &&
             a.spreadPct >= 40 &&
             now - (runtime._arbCooldowns[a.id] || 0) > 60000
           );
           if (cand) {
+            const liveP = Math.round((byId[cand.id] && byId[cand.id].price) || cand.buyPrice);
             const maxCap = 15;
-            const qty = Math.max(1, Math.min(maxCap, Math.floor(Math.min(dynOrderBudget, curCop - arbKeepFloor) / (cand.buyPrice * 1.1))));
-            if (qty * cand.buyPrice >= 300) {
+            const qty = Math.max(1, Math.min(maxCap, Math.floor(Math.min(dynOrderBudget, curCop - arbKeepFloor) / (liveP * 1.12))));
+            if (qty * liveP >= 300) {
               runtime._lastArbAt = now;
-              log(`🏪 [经商抄底] 发现高值套利：${cand.name} ${cand.note}，尝试低买 ×${qty}`);
+              log(`🏪 [极端插针抄底] ${cand.name} ${cand.note}（实盘池价 ${liveP} 铜），尝试低买 ×${qty}`);
               const ok = await executeResourceTradeDOM(ctx, cand.id, cand.name, "buy", qty);
               if (ok) {
                 runtime.marketData.tradeCount++;
-                ledger.buyCopper += Math.round(cand.buyPrice * qty * 1.10);
-                runtime._arbPositions[cand.id] = { buyPrice: cand.buyPrice, qty, at: now };
-                log(`✅ [经商低买成功] ${cand.name} ×${qty}，等待高于 ${Math.round(cand.buyPrice * 1.38)} 铜（扣双边10%税真盈利）自动止盈！`);
+                ledger.buyCopper += Math.round(liveP * qty * 1.10);
+                runtime._arbPositions[cand.id] = { buyPrice: liveP, qty, at: now };
+                log(`✅ [极端插针成交] ${cand.name} ×${qty}（成本 ${liveP} 铜），等待高于 ${Math.round(liveP * 1.40)} 铜（扣双边10%税真盈利）自动止盈！`);
               } else {
                 runtime._arbCooldowns[cand.id] = now;
-                log(`⚠ [经商低买未确认] ${cand.name} 冷却 1 分钟`, "WARN");
+                log(`⚠ [极端插针未确认] ${cand.name} 冷却 1 分钟`, "WARN");
               }
               didArb = true;
             }
