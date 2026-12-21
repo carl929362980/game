@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.69.2";
+const VER = "2.70.0";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -5252,7 +5252,9 @@ async function pollMarketData(ctx) {
       const quickEnPotTot = ((invList.find(x => x.id === "potion-energy") || {}).qty || 0) + Number((runtime.snap && runtime.snap.hudEnPotCount) || 0);
       const quickHpPotTot = ((invList.find(x => x.id === "potion-health") || {}).qty || 0) + Number((runtime.snap && runtime.snap.hudHpPotCount) || 0);
       const quickEnergyCnt = Number((invList.find(x => x.id === "circuit-energy") || {}).qty || 0);
-      const trulyStarved = (quickEnergyCnt < 6 || quickEnPotTot < 5 || quickHpPotTot < 5);
+      const wantMpPot = cfg.autoBuyMpPotion !== false;
+      const wantHpPot = cfg.autoBuyHpPotion !== false;
+      const trulyStarved = (quickEnergyCnt < 6 || (wantMpPot && quickEnPotTot < 5) || (wantHpPot && quickHpPotTot < 5));
       const copTopupLine = quickEnergyCnt < 4 ? 1800 : 1000;
       if (
         !isPreLaunch &&
@@ -5513,8 +5515,8 @@ async function pollMarketData(ctx) {
           log(`🚀 [P3满药提速] 血瓶(${totalHpPot}) 与 蓝瓶(${totalEnPot}) 均已充裕！自动从「简单」切回「普通难度 (2.15×经验)」加速冲 Lv.20 转职！`);
         }
 
-        // ① 免费绑定库存造自用蓝瓶（每 30 分钟检查一次，把 300 绑定自用铜币 + 绑定材料变成免费自用蓝瓶！）
-        if (!runtime.pendingSelfPotionCraft && totalEnPot < 18 && now - (runtime._lastBoundPotCraftAt || 0) > 1800000) {
+        // ① 免费绑定库存造自用蓝瓶（受「自动补蓝瓶」开关控制）
+        if (cfg.autoBuyMpPotion !== false && !runtime.pendingSelfPotionCraft && totalEnPot < 18 && now - (runtime._lastBoundPotCraftAt || 0) > 1800000) {
           runtime._lastBoundPotCraftAt = now;
           runtime.pendingSelfPotionCraft = {
             outName: "蓝瓶·基础",
@@ -5527,8 +5529,8 @@ async function pollMarketData(ctx) {
           };
         }
 
-        // ② 蓝瓶·基础补给（v2.69.0 精简底仓：低于 5 瓶才补至 9 瓶，每次最多买 5 瓶，彻底停掉花 2,800 铜囤 20 瓶 209 铜高价蓝瓶导致逼卖金币的暗漏！）
-        if (!didArb && !isPreLaunch && totalEnPot < 5 && curCop >= 300 && now - (runtime._lastEnPotBuyAt || 0) > 90000) {
+        // ② 蓝瓶·基础补给（v2.70.0 受面板「自动补蓝瓶」开关控制；低于 5 瓶补至 9 瓶，每次最多买 5 瓶）
+        if (cfg.autoBuyMpPotion !== false && !didArb && !isPreLaunch && totalEnPot < 5 && curCop >= 300 && now - (runtime._lastEnPotBuyAt || 0) > 90000) {
           const enPotP = byId["potion-energy"];
           const mktEnPrice = (enPotP && enPotP.hasLiquidity && enPotP.price > 0) ? enPotP.price : 999;
           const fibreP = byId["mat-ch1-river-fibre"];
@@ -5603,8 +5605,8 @@ async function pollMarketData(ctx) {
           }
         }
 
-        // ③ 血瓶·基础补给（v2.69.0 精简底仓：低于 5 瓶才补至 9 瓶，每次最多买 5 瓶，省出周转铜钱不乱卖金！）
-        if (!didArb && !isPreLaunch && totalHpPot < 5 && curCop >= 250 && now - (runtime._lastHpPotBuyAt || 0) > 90000) {
+        // ③ 血瓶·基础补给（v2.70.0 受面板「自动补红瓶」开关控制；低于 5 瓶补至 9 瓶，每次最多买 5 瓶）
+        if (cfg.autoBuyHpPotion !== false && !didArb && !isPreLaunch && totalHpPot < 5 && curCop >= 250 && now - (runtime._lastHpPotBuyAt || 0) > 90000) {
           const hpPotP = byId["potion-health"];
           if (hpPotP && hpPotP.hasLiquidity && hpPotP.price > 0 && hpPotP.price <= 165) {
             const needHp = Math.min(5, 9 - totalHpPot);
@@ -6349,7 +6351,7 @@ async function handleApi(ctx, pathname, body) {
   } else if (pathname === "/api/config") {
     const allowed = Object.keys(DEFAULT_CFG).concat([
       "autoConvertEnergy", "autoSellMats", "convertKeepCopper", "convertMaxEnPrice",
-      "autoMerchantOnNoFatigue", "autoBuyFatigueCard", "autoArbLive", "arbMaxCopper",
+      "autoMerchantOnNoFatigue", "autoBuyFatigueCard", "autoBuyMpPotion", "autoBuyHpPotion", "autoArbLive", "arbMaxCopper",
     ]);
     for (const k of allowed) {
       if (body[k] !== undefined) cfg[k] = body[k];

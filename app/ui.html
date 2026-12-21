@@ -158,6 +158,8 @@
         <label><input id="chk-rec" type="checkbox" /> 维护自愈</label>
         <label style="color:#ffd98a"><input id="chk-merch" type="checkbox" checked /> 没体力自动切经商</label>
         <label style="color:#9fe09a"><input id="chk-buy-fat" type="checkbox" /> 没体力自动 0.2金买体力卡</label>
+        <label style="color:#8fc7ff"><input id="chk-buy-mp" type="checkbox" checked /> 自动补蓝瓶</label>
+        <label style="color:#ff9e9e"><input id="chk-buy-hp" type="checkbox" checked /> 自动补红瓶</label>
       </div>
     </div>
 
@@ -368,6 +370,8 @@
         convertMaxEnPrice: Math.max(100, parseInt($("inp-max-en").value, 10) || 2500),
         autoMerchantOnNoFatigue: $("chk-merch").checked,
         autoBuyFatigueCard: $("chk-buy-fat").checked,
+        autoBuyMpPotion: $("chk-buy-mp").checked,
+        autoBuyHpPotion: $("chk-buy-hp").checked,
       });
     }
 
@@ -388,6 +392,8 @@
     $("inp-max-en").addEventListener("change", pushCfg);
     $("chk-merch").addEventListener("change", pushCfg);
     $("chk-buy-fat").addEventListener("change", pushCfg);
+    $("chk-buy-mp").addEventListener("change", pushCfg);
+    $("chk-buy-hp").addEventListener("change", pushCfg);
     $("btn-prep-now").addEventListener("click", () => post("/api/prepare-now"));
     $("btn-clear-fail").addEventListener("click", () => post("/api/clear-fails"));
     $("btn-shot").addEventListener("click", () => post("/api/debug-shot"));
@@ -647,6 +653,8 @@
           if (d.cfg.convertMaxEnPrice != null) $("inp-max-en").value = d.cfg.convertMaxEnPrice;
           $("chk-merch").checked = d.cfg.autoMerchantOnNoFatigue !== false;
           $("chk-buy-fat").checked = !!d.cfg.autoBuyFatigueCard;
+          $("chk-buy-mp").checked = d.cfg.autoBuyMpPotion !== false;
+          $("chk-buy-hp").checked = d.cfg.autoBuyHpPotion !== false;
         }
 
         if (d.beepSeq > lastBeepSeq) {
