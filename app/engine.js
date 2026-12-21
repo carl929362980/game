@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.64.1";
+const VER = "2.64.2";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -5707,11 +5707,8 @@ async function pollMarketData(ctx) {
           }
         }
 
-        // 策略 0-BOOKMM（v2.64.0 实盘订单簿低挂接漏做市 · 仅 5% 手续费！）：
-        //  - 专盯高频高成交刚需品（潮贝胶 / 河滩麻纤 / 蓝瓶·基础 / 血瓶·基础 / 烬绒花 / 渡灯心，24h成交 ≥12,000 铜）；
-        //  - 在低于 AMM 市价 28%~38% 的安全价位挂限价买单（排在别人买一前面接急卖党！单笔封顶 650 铜、永远保留 ≥1,800 铜流动现金）；
-        //  - 一旦成交，自动计入持仓，随后可转手 AMM 卖掉白吃 +25%~+40% 无风险差价，或将低价麻纤/烬绒花送进工坊合蓝瓶翻倍赚！
-        if (!didArb && !isPreLaunch && !cfg.s1OrderbookPassLocked && now >= (runtime._orderbookTabUnavailableUntil || 0) && totalEnPot >= 10 && totalHpPot >= 10 && curCop >= 2200 && now - (runtime._lastBookMmAt || 0) > 180000) {
+        // 策略 0-BOOKMM（v2.64.2：当前账号/版本资源市场无「挂单」页签，默认关闭不再空跑浪费冷却；仅当显式开启 cfg.enableOrderbookMM 时启用）
+        if (cfg.enableOrderbookMM === true && !didArb && !isPreLaunch && !cfg.s1OrderbookPassLocked && now >= (runtime._orderbookTabUnavailableUntil || 0) && totalEnPot >= 10 && totalHpPot >= 10 && curCop >= 2200 && now - (runtime._lastBookMmAt || 0) > 180000) {
           const MM_WHITELIST = ["alk-fine-1", "mat-ch1-river-fibre", "potion-energy", "potion-health", "mat-ch2-ash-flower", "mat-ch1-ferry-heart"];
           for (const mid of MM_WHITELIST) {
             if (now - (runtime._arbCooldowns["mm:" + mid] || 0) < 1800000) continue; // 同品种 30 分钟最多挂 1 笔防重复锁资金
