@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.67.0";
+const VER = "2.68.0";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -938,21 +938,65 @@ async function autoPrepareAndSalvage(ctx) {
             continue;
           }
 
-          // 读取当前角色全身各槽位实时等级与品质（品质加权：白0/绿25/蓝50/紫80/橙120，绝不用高2级白装顶掉精良/稀有装！）
-          const curGear = await page.evaluate(() => {
-            const RAR_W = { common: 0, fine: 25, rare: 50, epic: 80, legendary: 120, mythic: 150, limited: 150 };
+          // v2.68.0 按角色真实属性词条评分（解析 data-equipment-tip 全部属性行，物理/法术/坦克/奶妈各按核心词条加权，绝不再乱穿错属性装备！）
+          const heroRole = /祈禾/.test(h.name) ? "heal" : (/磐玥/.test(h.name) ? "tank" : (/烬|曜翎/.test(h.name) ? "magic" : "phys"));
+          const curGear = await page.evaluate((role) => {
+            const RAR_W = { common: 0, fine: 20, rare: 45, epic: 75, legendary: 115, mythic: 150, limited: 150 };
+            const scoreTip = (fullTip, rar) => {
+              const lines = String(fullTip || "").split("\n");
+              const head = lines[0] || "";
+              const lvM = head.match(/Lv\.?\s*(\d+)/i);
+              const lv = lvM ? parseInt(lvM[1], 10) : 0;
+              const upM = head.match(/\+(\d+)/);
+              const up = upM ? parseInt(upM[1], 10) : 0;
+              let statSc = 0;
+              for (let i = 1; i < lines.length; i++) {
+                const m = lines[i].match(/([^\d+\-:：]+?)\s*[+:：]?\s*([0-9]+(?:\.[0-9]+)?)/);
+                if (!m) continue;
+                const k = m[1].trim();
+                const v = parseFloat(m[2]) || 0;
+                if (role === "phys") {
+                  if (/物理攻击/.test(k)) statSc += v * 3.0;
+                  else if (/攻击增幅|物理暴击/.test(k)) statSc += v * 2.8;
+                  else if (/暴击伤害|攻击速度|物理穿甲|伤害吸血/.test(k)) statSc += v * 2.0;
+                  else if (/元素附伤|冷却缩减/.test(k)) statSc += v * 1.4;
+                  else if (/生命上限/.test(k)) statSc += v * 0.12;
+                  else if (/防御|减伤/.test(k)) statSc += v * 0.45;
+                } else if (role === "magic") {
+                  if (/法术攻击/.test(k)) statSc += v * 3.0;
+                  else if (/法术强度|法术暴击/.test(k)) statSc += v * 2.8;
+                  else if (/暴击伤害|施法速度|法术穿透|冷却缩减/.test(k)) statSc += v * 2.1;
+                  else if (/元素附伤|法力回复/.test(k)) statSc += v * 1.4;
+                  else if (/生命上限/.test(k)) statSc += v * 0.12;
+                  else if (/防御|减伤/.test(k)) statSc += v * 0.45;
+                } else if (role === "tank") {
+                  if (/装备减伤/.test(k)) statSc += v * 4.0;
+                  else if (/物理防御|法术防御/.test(k)) statSc += v * 2.2;
+                  else if (/生命回复|伤害吸血/.test(k)) statSc += v * 2.0;
+                  else if (/物理攻击/.test(k)) statSc += v * 1.5;
+                  else if (/生命上限/.test(k)) statSc += v * 0.45;
+                } else {
+                  if (/治疗强度/.test(k)) statSc += v * 3.8;
+                  else if (/冷却缩减|法力回复/.test(k)) statSc += v * 2.8;
+                  else if (/法术攻击|法术强度/.test(k)) statSc += v * 2.2;
+                  else if (/生命上限/.test(k)) statSc += v * 0.25;
+                  else if (/防御|减伤/.test(k)) statSc += v * 0.8;
+                }
+                if (/幸运值/.test(k)) statSc += v * 1.5;
+              }
+              return { lv, score: lv > 0 ? Math.round(lv * 6 + (RAR_W[rar] || 0) + up * 12 + statSc) : -1, head };
+            };
             const map = {};
             for (const btn of Array.from(document.querySelectorAll("#character-panel button[data-bag-slot]"))) {
               const sk = btn.getAttribute("data-bag-slot");
               const rar = (btn.getAttribute("data-rarity") || "").toLowerCase();
-              const tip = (btn.getAttribute("data-equipment-tip") || btn.getAttribute("title") || "").split("\n")[0];
-              const lvM = tip.match(/Lv\.?\s*(\d+)/i);
-              const lv = lvM ? parseInt(lvM[1], 10) : 0;
-              const occupied = btn.classList.contains("ws-occupied-slot") && lv > 0;
-              map[sk] = { occupied, rar, lv, score: occupied ? (lv * 10 + (RAR_W[rar] || 0)) : -1, tip };
+              const fullTip = (btn.getAttribute("data-equipment-tip") || btn.getAttribute("title") || "");
+              const res = scoreTip(fullTip, rar);
+              const occupied = btn.classList.contains("ws-occupied-slot") && res.lv > 0;
+              map[sk] = { occupied, rar, lv: res.lv, score: occupied ? res.score : -1, tip: res.head };
             }
             return map;
-          });
+          }, heroRole);
 
           // 用左侧 #bag-hero-filter + #bag-part-filter 精准筛选该角色当前部位，等列表刷新后严格校验 #bag-equip[data-target-slot] === pm.slot 才穿戴！
           for (const pm of PART_MAP) {
@@ -981,31 +1025,72 @@ async function autoPrepareAndSalvage(ctx) {
             }
             await page.waitForTimeout(180);
 
-            const candIndices = await page.evaluate((curScore) => {
-              const RAR_W = { common: 0, fine: 25, rare: 50, epic: 80, legendary: 120, mythic: 150, limited: 150 };
+            const candIndices = await page.evaluate(({ curScore, role }) => {
+              const RAR_W = { common: 0, fine: 20, rare: 45, epic: 75, legendary: 115, mythic: 150, limited: 150 };
+              const scoreTip = (fullTip, rar) => {
+                const lines = String(fullTip || "").split("\n");
+                const head = lines[0] || "";
+                const lvM = head.match(/Lv\.?\s*(\d+)/i);
+                const lv = lvM ? parseInt(lvM[1], 10) : 0;
+                const upM = head.match(/\+(\d+)/);
+                const up = upM ? parseInt(upM[1], 10) : 0;
+                let statSc = 0;
+                for (let i = 1; i < lines.length; i++) {
+                  const m = lines[i].match(/([^\d+\-:：]+?)\s*[+:：]?\s*([0-9]+(?:\.[0-9]+)?)/);
+                  if (!m) continue;
+                  const k = m[1].trim();
+                  const v = parseFloat(m[2]) || 0;
+                  if (role === "phys") {
+                    if (/物理攻击/.test(k)) statSc += v * 3.0;
+                    else if (/攻击增幅|物理暴击/.test(k)) statSc += v * 2.8;
+                    else if (/暴击伤害|攻击速度|物理穿甲|伤害吸血/.test(k)) statSc += v * 2.0;
+                    else if (/元素附伤|冷却缩减/.test(k)) statSc += v * 1.4;
+                    else if (/生命上限/.test(k)) statSc += v * 0.12;
+                    else if (/防御|减伤/.test(k)) statSc += v * 0.45;
+                  } else if (role === "magic") {
+                    if (/法术攻击/.test(k)) statSc += v * 3.0;
+                    else if (/法术强度|法术暴击/.test(k)) statSc += v * 2.8;
+                    else if (/暴击伤害|施法速度|法术穿透|冷却缩减/.test(k)) statSc += v * 2.1;
+                    else if (/元素附伤|法力回复/.test(k)) statSc += v * 1.4;
+                    else if (/生命上限/.test(k)) statSc += v * 0.12;
+                    else if (/防御|减伤/.test(k)) statSc += v * 0.45;
+                  } else if (role === "tank") {
+                    if (/装备减伤/.test(k)) statSc += v * 4.0;
+                    else if (/物理防御|法术防御/.test(k)) statSc += v * 2.2;
+                    else if (/生命回复|伤害吸血/.test(k)) statSc += v * 2.0;
+                    else if (/物理攻击/.test(k)) statSc += v * 1.5;
+                    else if (/生命上限/.test(k)) statSc += v * 0.45;
+                  } else {
+                    if (/治疗强度/.test(k)) statSc += v * 3.8;
+                    else if (/冷却缩减|法力回复/.test(k)) statSc += v * 2.8;
+                    else if (/法术攻击|法术强度/.test(k)) statSc += v * 2.2;
+                    else if (/生命上限/.test(k)) statSc += v * 0.25;
+                    else if (/防御|减伤/.test(k)) statSc += v * 0.8;
+                  }
+                  if (/幸运值/.test(k)) statSc += v * 1.5;
+                }
+                return { lv, sc: lv > 0 ? Math.round(lv * 6 + (RAR_W[rar] || 0) + up * 12 + statSc) : -1, head };
+              };
               const tiles = Array.from(document.querySelectorAll("#bag-items button"));
               const scored = [];
+              const minGain = curScore > 0 ? Math.max(15, Math.round(curScore * 0.08)) : 1;
               tiles.forEach((t, idx) => {
                 if (t.disabled || t.hidden || t.getBoundingClientRect().width < 20) return;
                 const tip = (t.getAttribute("data-equipment-tip") || t.getAttribute("title") || "");
                 if (t.querySelector(".ws-worn-badge") || /已穿戴/.test(tip)) return;
-                const head = tip.split("\n")[0];
-                const lvM = head.match(/Lv\.?\s*(\d+)/i);
-                const lv = lvM ? parseInt(lvM[1], 10) : 0;
-                if (lv <= 0) return;
                 const rar = (t.getAttribute("data-rarity") || "").toLowerCase();
-                const sc = lv * 10 + (RAR_W[rar] || 0);
-                if (sc >= curScore + (curScore >= 0 ? 18 : 1)) {
-                  scored.push({ idx, sc, lv, rar, head });
+                const res = scoreTip(tip, rar);
+                if (res.lv <= 0) return;
+                if (res.sc >= curScore + minGain) {
+                  scored.push({ idx, sc: res.sc, lv: res.lv, rar, head: res.head });
                 }
               });
               scored.sort((a, b) => b.sc - a.sc);
               return scored.slice(0, 4);
-            }, cur.score);
+            }, { curScore: cur.score, role: heroRole });
 
             for (const c of candIndices) {
-              const equippedName = await page.evaluate(async ({ idx, expectSlot, curMap }) => {
-                const RAR_W = { common: 0, fine: 25, rare: 50, epic: 80, legendary: 120, mythic: 150, limited: 150 };
+              const equippedName = await page.evaluate(async ({ idx, expectSlot, curMap, candSc }) => {
                 const tiles = Array.from(document.querySelectorAll("#bag-items button"));
                 const tile = tiles[idx];
                 if (!tile) return "";
@@ -1020,16 +1105,13 @@ async function autoPrepareAndSalvage(ctx) {
                 const detTxt = (document.querySelector("#bag-detail")?.textContent || "");
                 if (/无法使用此武器|等级不足|不可穿戴/.test(detTxt)) return "";
                 const head = (tile.getAttribute("title") || "").split("\n")[0];
-                const lvM = head.match(/Lv\.?\s*(\d+)/i);
-                const lv = lvM ? parseInt(lvM[1], 10) : 0;
-                const rar = (tile.getAttribute("data-rarity") || "").toLowerCase();
-                const sc = lv * 10 + (RAR_W[rar] || 0);
                 const realCur = curMap[targetSlot];
-                if (realCur && realCur.occupied && sc < realCur.score + 18) return "";
+                const minGain = (realCur && realCur.score > 0) ? Math.max(15, Math.round(realCur.score * 0.08)) : 1;
+                if (realCur && realCur.occupied && candSc < realCur.score + minGain) return "";
                 eqBtn.click();
                 await new Promise(r => setTimeout(r, 300));
                 return head;
-              }, { idx: c.idx, expectSlot: pm.slot, curMap: curGear });
+              }, { idx: c.idx, expectSlot: pm.slot, curMap: curGear, candSc: c.sc });
               if (equippedName) {
                 swappedList.push(`${h.name}${pm.slot}:Lv.${cur.lv}→${equippedName}`);
                 curGear[pm.slot] = { occupied: true, lv: c.lv, rar: c.rar, score: c.sc, tip: equippedName };
@@ -2668,15 +2750,39 @@ async function stepFSM(ctx) {
               runtime._hardFailAt = now;
               saveConfig();
               log("⚠ 困难本汇总判定未通关，自动降级为普通难度（30分钟后再试升困难）", "WARN");
+            } else if (cfg.difficulty === "normal" && runtime.activeDungeonId && runtime._easyGearStageId !== runtime.activeDungeonId && !alreadySettled) {
+              // v2.68.0 打破「没新装备打不过普通→退旧图永远掉不出新装备」死循环！
+              // 本关普通打不过时，先在本关自动降到「简单 (easy)」刷 2 局拿本关新等级武器/防具，换装后再自动升回「普通」！
+              cfg.difficulty = "easy";
+              runtime._easyGearStageId = runtime.activeDungeonId;
+              runtime._easyGearWinsLeft = 2;
+              saveConfig();
+              log(`🎯 [打破卡关死循环] 「${runtime.activeStageName || runtime.activeDungeonId}」普通暂未通关，自动降到本关「简单模式」先刷 2 局拿新等级装备，换装后自动升回普通！`);
             } else if (runtime.activeDungeonId && !alreadySettled) {
+              if (cfg.difficulty === "easy") {
+                cfg.difficulty = "normal";
+                runtime._easyGearWinsLeft = 0;
+              }
               const avgLv = runtime.lastKnownAvgLv || 0;
               runtime.failedStages[runtime.activeDungeonId] = { at: nowStr(), failAtMs: now, winCountAtFail: runtime.winCount, failAvgLv: avgLv, name: runtime.activeStageName };
               cfg.s1FailedStages = Object.assign({}, runtime.failedStages);
               saveConfig();
-              log(`⚠ 「${runtime.activeStageName || runtime.activeDungeonId}」未通关（${sumTitle || "失败"} · 均级 Lv.${avgLv || "?"}）！已持久化锁定，先退回低一关稳刷拿装备再冲！`, "WARN");
+              log(`⚠ 「${runtime.activeStageName || runtime.activeDungeonId}」连简单也未通关（${sumTitle || "失败"} · 均级 Lv.${avgLv || "?"}）！已锁定，先退回低一关普通稳刷升级再冲！`, "WARN");
             }
           } else {
             if (!alreadySettled) runtime.winCount++;
+            // v2.68.0 简单模式拿新装备完成（赢满 2 局）：立刻预约全队按属性换装并自动升回「普通模式」吃 2.15× 经验！
+            if (cfg.difficulty === "easy" && !alreadySettled) {
+              runtime._easyGearWinsLeft = Math.max(0, Number(runtime._easyGearWinsLeft || 1) - 1);
+              runtime.wantManualPrepare = true;
+              if (runtime._easyGearWinsLeft <= 0) {
+                cfg.difficulty = "normal";
+                saveConfig();
+                log(`🚀 [简单拿装完成→升回普通] 已刷完本关简单本拿新等级装备，预约换装并自动升回「普通模式」全速冲级！`);
+              } else {
+                log(`🎁 [简单拿装进度] 简单本通关 +1（还剩 ${runtime._easyGearWinsLeft} 局后自动换装升回普通）`);
+              }
+            }
             // v2.32.0 开荒升级期(均级 <40)全程锁定「普通模式」稳刷冲级（单位体力经验最优且零整备包消耗/防翻车）；仅 Lv.40+ 成型期才自动升「困难」打金刷红装！
             if (cfg.difficulty === "normal") {
               runtime._normalWinStreak = (runtime._normalWinStreak || 0) + 1;
