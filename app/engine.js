@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.66.1";
+const VER = "2.67.0";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -3355,15 +3355,14 @@ async function stepFSM(ctx) {
             saveConfig();
           }
         }
-        // v2.53.0 分级智能战力解禁：
-        //  - 14 级及以上高难本（如 2-2 赤炼工坊限时波次检验）翻车后，必须等「全队均级提升 ≥1.8 级(+2级)」或「稳刷前关赢满 8 局且满 90 分钟(刷出高阶武器换装)」才再冲！
-        //  - 低级本保持 ≥0.8 级 / 5 局且 60 分钟解禁，彻底杜绝卡关期反复送 20 体力+耗时 10 分钟白打！
+        // v2.67.0 解除死锁：删掉用 avgWepLv 卡死推图的硬门禁（蓝武 Lv.5 评分高于绿武 Lv.10 导致均武级永远 <10.5，把 Lv.15 队伍永久锁死在 2-1 灰烬城道！）；
+        // 统一交由真实实战胜负 failedStages 动态调控：升 1 级或稳刷 4 局满 25 分钟即重新冲最高未通关卡！
         let failMapDirty = false;
         for (const [fid, info] of Object.entries(runtime.failedStages || {})) {
           const failLv = Number(info && (info.failAvgLv ?? info.avgLv) || 0);
-          const needLvDelta = failLv >= 14 ? 1.8 : 0.8;
-          const needWins = failLv >= 14 ? 8 : 5;
-          const needWaitMs = failLv >= 14 ? (90 * 60 * 1000) : (60 * 60 * 1000);
+          const needLvDelta = 1.0;
+          const needWins = 4;
+          const needWaitMs = 25 * 60 * 1000;
           const leveledUp = curAvgLv > 0 && failLv > 0 && curAvgLv >= failLv + needLvDelta;
           const elapsed = info && info.failAtMs ? (now - info.failAtMs) : Infinity;
           const winsSince = info && Number.isFinite(info.winCountAtFail) ? (runtime.winCount - info.winCountAtFail) : 99;
@@ -3383,28 +3382,6 @@ async function stepFSM(ctx) {
           if (!runtime.failedStages[st.id] && !runtime.levelGatedStages[st.id]) { target = st; break; }
         }
         if (!target) target = s.unlockedStages[0];
-        // v2.58.1「先刷低关攒装备再冲高难关」保护（按章节掉落上限封顶，防止 2-1 最高只掉 Lv.11 武器却死等 Lv.13 武器造成死锁！）
-        const avgWepLv = Number(cfg.s1AvgWeaponLv || 0);
-        const curChapDropCap = curChapIdx === 1 ? 10.5 : (curChapIdx === 2 ? 16 : 99);
-        const needWepLv = Math.min(curChapDropCap, curAvgLv - 4.5);
-        if (
-          target &&
-          s.unlockedStages.length >= 2 &&
-          target.id !== s.unlockedStages[0].id &&
-          !target.cleared &&
-          curAvgLv >= 13 &&
-          avgWepLv > 0 &&
-          avgWepLv < needWepLv
-        ) {
-          const safeStage = s.unlockedStages.find(st => st.cleared && !runtime.failedStages[st.id]) || s.unlockedStages[0];
-          if (safeStage && safeStage.id !== target.id) {
-            if (now - (runtime._lastWepGateLogAt || 0) > 120000) {
-              runtime._lastWepGateLogAt = now;
-              log(`🛡 [先刷低关攒装备] 当前均级 Lv.${curAvgLv} 但全队武器均级仅 Lv.${avgWepLv}（需 ≥Lv.${needWepLv}），先稳刷「${safeStage.name}」普通本刷齐本章武器再冲「${target.name}」！`);
-            }
-            target = safeStage;
-          }
-        }
         if (target && !target.selected && now - runtime.lastClickAt >= 1200) {
           const clicked = await page.evaluate((id) => {
             const btn = document.querySelector(`#map-cards button.regional-node[data-dungeon="${id}"]`);
