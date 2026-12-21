@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.72.0";
+const VER = "2.73.0";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -2710,16 +2710,21 @@ async function stepFSM(ctx) {
             runtime._settledRun = runtime.runCount;
             runtime.winCount++;
             if (runtime.activeFarmTask) {
-              runtime.activeFarmTask.runsLeft = Math.max(0, (runtime.activeFarmTask.runsLeft || 1) - 1);
-              if (runtime.activeFarmTask.kind === "bounty" && runtime.activeFarmTask.targetDungeonId) {
-                const dk = new Date().toISOString().slice(0, 10);
-                if (cfg.s1BountySnipedDate !== dk) { cfg.s1BountySnipedDate = dk; cfg.s1BountySnipedRooms = []; }
-                if (!cfg.s1BountySnipedRooms.includes(String(runtime.activeFarmTask.targetDungeonId))) {
-                  cfg.s1BountySnipedRooms.push(String(runtime.activeFarmTask.targetDungeonId));
-                  saveConfig();
+              if (runtime.activeFarmTask.kind === "hotmat") {
+                runtime.activeFarmTask.farmedCount = (runtime.activeFarmTask.farmedCount || 0) + 1;
+                log(`💎 [爆款打宝连续收割] 第 ${runtime.activeFarmTask.farmedCount} 局通关！只要市场保持火热就继续连刷变现，转凉自动切回主线冲级`);
+              } else {
+                runtime.activeFarmTask.runsLeft = Math.max(0, (runtime.activeFarmTask.runsLeft || 1) - 1);
+                if (runtime.activeFarmTask.kind === "bounty" && runtime.activeFarmTask.targetDungeonId) {
+                  const dk = new Date().toISOString().slice(0, 10);
+                  if (cfg.s1BountySnipedDate !== dk) { cfg.s1BountySnipedDate = dk; cfg.s1BountySnipedRooms = []; }
+                  if (!cfg.s1BountySnipedRooms.includes(String(runtime.activeFarmTask.targetDungeonId))) {
+                    cfg.s1BountySnipedRooms.push(String(runtime.activeFarmTask.targetDungeonId));
+                    saveConfig();
+                  }
                 }
+                log(`🎯 [动态偷榜进度] 通关完成！（剩余 ${runtime.activeFarmTask.runsLeft} 局后自动切回主线冲级）`);
               }
-              log(`🎯 [动态打宝进度] 通关完成！（剩余 ${runtime.activeFarmTask.runsLeft} 局后自动切回主线冲级）`);
             }
             if (cfg.difficulty === "easy") {
               runtime._easyGearWinsLeft = Math.max(0, Number(runtime._easyGearWinsLeft || 1) - 1);
@@ -2815,16 +2820,21 @@ async function stepFSM(ctx) {
             if (!alreadySettled) {
               runtime.winCount++;
               if (runtime.activeFarmTask) {
-                runtime.activeFarmTask.runsLeft = Math.max(0, (runtime.activeFarmTask.runsLeft || 1) - 1);
-                if (runtime.activeFarmTask.kind === "bounty" && runtime.activeFarmTask.targetDungeonId) {
-                  const dk = new Date().toISOString().slice(0, 10);
-                  if (cfg.s1BountySnipedDate !== dk) { cfg.s1BountySnipedDate = dk; cfg.s1BountySnipedRooms = []; }
-                  if (!cfg.s1BountySnipedRooms.includes(String(runtime.activeFarmTask.targetDungeonId))) {
-                    cfg.s1BountySnipedRooms.push(String(runtime.activeFarmTask.targetDungeonId));
-                    saveConfig();
+                if (runtime.activeFarmTask.kind === "hotmat") {
+                  runtime.activeFarmTask.farmedCount = (runtime.activeFarmTask.farmedCount || 0) + 1;
+                  log(`💎 [爆款打宝连续收割] 第 ${runtime.activeFarmTask.farmedCount} 局通关！只要市场保持火热就继续连刷变现，转凉自动切回主线冲级`);
+                } else {
+                  runtime.activeFarmTask.runsLeft = Math.max(0, (runtime.activeFarmTask.runsLeft || 1) - 1);
+                  if (runtime.activeFarmTask.kind === "bounty" && runtime.activeFarmTask.targetDungeonId) {
+                    const dk = new Date().toISOString().slice(0, 10);
+                    if (cfg.s1BountySnipedDate !== dk) { cfg.s1BountySnipedDate = dk; cfg.s1BountySnipedRooms = []; }
+                    if (!cfg.s1BountySnipedRooms.includes(String(runtime.activeFarmTask.targetDungeonId))) {
+                      cfg.s1BountySnipedRooms.push(String(runtime.activeFarmTask.targetDungeonId));
+                      saveConfig();
+                    }
                   }
+                  log(`🎯 [动态偷榜进度] 通关完成！（剩余 ${runtime.activeFarmTask.runsLeft} 局后自动切回主线冲级）`);
                 }
-                log(`🎯 [动态打宝进度] 通关完成！（剩余 ${runtime.activeFarmTask.runsLeft} 局后自动切回主线冲级）`);
               }
             }
             // v2.68.0 简单模式拿新装备完成（赢满 2 局）：立刻预约全队按属性换装并自动升回「普通模式」吃 2.15× 经验！
@@ -3484,9 +3494,25 @@ async function stepFSM(ctx) {
         const curAvgLv = runtime.lastKnownAvgLv || 0;
         const curChapIdx = detectChapterIdx(s.mapTitle);
 
-        // v2.71.0 动态打宝收益系统判定执行器（自动切换高收益爆款材料章节刷 2 局 / 每晚 20:30~21:45 自动偷 <3 人赏金空榜，打完立刻切回主线章冲级！）
+        // v2.73.0 纯行情驱动连续打宝执行器：
+        //  - 市场火热就一直连刷连卖（不再写死「只打 2 局」和「冷却 45 分钟」！）；
+        //  - 每一局出征前动态复核实时行情：一旦市场转凉（不再跑赢电路成本或不再大幅领先主线章）、或用户关掉开关，立刻自动切回主线章继续升级！
         if (runtime.activeFarmTask) {
           const ft = runtime.activeFarmTask;
+          if (ft.kind === "hotmat") {
+            const fRadarNow = (runtime.marketData && Array.isArray(runtime.marketData.farmRadar)) ? runtime.marketData.farmRadar : [];
+            const targetFr = fRadarNow.find(fr => fr.chapter === (ft.targetChapIdx + 1));
+            const mainFr = fRadarNow.find(fr => fr.chapter === (ft.returnChapIdx + 1));
+            const enPNow = Number((runtime.marketData && runtime.marketData.poolsById && runtime.marketData.poolsById["circuit-energy"] && runtime.marketData.poolsById["circuit-energy"].price) || 500);
+            const runCostNow = Math.max(200, enPNow * 2);
+            const stillHot = !!(cfg.autoDynFarm !== false && targetFr && targetFr.topTurnover >= 15000 && targetFr.estNetCopper >= Math.max(runCostNow * 1.05, (mainFr ? mainFr.estNetCopper : 0) * 2.0));
+            if (!stillHot) {
+              ft.runsLeft = 0;
+              log(`📉 [行情转凉→回主线升级] 第 ${ft.targetChapIdx + 1} 章爆款热度已回落（现估算 ${targetFr ? targetFr.estNetCopper : 0} 铜/局），自动收手切回主线章继续冲级！`);
+            }
+          } else if (cfg.autoDynFarm === false) {
+            ft.runsLeft = 0;
+          }
           if ((ft.runsLeft || 0) <= 0) {
             if (curChapIdx !== ft.returnChapIdx && ft.returnChapIdx >= 0) {
               const back = await switchChapterViaAtlas(ft.returnChapIdx);
@@ -3510,8 +3536,8 @@ async function stepFSM(ctx) {
                 log(`🎯 [动态打宝切图] 已切入「${moved.title || ("第" + (ft.targetChapIdx + 1) + "章")}」执行高收益打宝（${ft.reason}，剩余 ${ft.runsLeft} 局）！`);
                 return;
               } else {
-                // 切图失败则放弃本轮任务并归零冷却防浪费 2 小时窗口
-                if (ft.kind === "hotmat") { cfg.s1LastDynFarmAt = 0; saveConfig(); }
+                // 切图失败则短冷却 1 分钟重试防卡死
+                runtime._lastHotMatSwitchFailAt = now;
                 runtime.activeFarmTask = null;
               }
             } else {
@@ -3570,11 +3596,10 @@ async function stepFSM(ctx) {
               return;
             }
           }
-          // 判定 2（v2.72.0 纯动态相对判定 · 取消 1500铜/800铜 写死硬门槛！）：
-          //  ① 市场真火热：该章头号材料 24h 成交 ≥ 20,000 铜（全服抢手，秒卖不砸手）；
-          //  ② 相对赚得多：该章实时估算材料收益 ≥ 当前冲级章的 2.5 倍，且 ≥ 本局电路成本(2×电路价) × 1.15（光掉材料就能覆盖电路费倒赚！）；
-          //  若全服没有火热高收益图，自动 0 触发，100% 专注正常升级！
-          if (!cfg.s1V2720DynResetDone) { cfg.s1V2720DynResetDone = true; cfg.s1LastDynFarmAt = 0; saveConfig(); }
+          // 判定 2（v2.73.0 纯行情驱动连续收割 · 取消 2 局上限与 45 分钟死冷却！）：
+          //  ① 市场真火热：该章头号材料 24h 成交 ≥ 20,000 铜（全服抢手，打出秒卖）；
+          //  ② 相对赚得多：该章实时估算材料收益 ≥ 当前冲级章的 2.5 倍，且 ≥ 本局电路成本(2×电路价) × 1.15；
+          //  只要市场保持火热就一直连刷一直卖！一旦市场冷却回落，自动切回原主线章继续升级！
           const fRadar = (runtime.marketData && Array.isArray(runtime.marketData.farmRadar)) ? runtime.marketData.farmRadar : [];
           const curChapObj = fRadar.find(fr => fr.chapter === (curChapIdx + 1));
           const curChapYield = curChapObj ? curChapObj.estNetCopper : 0;
@@ -3585,9 +3610,7 @@ async function stepFSM(ctx) {
             fr.topTurnover >= 20000 &&
             fr.estNetCopper >= Math.max(runEnergyCost * 1.15, curChapYield * 2.5)
           );
-          if (hotChap && now - (cfg.s1LastDynFarmAt || 0) >= 45 * 60 * 1000) {
-            cfg.s1LastDynFarmAt = now;
-            saveConfig();
+          if (hotChap && now - (runtime._lastHotMatSwitchFailAt || 0) >= 60000) {
             const kitInv = (runtime.marketData && Array.isArray(runtime.marketData.inventory))
               ? (runtime.marketData.inventory.find(x => x.id === `expedition-kit-ch${hotChap.chapter}`)?.qty || 0)
               : 0;
@@ -3599,12 +3622,13 @@ async function stepFSM(ctx) {
               targetChapIdx: hotChap.chapter - 1,
               targetDungeonId: "",
               targetDiff: farmDiff,
-              runsLeft: 2,
+              runsLeft: 999, // 纯行情驱动：热就一直连刷连卖，行情一凉自动收手回主线！
+              farmedCount: 0,
               returnChapIdx: curChapIdx,
               prevDiff: cfg.difficulty,
               reason: `第${hotChap.chapter}章火热「${hotChap.topMat} ${hotChap.topPrice}铜 · 成交${Math.round(hotChap.topTurnover / 1000)}K」(${multStr}) [${farmDiff}]`,
             };
-            log(`🔥 [动态判定高收益打宝] ${runtime.activeFarmTask.reason}！自动切去稳刷 2 局收割，打完立刻回主线升级！`);
+            log(`🔥 [纯行情驱动连续打宝] ${runtime.activeFarmTask.reason}！切过去持续连刷变现，行情转凉再自动回主线升级！`);
             return;
           }
         }
@@ -5372,18 +5396,19 @@ async function pollMarketData(ctx) {
       }).sort((a, b) => b.estNetCopper - a.estNetCopper);
       runtime.marketData.farmRadar = farmRadar.slice(0, 6);
 
-      // ⑤ 我仓库里已持有且 24h 暴涨 ≥ 20% 的高价材料（S1 正式服门槛降为 ≥40 铜）
+      // ⑤ 我仓库里已持有且 24h 暴涨 ≥ 20% 或单价 ≥ 400 铜的爆款稀缺材料（即使 24h 涨幅回落，只要单价依然 ≥400 铜也立刻入高抛榜秒变现！）
       const minHoldVal = (now < S1_LAUNCH_MS) ? 150 : 40;
       for (const it of invList) {
         const p = byId[it.id];
-        if (p && p.change24h >= 20 && it.estVal >= minHoldVal) {
+        const isHighValDrop = !!(p && p.hasLiquidity && it.unitPrice >= 400 && (p.turnover || 0) >= 10000);
+        if (p && (p.change24h >= 20 || isHighValDrop) && it.estVal >= minHoldVal) {
           arbList.push({
             kind: "SELL_HOLD",
             id: it.id,
             name: it.name,
             buyPrice: 0,
             sellPrice: Math.round(it.unitPrice),
-            spreadPct: Math.round(p.change24h),
+            spreadPct: Math.max(Math.round(p.change24h), isHighValDrop ? 200 : 0),
             qty: it.qty,
             note: `持仓暴涨 +${Math.round(p.change24h)}% · 现价 ${Math.round(it.unitPrice)} 铜 ×${it.qty}`,
           });
