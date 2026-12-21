@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.64.0";
+const VER = "2.64.1";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -3950,6 +3950,14 @@ async function executeLimitOrderDOM(ctx, assetId, assetName, side, limitPrice, q
     }
     await page.waitForTimeout(550);
 
+    // v2.64.1: 先检查右侧 aside.cm-ticket 是否存在「挂单」页签（当前游戏版本/无 PASS 账号仅展示「兑换 / 做市」，无「挂单」按钮）
+    const hasOrdersTab = await page.evaluate(() => !!document.querySelector('aside.cm-ticket button[data-cm="ticket-tab"][data-tab="orders"]'));
+    if (!hasOrdersTab) {
+      runtime._orderbookTabUnavailableUntil = Date.now() + 3600000; // 休眠 1 小时，不空转抢占工坊套利/高抛窗口！
+      await closeMarketModalOnly(page);
+      return false;
+    }
+
     // 切到右侧 aside.cm-ticket 的「挂单」页签（优先 Playwright 真实鼠标点击）
     let tabOk = false;
     for (let t = 0; t < 2 && !tabOk; t++) {
@@ -5703,7 +5711,7 @@ async function pollMarketData(ctx) {
         //  - 专盯高频高成交刚需品（潮贝胶 / 河滩麻纤 / 蓝瓶·基础 / 血瓶·基础 / 烬绒花 / 渡灯心，24h成交 ≥12,000 铜）；
         //  - 在低于 AMM 市价 28%~38% 的安全价位挂限价买单（排在别人买一前面接急卖党！单笔封顶 650 铜、永远保留 ≥1,800 铜流动现金）；
         //  - 一旦成交，自动计入持仓，随后可转手 AMM 卖掉白吃 +25%~+40% 无风险差价，或将低价麻纤/烬绒花送进工坊合蓝瓶翻倍赚！
-        if (!didArb && !isPreLaunch && !cfg.s1OrderbookPassLocked && totalEnPot >= 10 && totalHpPot >= 10 && curCop >= 2200 && now - (runtime._lastBookMmAt || 0) > 180000) {
+        if (!didArb && !isPreLaunch && !cfg.s1OrderbookPassLocked && now >= (runtime._orderbookTabUnavailableUntil || 0) && totalEnPot >= 10 && totalHpPot >= 10 && curCop >= 2200 && now - (runtime._lastBookMmAt || 0) > 180000) {
           const MM_WHITELIST = ["alk-fine-1", "mat-ch1-river-fibre", "potion-energy", "potion-health", "mat-ch2-ash-flower", "mat-ch1-ferry-heart"];
           for (const mid of MM_WHITELIST) {
             if (now - (runtime._arbCooldowns["mm:" + mid] || 0) < 1800000) continue; // 同品种 30 分钟最多挂 1 笔防重复锁资金
@@ -5730,6 +5738,9 @@ async function pollMarketData(ctx) {
                 runtime._arbPositions[mp.id] = { buyPrice: Math.round(bidPrice * 1.05), qty, at: now };
               }
               log(`✅ [限价挂单已上簿] ${mp.name} 买单 ${bidPrice} 铜 ×${qty} 挂单成功！成交后自动进工坊或按 AMM 高价变现！`);
+            } else if (now < (runtime._orderbookTabUnavailableUntil || 0)) {
+              log(`ℹ [订单簿做市] 当前资源市场仅开放「兑换 / 做市」（无「挂单」页签），已自动休眠订单簿做市 1 小时，零阻塞全力跑工坊套利与高抛！`);
+              break; // 不设 didArb，立刻放行后续工坊套利与 AMM 套利！
             } else {
               log(`ℹ [订单簿挂买] ${mp.name} 本轮未确认上簿（已自动抓拍供核对，30 分钟后再试）`);
             }
