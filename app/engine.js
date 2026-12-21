@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.69.1";
+const VER = "2.69.2";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -5244,14 +5244,16 @@ async function pollMarketData(ctx) {
         return;
       }
 
-      // v2.69.0 止血 P1 卖金补铜：绝不在「血蓝药与能量都充裕」时为了屯药乱卖金币！仅当现金 < 450 铜且确实缺血蓝药(<5)或能量(<4)才小额卖 0.02 金应急！
+      // v2.69.2 冲级供血优先：有金币绝不让电路能量卡在 0~1 点断档！
+      //  - 仅当确实缺冲级刚需（能量 < 6 或血/蓝瓶 < 5）且现金不够补 3 局电路+药水（< 1,800 铜）时，才小额卖 0.04 金（约 +6,200 铜）保满速冲级；
+      //  - 能量与血蓝药都充裕时绝不乱卖金币！
       const curCopCheck = Number(runtime.marketData.copper || 0);
       const curGoldCheck = Number(runtime.marketData.goldBalance || 0);
       const quickEnPotTot = ((invList.find(x => x.id === "potion-energy") || {}).qty || 0) + Number((runtime.snap && runtime.snap.hudEnPotCount) || 0);
       const quickHpPotTot = ((invList.find(x => x.id === "potion-health") || {}).qty || 0) + Number((runtime.snap && runtime.snap.hudHpPotCount) || 0);
-      const quickEnergyCnt = Number((runtime.snap && runtime.snap.energy) || (invList.find(x => x.id === "circuit-energy") || {}).qty || 0);
-      const trulyStarved = (quickEnPotTot < 5 || quickHpPotTot < 5 || quickEnergyCnt < 4);
-      const copTopupLine = 450;
+      const quickEnergyCnt = Number((invList.find(x => x.id === "circuit-energy") || {}).qty || 0);
+      const trulyStarved = (quickEnergyCnt < 6 || quickEnPotTot < 5 || quickHpPotTot < 5);
+      const copTopupLine = quickEnergyCnt < 4 ? 1800 : 1000;
       if (
         !isPreLaunch &&
         canDomTrade &&
@@ -5259,14 +5261,14 @@ async function pollMarketData(ctx) {
         curCopCheck < copTopupLine &&
         curGoldCheck >= 0.08 &&
         goldPrice >= 50000 &&
-        now - (cfg.s1LastAutoGoldSellAt || 0) >= 30 * 60 * 1000 &&
+        now - (cfg.s1LastAutoGoldSellAt || 0) >= 15 * 60 * 1000 &&
         now - (runtime._lastAutoGoldSellTryAt || 0) >= 35000
       ) {
         runtime._lastAutoGoldSellTryAt = now;
         const maxSellable = Math.floor((curGoldCheck - 0.05) * 100) / 100;
-        const targetCopNeed = 3000;
+        const targetCopNeed = 6000;
         const wantGold = Math.round((targetCopNeed / (goldPrice * 0.90)) * 100) / 100;
-        const sellGoldAmt = Math.min(maxSellable, Math.max(0.02, Math.min(0.03, wantGold)));
+        const sellGoldAmt = Math.min(maxSellable, Math.max(0.03, Math.min(0.05, wantGold)));
         if (sellGoldAmt >= 0.02) {
           const estCopper = Math.round(goldPrice * sellGoldAmt * 0.90);
           log(`💰 [P1周转补铜] 当前铜钱 ${curCopCheck} < ${copTopupLine}（血瓶${quickHpPotTot}/蓝瓶${quickEnPotTot} · 金价 ${Math.round(goldPrice)}），自动小额卖金 ×${sellGoldAmt} 换取约 +${estCopper} 铜（保留 ${(curGoldCheck - sellGoldAmt).toFixed(2)} 金压舱）…`);
