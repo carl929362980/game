@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.66.0";
+const VER = "2.66.1";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -5478,63 +5478,8 @@ async function pollMarketData(ctx) {
             }
           }
 
-          // v2.65.0 止血第一刀：优先检查「第1章廉价自造蓝瓶」（2×芦露草 + 2×雾苔粉 + 20铜 ≈ 80~100铜/瓶，比市场 200 铜便宜一半！绝不当 200 铜接盘侠！）
-          if (!didArb && !runtime.pendingSelfPotionCraft) {
-            const reedQty = (invList.find(x => x.id === "mat-ch1-reed-herb") || {}).qty || 0;
-            const mossQty = (invList.find(x => x.id === "alk-common-1") || {}).qty || 0;
-            const reedP = byId["mat-ch1-reed-herb"];
-            const mossP = byId["alk-common-1"];
-            const reedUnit = (reedP && reedP.price > 0) ? reedP.price : 30;
-            const mossUnit = (mossP && mossP.price > 0) ? mossP.price : 12;
-            const ch1CraftUnit = 20 + reedUnit * 2 + mossUnit * 2;
-            const mktEnPrice = (enPotP && enPotP.price > 0) ? enPotP.price : 200;
-            if (ch1CraftUnit < mktEnPrice * 0.80) {
-              const canCh1Now = Math.min(needEn, Math.floor(reedQty / 2), Math.floor(mossQty / 2));
-              if (canCh1Now >= 2) {
-                runtime.pendingSelfPotionCraft = {
-                  outName: "蓝瓶·基础",
-                  qty: canCh1Now,
-                  recipeValue: "",
-                  recipeLabel: "第1章自造配方",
-                  useBound: false,
-                  note: `第1章自造仅 ~${Math.round(ch1CraftUnit)} 铜/瓶（比市场 ${Math.round(mktEnPrice)} 铜省 ${Math.round(mktEnPrice - ch1CraftUnit)} 铜！）`,
-                  at: now,
-                };
-                log(`🧪 [P0止血→自造蓝瓶] 库存芦露草/雾苔粉充足，预约回城自造 蓝瓶·基础 ×${canCh1Now}（成本 ~${Math.round(ch1CraftUnit)} 铜 vs 市场 ${Math.round(mktEnPrice)} 铜）！`);
-              } else if (mossQty >= 4 && reedP && reedP.hasLiquidity && reedUnit <= 45) {
-                const wantMake = Math.min(needEn, Math.floor(mossQty / 2));
-                const needReed = Math.max(0, wantMake * 2 - reedQty);
-                const buyReed = Math.min(needReed, Math.floor((curCop - 300) / (reedUnit * 1.15)));
-                if (buyReed >= 2) {
-                  const estR = Math.round(reedUnit * buyReed * 1.15);
-                  runtime._lastArbAt = now;
-                  runtime._lastEnPotBuyAt = now;
-                  log(`🛒 [P0止血买料自造] 包里雾苔粉 ×${mossQty} 充足！买 芦露草 ×${buyReed}（${Math.round(reedUnit)} 铜）回城自造蓝瓶（成本 ~${Math.round(ch1CraftUnit)} 铜，比直买 ${Math.round(mktEnPrice)} 铜省一半）！`);
-                  const okR = await executeResourceTradeDOM(ctx, "mat-ch1-reed-herb", "芦露草", "buy", buyReed);
-                  if (okR) {
-                    runtime.marketData.tradeCount++;
-                    ledger.buyCopper += estR;
-                    const makeCnt = Math.min(wantMake, Math.floor((reedQty + buyReed) / 2));
-                    runtime.pendingSelfPotionCraft = {
-                      outName: "蓝瓶·基础",
-                      qty: makeCnt,
-                      recipeValue: "",
-                      recipeLabel: "第1章自造配方",
-                      useBound: false,
-                      note: `低价自造蓝瓶`,
-                      at: now,
-                    };
-                    log(`✅ [芦露草到账] 已预约回城自造 蓝瓶·基础 ×${makeCnt}！`);
-                  }
-                  didArb = true;
-                }
-              }
-            }
-          }
-
-          // 否则仅在「蓝瓶紧急不足 (<5 瓶) 或市场价 ≤ 135 铜」时才直接买成品，绝不花 200 铜当高价接盘侠！
-          const enBuyCap = totalEnPot < 5 ? 210 : 135;
-          if (!didArb && !runtime.pendingSelfPotionCraft && enPotP && enPotP.hasLiquidity && enPotP.price > 0 && enPotP.price <= enBuyCap) {
+          // v2.66.1 核实工坊真实 HTML 后：brew-1-energy 需 河滩麻纤×2 + 芦露草×1 + 15铜 (~195铜)，当前市场 182 铜更便宜，按需补购封顶 210 铜（低于系统 216 铜）
+          if (!didArb && !runtime.pendingSelfPotionCraft && enPotP && enPotP.hasLiquidity && enPotP.price > 0 && enPotP.price <= 210) {
             const maxAfford = Math.floor((curCop - 250) / (enPotP.price * 1.15));
             const buyEn = Math.min(needEn, maxAfford);
             if (buyEn >= 1) {
