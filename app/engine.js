@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.68.0";
+const VER = "2.69.0";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -878,6 +878,7 @@ async function autoPrepareAndSalvage(ctx) {
         ];
         // 武器交给游戏自带「一键配装」按职业武器类型严格匹配（不跨职业乱塞枪/重锤/法典），这里只补齐防具与饰品空槽/低级装！
         const PART_MAP = [
+          { slot: "weapon", partRe: /weapon|武器/i },
           { slot: "armor", partRe: /armor|chest|胸甲|战衣|护甲/i },
           { slot: "helmet", partRe: /helmet|head|头盔|冠/i },
           { slot: "legs", partRe: /legs|腿甲|护腿/i },
@@ -885,6 +886,8 @@ async function autoPrepareAndSalvage(ctx) {
           { slot: "gloves", partRe: /gloves|hand|手套|护手/i },
           { slot: "cloak", partRe: /cloak|披风/i },
           { slot: "charm", partRe: /charm|饰品|护符|信物/i },
+          { slot: "ring1", partRe: /ring|戒指/i },
+          { slot: "ring2", partRe: /ring|戒指/i },
         ];
         const swappedList = [];
         const heroGearSummary = [];
@@ -938,8 +941,8 @@ async function autoPrepareAndSalvage(ctx) {
             continue;
           }
 
-          // v2.68.0 按角色真实属性词条评分（解析 data-equipment-tip 全部属性行，物理/法术/坦克/奶妈各按核心词条加权，绝不再乱穿错属性装备！）
-          const heroRole = /祈禾/.test(h.name) ? "heal" : (/磐玥/.test(h.name) ? "tank" : (/烬|曜翎/.test(h.name) ? "magic" : "phys"));
+          // v2.69.0 核实真实装备数据修正：烬(汀灯流火连拳=物理攻击/物穿) 为 phys，仅曜翎为 magic，磐玥为 tank，祈禾为 heal！
+          const heroRole = /祈禾/.test(h.name) ? "heal" : (/磐玥/.test(h.name) ? "tank" : (/曜翎/.test(h.name) ? "magic" : "phys"));
           const curGear = await page.evaluate((role) => {
             const RAR_W = { common: 0, fine: 20, rare: 45, epic: 75, legendary: 115, mythic: 150, limited: 150 };
             const scoreTip = (fullTip, rar) => {
@@ -1101,7 +1104,8 @@ async function autoPrepareAndSalvage(ctx) {
                 const btnTxt = (eqBtn.textContent || "").trim();
                 if (/已装备/.test(btnTxt)) return "";
                 const targetSlot = (eqBtn.getAttribute("data-target-slot") || "").toLowerCase();
-                if (!targetSlot || targetSlot !== expectSlot) return "";
+                const slotMatch = targetSlot === expectSlot || (/^ring/.test(expectSlot) && /^ring/.test(targetSlot));
+                if (!targetSlot || !slotMatch) return "";
                 const detTxt = (document.querySelector("#bag-detail")?.textContent || "");
                 if (/无法使用此武器|等级不足|不可穿戴/.test(detTxt)) return "";
                 const head = (tile.getAttribute("title") || "").split("\n")[0];
@@ -1170,7 +1174,7 @@ async function autoPrepareAndSalvage(ctx) {
 
       // v2.48.0 全队核心装备自动安全强化（修复切人失效 + 精准区分「强化」页签 vs 执行强化按钮！）
       const curCopEnh = Number((ctx.runtime.marketData && ctx.runtime.marketData.copper) || 0);
-      if (curCopEnh >= 500 && Date.now() - (ctx.runtime._lastEnhanceAt || 0) > 300000) {
+      if (curCopEnh >= 2500 && Date.now() - (ctx.runtime._lastEnhanceAt || 0) > 600000) {
         try {
           await page.evaluate(() => {
             const gTab = document.querySelector('.ws-tabs button[data-ws-go="gear"]');
@@ -2672,18 +2676,33 @@ async function stepFSM(ctx) {
 
       if (now - runtime.resultSeenAt >= 1500 && now - runtime.lastClickAt >= 3000) {
         if (isDefeat) {
-          if (runtime._settledRun !== runtime.runCount) {
+          const alreadySettledRes = (runtime._settledRun === runtime.runCount);
+          if (!alreadySettledRes) {
             runtime._settledRun = runtime.runCount;
             runtime.failCount++;
           }
           if (cfg.difficulty === "hard") {
             cfg.difficulty = "normal";
+            runtime._hardFailAt = now;
             saveConfig();
             log("⚠ 困难本翻车！已自动降级为【普通难度】防烧整备包", "WARN");
-          } else if (runtime.activeDungeonId) {
+          } else if (cfg.difficulty === "normal" && runtime.activeDungeonId && runtime._easyGearStageId !== runtime.activeDungeonId && !alreadySettledRes) {
+            // v2.69.0 补齐 #result-modal 翻车分支：本关普通打不过时，先在本关降到「简单」刷 2 局拿本关新武器/防具，换装后自动升回普通！
+            cfg.difficulty = "easy";
+            runtime._easyGearStageId = runtime.activeDungeonId;
+            runtime._easyGearWinsLeft = 2;
+            saveConfig();
+            log(`🎯 [打破卡关死循环] 「${runtime.activeStageName || runtime.activeDungeonId}」普通挑战失败，自动降到本关「简单模式」先刷 2 局拿新等级装备，换装后自动升回普通！`);
+          } else if (runtime.activeDungeonId && !alreadySettledRes) {
+            if (cfg.difficulty === "easy") {
+              cfg.difficulty = "normal";
+              runtime._easyGearWinsLeft = 0;
+            }
             const avgLv = s.heroLvs.length ? (Math.round((s.heroLvs.reduce((a, b) => a + b, 0) / s.heroLvs.length) * 10) / 10) : (runtime.lastKnownAvgLv || 0);
             runtime.failedStages[runtime.activeDungeonId] = { at: nowStr(), failAtMs: now, winCountAtFail: runtime.winCount, failAvgLv: avgLv, name: runtime.activeStageName };
-            log(`⚠ 关卡「${runtime.activeStageName || runtime.activeDungeonId}」在均级 Lv.${avgLv || "?"} 挑战失败！锁定待升级后再冲，先退回上一关稳刷`, "WARN");
+            cfg.s1FailedStages = Object.assign({}, runtime.failedStages);
+            saveConfig();
+            log(`⚠ 关卡「${runtime.activeStageName || runtime.activeDungeonId}」连简单也失败（均级 Lv.${avgLv || "?"}）！锁定待升级后再冲，先退回上一关普通稳刷`, "WARN");
           }
           const clicked = await clickResultButton(ctx, s.resultButtons, "town");
           if (clicked) {
@@ -2693,12 +2712,24 @@ async function stepFSM(ctx) {
             return;
           }
         } else {
-          if (runtime._settledRun !== runtime.runCount) {
+          const alreadySettledWin = (runtime._settledRun === runtime.runCount);
+          if (!alreadySettledWin) {
             runtime._settledRun = runtime.runCount;
             runtime.winCount++;
+            if (cfg.difficulty === "easy") {
+              runtime._easyGearWinsLeft = Math.max(0, Number(runtime._easyGearWinsLeft || 1) - 1);
+              runtime.wantManualPrepare = true;
+              if (runtime._easyGearWinsLeft <= 0) {
+                cfg.difficulty = "normal";
+                saveConfig();
+                log(`🚀 [简单拿装完成→升回普通] 已刷完本关简单本拿新装备，回镇按属性换装并自动升回「普通模式」全速冲级！`);
+              } else {
+                log(`🎁 [简单拿装进度] 简单本通关 +1（还剩 ${runtime._easyGearWinsLeft} 局后自动换装升回普通）`);
+              }
+            }
           }
           const needFat = cfg.difficulty === "hard" ? 25 : cfg.minFatigue;
-          const duePrep = (cfg.autoPrepare || cfg.autoSalvage) && (runtime.runCount - (runtime.lastPrepareRun || 0) >= Math.max(1, cfg.prepareEveryRuns || 3));
+          const duePrep = runtime.wantManualPrepare || ((cfg.autoPrepare || cfg.autoSalvage) && (runtime.runCount - (runtime.lastPrepareRun || 0) >= Math.max(1, cfg.prepareEveryRuns || 3)));
           const targetAction = ((s.fatigue !== null && s.fatigue < needFat) || duePrep)
             ? "town"
             : (cfg.mode === "push" ? "next" : "retry");
@@ -5224,29 +5255,29 @@ async function pollMarketData(ctx) {
         return;
       }
 
-      // v2.61.0 P1 流动周转铜钱池补血：
-      //  - 放宽卖金门槛至 gold ≥ 0.08（硬保留 ≥0.05 金压舱），彻底解除此前 0.12 金却因现金卡 440 铜买不起血蓝瓶的死锁！
-      //  - 血/蓝瓶缺口时铜钱 < 1,600 即触发，平常 < 1,200 触发，每次仅卖 0.02~0.03 金换回 ~3,200~4,800 铜优先喂饱 20 瓶血蓝药与冲级！
+      // v2.69.0 止血 P1 卖金补铜：绝不在「血蓝药与能量都充裕」时为了屯药乱卖金币！仅当现金 < 450 铜且确实缺血蓝药(<5)或能量(<4)才小额卖 0.02 金应急！
       const curCopCheck = Number(runtime.marketData.copper || 0);
       const curGoldCheck = Number(runtime.marketData.goldBalance || 0);
       const quickEnPotTot = ((invList.find(x => x.id === "potion-energy") || {}).qty || 0) + Number((runtime.snap && runtime.snap.hudEnPotCount) || 0);
       const quickHpPotTot = ((invList.find(x => x.id === "potion-health") || {}).qty || 0) + Number((runtime.snap && runtime.snap.hudHpPotCount) || 0);
-      const needPotCop = (quickEnPotTot < 12 || quickHpPotTot < 12);
-      const copTopupLine = needPotCop ? 1600 : 1200;
+      const quickEnergyCnt = Number((runtime.snap && runtime.snap.energy) || (invList.find(x => x.id === "circuit-energy") || {}).qty || 0);
+      const trulyStarved = (quickEnPotTot < 5 || quickHpPotTot < 5 || quickEnergyCnt < 4);
+      const copTopupLine = 450;
       if (
         !isPreLaunch &&
         canDomTrade &&
+        trulyStarved &&
         curCopCheck < copTopupLine &&
         curGoldCheck >= 0.08 &&
         goldPrice >= 50000 &&
-        now - (cfg.s1LastAutoGoldSellAt || 0) >= 15 * 60 * 1000 &&
+        now - (cfg.s1LastAutoGoldSellAt || 0) >= 30 * 60 * 1000 &&
         now - (runtime._lastAutoGoldSellTryAt || 0) >= 35000
       ) {
         runtime._lastAutoGoldSellTryAt = now;
         const maxSellable = Math.floor((curGoldCheck - 0.05) * 100) / 100;
-        const targetCopNeed = needPotCop ? 4500 : 3600;
+        const targetCopNeed = 3000;
         const wantGold = Math.round((targetCopNeed / (goldPrice * 0.90)) * 100) / 100;
-        const sellGoldAmt = Math.min(maxSellable, Math.max(0.02, Math.min(0.04, wantGold)));
+        const sellGoldAmt = Math.min(maxSellable, Math.max(0.02, Math.min(0.03, wantGold)));
         if (sellGoldAmt >= 0.02) {
           const estCopper = Math.round(goldPrice * sellGoldAmt * 0.90);
           log(`💰 [P1周转补铜] 当前铜钱 ${curCopCheck} < ${copTopupLine}（血瓶${quickHpPotTot}/蓝瓶${quickEnPotTot} · 金价 ${Math.round(goldPrice)}），自动小额卖金 ×${sellGoldAmt} 换取约 +${estCopper} 铜（保留 ${(curGoldCheck - sellGoldAmt).toFixed(2)} 金压舱）…`);
@@ -5505,8 +5536,8 @@ async function pollMarketData(ctx) {
           };
         }
 
-        // ② 蓝瓶·基础补给（目标 20 瓶，低于 12 瓶即补：优先比价第2章低价配方 vs 市场直买）
-        if (!didArb && !isPreLaunch && totalEnPot < 12 && curCop >= 450 && now - (runtime._lastEnPotBuyAt || 0) > 90000) {
+        // ② 蓝瓶·基础补给（v2.69.0 精简底仓：低于 5 瓶才补至 9 瓶，每次最多买 5 瓶，彻底停掉花 2,800 铜囤 20 瓶 209 铜高价蓝瓶导致逼卖金币的暗漏！）
+        if (!didArb && !isPreLaunch && totalEnPot < 5 && curCop >= 300 && now - (runtime._lastEnPotBuyAt || 0) > 90000) {
           const enPotP = byId["potion-energy"];
           const mktEnPrice = (enPotP && enPotP.hasLiquidity && enPotP.price > 0) ? enPotP.price : 999;
           const fibreP = byId["mat-ch1-river-fibre"];
@@ -5516,7 +5547,7 @@ async function pollMarketData(ctx) {
           const ch2MaxByLocalMats = Math.min(Math.floor(slagQty / 2), ashQty);
           const fibrePrice = (fibreP && fibreP.hasLiquidity && fibreP.price > 0) ? fibreP.price : 999;
           const ch2CraftUnit = ((byId["mat-ch2-furnace-slag"]?.price || 0.5) * 2) + (byId["mat-ch2-ash-flower"]?.price || 15) + fibrePrice + 15;
-          const needEn = Math.min(10, 20 - totalEnPot);
+          const needEn = Math.min(5, 9 - totalEnPot);
 
           // 当第2章配方比市场便宜 ≥ 20% 且我们已有充足焦渣+烬绒花、且库存 ≥ 3 瓶不急着秒进图时：走「第2章低价配方」省 40%！
           if (ch2MaxByLocalMats >= 4 && ch2CraftUnit < mktEnPrice * 0.80 && totalEnPot >= 3 && !runtime.pendingSelfPotionCraft) {
@@ -5581,11 +5612,11 @@ async function pollMarketData(ctx) {
           }
         }
 
-        // ③ 血瓶·基础补给（目标 20 瓶，低于 12 瓶即补：市场现价 ~91 铜远低于合成 164 铜，优先市场直买，封顶 155 铜！）
-        if (!didArb && !isPreLaunch && totalHpPot < 12 && curCop >= 350 && now - (runtime._lastHpPotBuyAt || 0) > 90000) {
+        // ③ 血瓶·基础补给（v2.69.0 精简底仓：低于 5 瓶才补至 9 瓶，每次最多买 5 瓶，省出周转铜钱不乱卖金！）
+        if (!didArb && !isPreLaunch && totalHpPot < 5 && curCop >= 250 && now - (runtime._lastHpPotBuyAt || 0) > 90000) {
           const hpPotP = byId["potion-health"];
-          if (hpPotP && hpPotP.hasLiquidity && hpPotP.price > 0 && hpPotP.price <= 155) {
-            const needHp = Math.min(10, 20 - totalHpPot);
+          if (hpPotP && hpPotP.hasLiquidity && hpPotP.price > 0 && hpPotP.price <= 165) {
+            const needHp = Math.min(5, 9 - totalHpPot);
             const maxAfford = Math.floor((curCop - 250) / (hpPotP.price * 1.15));
             const buyHp = Math.min(needHp, maxAfford);
             if (buyHp >= 1) {
