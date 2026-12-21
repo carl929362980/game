@@ -160,6 +160,7 @@
         <label style="color:#9fe09a"><input id="chk-buy-fat" type="checkbox" /> 没体力自动 0.2金买体力卡</label>
         <label style="color:#8fc7ff"><input id="chk-buy-mp" type="checkbox" checked /> 自动补蓝瓶</label>
         <label style="color:#ff9e9e"><input id="chk-buy-hp" type="checkbox" checked /> 自动补红瓶</label>
+        <label style="color:#f5c56b"><input id="chk-dyn-farm" type="checkbox" checked /> 动态追高收益料/偷赏金</label>
       </div>
     </div>
 
@@ -231,6 +232,16 @@
       </div>
       <div id="v-arb-list" style="display:flex;flex-direction:column;gap:4px;max-height:130px;overflow-y:auto">
         <div style="color:#7c9c85;font-size:11px">每 15 秒扫描全市场 300 池价差与暴涨持仓…</div>
+      </div>
+    </div>
+
+    <div class="panel" style="border-color:#4b5a28;background:#151c0e;gap:5px">
+      <div class="row">
+        <span style="font-weight:700;color:#d6f57c;font-size:12px">🎯 动态材料收益判定榜（全 309 池实时估算）</span>
+        <span style="font-size:10.5px;color:#98ab76" id="v-farm-cnt">-</span>
+      </div>
+      <div id="v-farm-list" style="display:flex;flex-direction:column;gap:4px;max-height:110px;overflow-y:auto">
+        <div style="color:#7c8f62;font-size:11px">实时按官方掉落权重 × 24h 成交流动性自动判定哪章爆款材料最赚钱…</div>
       </div>
     </div>
 
@@ -372,6 +383,7 @@
         autoBuyFatigueCard: $("chk-buy-fat").checked,
         autoBuyMpPotion: $("chk-buy-mp").checked,
         autoBuyHpPotion: $("chk-buy-hp").checked,
+        autoDynFarm: $("chk-dyn-farm").checked,
       });
     }
 
@@ -394,6 +406,7 @@
     $("chk-buy-fat").addEventListener("change", pushCfg);
     $("chk-buy-mp").addEventListener("change", pushCfg);
     $("chk-buy-hp").addEventListener("change", pushCfg);
+    $("chk-dyn-farm").addEventListener("change", pushCfg);
     $("btn-prep-now").addEventListener("click", () => post("/api/prepare-now"));
     $("btn-clear-fail").addEventListener("click", () => post("/api/clear-fails"));
     $("btn-shot").addEventListener("click", () => post("/api/debug-shot"));
@@ -607,6 +620,21 @@
           arbBox.innerHTML = '<div style="color:#7c9c85;font-size:11px">暂无满足条件的机会（每 15 秒自动扫 300 池 + 工坊 + 自由市场）</div>';
         }
 
+        // 渲染动态材料收益判定榜
+        const fList = Array.isArray(mk.farmRadar) ? mk.farmRadar : [];
+        $("v-farm-cnt").textContent = fList.length ? `榜首：第${fList[0].chapter}章 ~${fList[0].estNetCopper}铜/局` : "-";
+        const fBox = $("v-farm-list");
+        if (fList.length) {
+          fBox.innerHTML = "";
+          for (const fr of fList.slice(0, 4)) {
+            const row = document.createElement("div");
+            row.className = "inv-row";
+            const hotTag = fr.estNetCopper >= 1500 ? '<span class="tag live">高收益爆款</span>' : '<span class="tag sim">常规</span>';
+            row.innerHTML = `<div style="flex:1;min-width:0"><div>${hotTag} <b>第${fr.chapter}章</b> · 估算 <b>~${fr.estNetCopper} 铜/局</b></div><div style="font-size:10.5px;color:#a8b892">${escHtml(fr.top3)}${fr.openBounty ? " · 🏆" + escHtml(fr.openBounty) : ""}</div></div>`;
+            fBox.appendChild(row);
+          }
+        }
+
         // 渲染疾行赏金偷榜雷达
         const bGems = Array.isArray(mk.bountyGems) ? mk.bountyGems : [];
         $("v-bounty-cnt").textContent = `${bGems.length} 个奖池`;
@@ -655,6 +683,7 @@
           $("chk-buy-fat").checked = !!d.cfg.autoBuyFatigueCard;
           $("chk-buy-mp").checked = d.cfg.autoBuyMpPotion !== false;
           $("chk-buy-hp").checked = d.cfg.autoBuyHpPotion !== false;
+          $("chk-dyn-farm").checked = d.cfg.autoDynFarm !== false;
         }
 
         if (d.beepSeq > lastBeepSeq) {

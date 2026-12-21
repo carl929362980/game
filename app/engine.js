@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.70.0";
+const VER = "2.71.0";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -2669,6 +2669,10 @@ async function stepFSM(ctx) {
           if (!alreadySettledRes) {
             runtime._settledRun = runtime.runCount;
             runtime.failCount++;
+            if (runtime.activeFarmTask) {
+              runtime.activeFarmTask.runsLeft = 0; // 动态打宝/偷榜翻车则立刻收手，回主线章继续冲级
+              log(`⚠ [动态打宝] 本局挑战未通关，已结束本轮打宝任务并准备切回主线章`, "WARN");
+            }
           }
           if (cfg.difficulty === "hard") {
             cfg.difficulty = "normal";
@@ -2705,6 +2709,18 @@ async function stepFSM(ctx) {
           if (!alreadySettledWin) {
             runtime._settledRun = runtime.runCount;
             runtime.winCount++;
+            if (runtime.activeFarmTask) {
+              runtime.activeFarmTask.runsLeft = Math.max(0, (runtime.activeFarmTask.runsLeft || 1) - 1);
+              if (runtime.activeFarmTask.kind === "bounty" && runtime.activeFarmTask.targetDungeonId) {
+                const dk = new Date().toISOString().slice(0, 10);
+                if (cfg.s1BountySnipedDate !== dk) { cfg.s1BountySnipedDate = dk; cfg.s1BountySnipedRooms = []; }
+                if (!cfg.s1BountySnipedRooms.includes(String(runtime.activeFarmTask.targetDungeonId))) {
+                  cfg.s1BountySnipedRooms.push(String(runtime.activeFarmTask.targetDungeonId));
+                  saveConfig();
+                }
+              }
+              log(`🎯 [动态打宝进度] 通关完成！（剩余 ${runtime.activeFarmTask.runsLeft} 局后自动切回主线冲级）`);
+            }
             if (cfg.difficulty === "easy") {
               runtime._easyGearWinsLeft = Math.max(0, Number(runtime._easyGearWinsLeft || 1) - 1);
               runtime.wantManualPrepare = true;
@@ -2718,7 +2734,7 @@ async function stepFSM(ctx) {
             }
           }
           const needFat = cfg.difficulty === "hard" ? 25 : cfg.minFatigue;
-          const duePrep = runtime.wantManualPrepare || ((cfg.autoPrepare || cfg.autoSalvage) && (runtime.runCount - (runtime.lastPrepareRun || 0) >= Math.max(1, cfg.prepareEveryRuns || 3)));
+          const duePrep = runtime.wantManualPrepare || !!(runtime.activeFarmTask && runtime.activeFarmTask.runsLeft <= 0) || ((cfg.autoPrepare || cfg.autoSalvage) && (runtime.runCount - (runtime.lastPrepareRun || 0) >= Math.max(1, cfg.prepareEveryRuns || 3)));
           const targetAction = ((s.fatigue !== null && s.fatigue < needFat) || duePrep)
             ? "town"
             : (cfg.mode === "push" ? "next" : "retry");
@@ -2763,7 +2779,13 @@ async function stepFSM(ctx) {
           const alreadySettled = (runtime._settledRun === runtime.runCount && runtime.runCount > 0);
           runtime._settledRun = runtime.runCount;
           if (isFail) {
-            if (!alreadySettled) runtime.failCount++;
+            if (!alreadySettled) {
+              runtime.failCount++;
+              if (runtime.activeFarmTask) {
+                runtime.activeFarmTask.runsLeft = 0;
+                log(`⚠ [动态打宝] 回城汇总未通关，已结束本轮打宝并准备切回主线章`, "WARN");
+              }
+            }
             runtime._normalWinStreak = 0;
             if (cfg.difficulty === "hard") {
               cfg.difficulty = "normal";
@@ -2790,7 +2812,21 @@ async function stepFSM(ctx) {
               log(`⚠ 「${runtime.activeStageName || runtime.activeDungeonId}」连简单也未通关（${sumTitle || "失败"} · 均级 Lv.${avgLv || "?"}）！已锁定，先退回低一关普通稳刷升级再冲！`, "WARN");
             }
           } else {
-            if (!alreadySettled) runtime.winCount++;
+            if (!alreadySettled) {
+              runtime.winCount++;
+              if (runtime.activeFarmTask) {
+                runtime.activeFarmTask.runsLeft = Math.max(0, (runtime.activeFarmTask.runsLeft || 1) - 1);
+                if (runtime.activeFarmTask.kind === "bounty" && runtime.activeFarmTask.targetDungeonId) {
+                  const dk = new Date().toISOString().slice(0, 10);
+                  if (cfg.s1BountySnipedDate !== dk) { cfg.s1BountySnipedDate = dk; cfg.s1BountySnipedRooms = []; }
+                  if (!cfg.s1BountySnipedRooms.includes(String(runtime.activeFarmTask.targetDungeonId))) {
+                    cfg.s1BountySnipedRooms.push(String(runtime.activeFarmTask.targetDungeonId));
+                    saveConfig();
+                  }
+                }
+                log(`🎯 [动态打宝进度] 通关完成！（剩余 ${runtime.activeFarmTask.runsLeft} 局后自动切回主线冲级）`);
+              }
+            }
             // v2.68.0 简单模式拿新装备完成（赢满 2 局）：立刻预约全队按属性换装并自动升回「普通模式」吃 2.15× 经验！
             if (cfg.difficulty === "easy" && !alreadySettled) {
               runtime._easyGearWinsLeft = Math.max(0, Number(runtime._easyGearWinsLeft || 1) - 1);
@@ -3441,6 +3477,107 @@ async function stepFSM(ctx) {
         if (!runtime.chapterLevelGates) runtime.chapterLevelGates = {};
         const curAvgLv = runtime.lastKnownAvgLv || 0;
         const curChapIdx = detectChapterIdx(s.mapTitle);
+
+        // v2.71.0 动态打宝收益系统判定执行器（自动切换高收益爆款材料章节刷 2 局 / 每晚 20:30~21:45 自动偷 <3 人赏金空榜，打完立刻切回主线章冲级！）
+        if (runtime.activeFarmTask) {
+          const ft = runtime.activeFarmTask;
+          if ((ft.runsLeft || 0) <= 0) {
+            if (curChapIdx !== ft.returnChapIdx && ft.returnChapIdx >= 0) {
+              const back = await switchChapterViaAtlas(ft.returnChapIdx);
+              if (back && back.switched) {
+                runtime.lastClickAt = now;
+                if (ft.prevDiff && cfg.difficulty !== ft.prevDiff) { cfg.difficulty = ft.prevDiff; saveConfig(); }
+                runtime.activeFarmTask = null;
+                log(`✅ [动态打宝收工] 已自动切回原主线章节「${back.title || ("第" + (ft.returnChapIdx + 1) + "章")}」（难度恢复 ${cfg.difficulty}）继续全速冲级！`);
+                return;
+              }
+            } else {
+              if (ft.prevDiff && cfg.difficulty !== ft.prevDiff) { cfg.difficulty = ft.prevDiff; saveConfig(); }
+              runtime.activeFarmTask = null;
+              log(`✅ [动态打宝收工] 已恢复主线冲级模式（难度 ${cfg.difficulty}）！`);
+            }
+          } else {
+            if (curChapIdx !== ft.targetChapIdx) {
+              const moved = await switchChapterViaAtlas(ft.targetChapIdx);
+              if (moved && moved.switched) {
+                runtime.lastClickAt = now;
+                log(`🎯 [动态打宝切图] 已切入「${moved.title || ("第" + (ft.targetChapIdx + 1) + "章")}」执行高收益打宝（${ft.reason}，剩余 ${ft.runsLeft} 局）！`);
+                return;
+              } else {
+                // 切图失败则放弃本轮任务防卡死
+                runtime.activeFarmTask = null;
+              }
+            } else {
+              if (ft.targetDiff && cfg.difficulty !== ft.targetDiff) {
+                cfg.difficulty = ft.targetDiff;
+                saveConfig();
+              }
+              const wantStage = (ft.targetDungeonId && s.unlockedStages.find(st => st.id === String(ft.targetDungeonId)))
+                || [...s.unlockedStages].reverse().find(st => st.cleared)
+                || s.unlockedStages[s.unlockedStages.length - 1];
+              if (wantStage && !wantStage.selected && now - runtime.lastClickAt >= 1200) {
+                const clicked = await page.evaluate((id) => {
+                  const btn = document.querySelector(`#map-cards button.regional-node[data-dungeon="${id}"]`);
+                  if (btn && !btn.disabled) { btn.click(); return true; }
+                  return false;
+                }, wantStage.id);
+                if (clicked) {
+                  runtime.lastClickAt = now;
+                  runtime.activeDungeonId = wantStage.id;
+                  runtime.activeStageName = wantStage.name;
+                  log(`🎯 [动态打宝选关] 选中高爆率/赏金关「${wantStage.name}」(#${wantStage.id} · ${ft.reason})`);
+                  return;
+                }
+              }
+            }
+          }
+        } else if (cfg.autoDynFarm !== false && curChapIdx >= 1 && !runtime._easyGearWinsLeft) {
+          // 判定 1：每晚 20:30~21:45 偷已通关低章的「<3人空榜赏金」(≥800铜)
+          const dB = new Date();
+          const hhmm = dB.getHours() * 100 + dB.getMinutes();
+          const dayKey = dB.toISOString().slice(0, 10);
+          const sniped = (cfg.s1BountySnipedDate === dayKey && Array.isArray(cfg.s1BountySnipedRooms)) ? cfg.s1BountySnipedRooms : [];
+          const bGems = (runtime.marketData && Array.isArray(runtime.marketData.bountyGems)) ? runtime.marketData.bountyGems : [];
+          const roomToChap = (rm) => rm <= 8 ? 1 : (rm <= 40 ? Math.floor((rm - 9) / 4) + 2 : 10);
+          if (hhmm >= 2030 && hhmm <= 2145) {
+            const openB = bGems.find(g => g.count < 3 && g.estShare >= 800 && roomToChap(Number(g.room)) <= curChapIdx && !sniped.includes(String(g.room)));
+            if (openB) {
+              const ch = roomToChap(Number(openB.room));
+              runtime.activeFarmTask = {
+                kind: "bounty",
+                targetChapIdx: ch - 1,
+                targetDungeonId: String(openB.room),
+                targetDiff: openB.mode || "hard",
+                runsLeft: 1,
+                returnChapIdx: curChapIdx,
+                prevDiff: cfg.difficulty,
+                reason: `22:00空榜赏金 ${openB.mapName}[${openB.mode}] ${openB.count}/3人 ≈+${openB.estShare}铜`,
+              };
+              log(`🏆 [自动偷空榜启动] 发现低章肥肉空榜：${runtime.activeFarmTask.reason}！打完 1 把立刻回主线章！`);
+              return;
+            }
+          }
+          // 判定 2：全天候动态系统收益判定 — 任意已通关低章的实时期望材料净收益 ≥1,500 铜/局（且有 ≥800 铜高成交爆款料），每 2 小时自动切去收割 2 局！
+          const fRadar = (runtime.marketData && Array.isArray(runtime.marketData.farmRadar)) ? runtime.marketData.farmRadar : [];
+          const hotChap = fRadar.find(fr => fr.chapter <= curChapIdx && fr.estNetCopper >= 1500 && fr.topPrice >= 800);
+          if (hotChap && now - (cfg.s1LastDynFarmAt || 0) >= 2 * 3600 * 1000) {
+            cfg.s1LastDynFarmAt = now;
+            saveConfig();
+            runtime.activeFarmTask = {
+              kind: "hotmat",
+              targetChapIdx: hotChap.chapter - 1,
+              targetDungeonId: "",
+              targetDiff: "hard",
+              runsLeft: 2,
+              returnChapIdx: curChapIdx,
+              prevDiff: cfg.difficulty,
+              reason: `第${hotChap.chapter}章爆款「${hotChap.topMat} ${hotChap.topPrice}铜」估算 +${hotChap.estNetCopper}铜/局`,
+            };
+            log(`💎 [系统判定高收益打宝] ${runtime.activeFarmTask.reason}！自动切去打 2 局高爆率困难本收割，打完立刻回主线冲级！`);
+            return;
+          }
+        }
+
         const nextChapIdx = curChapIdx + 1;
         const nextGate = runtime.chapterLevelGates[nextChapIdx];
         const ranSinceGate = nextGate ? (runtime.winCount > (nextGate.winsAtGate || 0)) : true;
@@ -5146,6 +5283,47 @@ async function pollMarketData(ctx) {
         }
         // 优先排「不满 3 人且人均分红最高」的空榜肥肉！
         gems.sort((a, b) => ((a.count < 3 ? 0 : 1) - (b.count < 3 ? 0 : 1)) || (b.estShare - a.estShare));
+        // v2.71.0 动态材料收益系统判定器（全 309 池实时按官方爆率权重 + 24h 真实成交流动性估算每章单局期望材料收益，不写死任何单一材料！）
+        const chapStats = {};
+        const parseMatDropInfo = (id) => {
+          let m;
+          if ((m = id.match(/^mat-ch(\d+)-/))) return { ch: parseInt(m[1], 10), expHard: 2.6, tag: "基础/草药" };
+          if ((m = id.match(/^alk-common-(\d+)$/))) return { ch: parseInt(m[1], 10), expHard: 2.4, tag: "炼金粉" };
+          if ((m = id.match(/^alk-fine-(\d+)$/))) return { ch: parseInt(m[1], 10), expHard: 0.95, tag: "精良辅剂" };
+          if ((m = id.match(/^alk-essence-(\d+)$/))) return { ch: parseInt(m[1], 10), expHard: 0.55, tag: "炼金精粹" };
+          if ((m = id.match(/^forge-ch(\d+)-(?:part|temper)$/))) return { ch: parseInt(m[1], 10), expHard: 0.50, tag: "精英锻材" };
+          if ((m = id.match(/^alk-epic-(\d+)$/))) return { ch: parseInt(m[1], 10), expHard: 0.18, tag: "史诗炼金" };
+          return null;
+        };
+        for (const p of pools) {
+          if (!p || !p.hasLiquidity || p.price <= 0 || (p.turnover || 0) < 3000) continue;
+          const di = parseMatDropInfo(p.id);
+          if (!di || di.ch < 1 || di.ch > 10) continue;
+          const liqRel = Math.min(1, (p.turnover || 0) / 15000);
+          const yieldCop = p.price * 0.90 * di.expHard * liqRel;
+          if (!chapStats[di.ch]) chapStats[di.ch] = { chapter: di.ch, estMatCopper: 0, drops: [] };
+          chapStats[di.ch].estMatCopper += yieldCop;
+          chapStats[di.ch].drops.push({ id: p.id, name: p.name, price: Math.round(p.price), turnover: Math.round(p.turnover || 0), yieldCop: Math.round(yieldCop) });
+        }
+        const roomToCh = (rm) => rm <= 8 ? 1 : (rm <= 40 ? Math.floor((rm - 9) / 4) + 2 : 10);
+        const curBounties = Array.isArray(runtime.marketData.bountyGems) ? runtime.marketData.bountyGems : [];
+        const farmRadar = Object.values(chapStats).map(cs => {
+          cs.drops.sort((a, b) => b.yieldCop - a.yieldCop);
+          const top = cs.drops[0] || { name: "-", price: 0, turnover: 0 };
+          const openB = curBounties.find(g => g.count < 3 && roomToCh(Number(g.room)) === cs.chapter);
+          const estNetCopper = Math.round(cs.estMatCopper);
+          return {
+            chapter: cs.chapter,
+            estNetCopper,
+            topMat: top.name,
+            topPrice: top.price,
+            topTurnover: top.turnover,
+            top3: cs.drops.slice(0, 3).map(d => `${d.name}(${d.price}铜)`).join(" · "),
+            openBounty: openB ? `${openB.mapName}[${openB.mode}] ${openB.count}/3人 +${openB.estShare}铜` : "",
+          };
+        }).sort((a, b) => b.estNetCopper - a.estNetCopper);
+        runtime.marketData.farmRadar = farmRadar.slice(0, 6);
+
         runtime.marketData.bountyGems = gems.slice(0, 8);
         delete runtime.marketData._bountySample;
         // 每日 21:00~21:55 自动桌面强提醒 + 蜂鸣提醒偷空榜（每天只提醒一次，不吵人）
@@ -6351,7 +6529,7 @@ async function handleApi(ctx, pathname, body) {
   } else if (pathname === "/api/config") {
     const allowed = Object.keys(DEFAULT_CFG).concat([
       "autoConvertEnergy", "autoSellMats", "convertKeepCopper", "convertMaxEnPrice",
-      "autoMerchantOnNoFatigue", "autoBuyFatigueCard", "autoBuyMpPotion", "autoBuyHpPotion", "autoArbLive", "arbMaxCopper",
+      "autoMerchantOnNoFatigue", "autoBuyFatigueCard", "autoBuyMpPotion", "autoBuyHpPotion", "autoDynFarm", "autoArbLive", "arbMaxCopper",
     ]);
     for (const k of allowed) {
       if (body[k] !== undefined) cfg[k] = body[k];
