@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.74.0";
+const VER = "2.75.0";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -2517,6 +2517,15 @@ async function stepFSM(ctx) {
       runtime.dungeonStartAt = Date.now();
       runtime.runCount++;
       runtime.recoverTries = 0;
+      const rNum = parseInt(String(s.room || "0"), 10);
+      const rCh = (Number.isFinite(rNum) && rNum >= 1) ? (rNum <= 8 ? 1 : (rNum <= 40 ? Math.floor((rNum - 9) / 4) + 2 : 10)) : 0;
+      const invBefore = {};
+      if (runtime.marketData && Array.isArray(runtime.marketData.inventory)) {
+        for (const it of runtime.marketData.inventory) {
+          if (it && it.id) invBefore[it.id] = Number(it.qty || 0);
+        }
+      }
+      runtime._runDropTrack = { run: runtime.runCount, room: rNum, ch: rCh, diff: cfg.difficulty || "normal", invBefore, tradedDelta: {}, won: false, settled: false, at: Date.now() };
       log(`⚔ 成功进入副本房间 #${s.room}（第 ${runtime.runCount} 局 · ${runtime.activeStageName || "当前关"}）`);
     } else if (s.inTown && runtime.lastRoom && runtime.lastRoom !== "0") {
       runtime.dungeonStartAt = 0;
@@ -2709,6 +2718,10 @@ async function stepFSM(ctx) {
           if (!alreadySettledWin) {
             runtime._settledRun = runtime.runCount;
             runtime.winCount++;
+            if (runtime._runDropTrack && runtime._runDropTrack.run === runtime.runCount && !runtime._runDropTrack.settled) {
+              runtime._runDropTrack.won = true;
+              runtime.lastMarketPollAt = 0;
+            }
             if (runtime.activeFarmTask) {
               if (runtime.activeFarmTask.kind === "hotmat") {
                 runtime.activeFarmTask.farmedCount = (runtime.activeFarmTask.farmedCount || 0) + 1;
@@ -2819,6 +2832,10 @@ async function stepFSM(ctx) {
           } else {
             if (!alreadySettled) {
               runtime.winCount++;
+              if (runtime._runDropTrack && runtime._runDropTrack.run === runtime.runCount && !runtime._runDropTrack.settled) {
+                runtime._runDropTrack.won = true;
+                runtime.lastMarketPollAt = 0;
+              }
               if (runtime.activeFarmTask) {
                 if (runtime.activeFarmTask.kind === "hotmat") {
                   runtime.activeFarmTask.farmedCount = (runtime.activeFarmTask.farmedCount || 0) + 1;
@@ -3531,22 +3548,25 @@ async function stepFSM(ctx) {
         //  - 每一局出征前动态复核实时行情：一旦市场转凉（不再跑赢电路成本或不再大幅领先主线章）、或用户关掉开关，立刻自动切回主线章继续升级！
         if (runtime.activeFarmTask) {
           const ft = runtime.activeFarmTask;
-          // v2.74.0 真实爆率校准 + 防暗改止损：若切去打低章爆款料连打 3 局实际产出的目标料为 0（被暗改掉率），立刻止损退回主线章并冷却 4 小时！
+          // v2.75.0 2 局实测盈亏秒止损：低章爆款试打满 2 局若实掉估值 < 2 局电路成本 × 90% 且未出目标爆款料，立刻止损回主线冲级（冷却 4 小时），绝不死磕亏本！
           if (ft.kind === "hotmat") {
             const curTopQty = (runtime.marketData && Array.isArray(runtime.marketData.inventory))
               ? (runtime.marketData.inventory.find(x => x.id === ft.topMatId)?.qty || 0)
               : 0;
-            if ((ft.farmedCount || 0) >= 3 && curTopQty <= (ft.startTopQty || 0)) {
+            const enPNow = Number((runtime.marketData && runtime.marketData.poolsById && runtime.marketData.poolsById["circuit-energy"] && runtime.marketData.poolsById["circuit-energy"].price) || 500);
+            const runCostNow = Math.max(200, enPNow * (ft.targetDiff === "hard" ? 3 : 2));
+            const spentEnergy = (ft.farmedCount || 0) * runCostNow;
+            const realLoot = Number(ft.realLootCopper || 0);
+            const gotTop = ((ft.topDropped || 0) > 0) || (curTopQty > (ft.startTopQty || 0));
+            if ((ft.farmedCount || 0) >= 2 && !gotTop && realLoot < spentEnergy * 0.90) {
               ft.runsLeft = 0;
               runtime._nerfedFarmChapUntil = runtime._nerfedFarmChapUntil || {};
               runtime._nerfedFarmChapUntil[ft.targetChapIdx] = now + 4 * 3600 * 1000;
-              log(`🛑 [爆率暗改止损] 在第 ${ft.targetChapIdx + 1} 章连刷 3 局未出「${ft.topMatName || "目标爆款料"}」，立刻止损回主线升级（该章冷却 4 小时）！`, "WARN");
+              log(`🛑 [2局实测亏本秒止损] 第 ${ft.targetChapIdx + 1} 章试打 ${ft.farmedCount} 局实掉估值 ${realLoot} 铜 < 电路成本 ${spentEnergy} 铜×90% 且未出「${ft.topMatName || "目标爆款料"}」，立刻止损回主线冲级（该章冷却 4 小时）！`, "WARN");
             }
             const fRadarNow = (runtime.marketData && Array.isArray(runtime.marketData.farmRadar)) ? runtime.marketData.farmRadar : [];
             const targetFr = fRadarNow.find(fr => fr.chapter === (ft.targetChapIdx + 1));
             const mainFr = fRadarNow.find(fr => fr.chapter === (ft.returnChapIdx + 1));
-            const enPNow = Number((runtime.marketData && runtime.marketData.poolsById && runtime.marketData.poolsById["circuit-energy"] && runtime.marketData.poolsById["circuit-energy"].price) || 500);
-            const runCostNow = Math.max(200, enPNow * 2);
             const stillHot = !!(cfg.autoDynFarm !== false && targetFr && targetFr.topTurnover >= 15000 && targetFr.estNetCopper >= Math.max(runCostNow * 1.05, (mainFr ? mainFr.estNetCopper : 0) * 2.0));
             if (!stillHot) {
               ft.runsLeft = 0;
@@ -3669,8 +3689,10 @@ async function stepFSM(ctx) {
               targetChapIdx: hotChap.chapter - 1,
               targetDungeonId: "",
               targetDiff: farmDiff,
-              runsLeft: 999, // 纯行情驱动：热就一直连刷连卖，行情一凉或3局不出货立刻止损回主线！
+              runsLeft: 999, // 纯行情驱动：热就一直连刷连卖，行情一凉或2局实测亏本立刻秒止损回主线！
               farmedCount: 0,
+              realLootCopper: 0,
+              topDropped: 0,
               topMatId: hotChap.topId || "",
               topMatName: hotChap.topMat || "",
               startTopQty,
@@ -4022,6 +4044,10 @@ async function executeResourceTradeDOM(ctx, assetId, assetName, side, amount, op
     });
     await page.waitForTimeout(800);
     await closeMarketModalOnly(page);
+    if (confirmed && runtime._runDropTrack && !runtime._runDropTrack.settled && assetId) {
+      const sign = side === "buy" ? 1 : -1;
+      runtime._runDropTrack.tradedDelta[assetId] = (runtime._runDropTrack.tradedDelta[assetId] || 0) + sign * Number(amount || 0);
+    }
     return confirmed;
   } catch (e) {
     await closeMarketModalOnly(page);
@@ -5405,7 +5431,7 @@ async function pollMarketData(ctx) {
         }
       }
 
-      // ④-Z v2.74.0 真实实测爆率校准（修复 alk-fine 误估 0.95/局 的坑！实测潮贝胶等精良辅剂约 0.12/局，绝不再盲目回低章亏电路费！）
+      // ④-Z v2.75.0 零成本被动 EWMA 实测掉率自学习（正常冲级顺手记录每局背包净增量，剔除交易变动；满 2 局即自动用实测掉率替换经验值，不花 1 铜额外试错！）
       const chapStats = {};
       const parseMatDropInfo = (id) => {
         let m;
@@ -5417,13 +5443,62 @@ async function pollMarketData(ctx) {
         if ((m = id.match(/^alk-epic-(\d+)$/))) return { ch: parseInt(m[1], 10), expDrop: 0.04, tag: "史诗炼金" };
         return null;
       };
+      if (runtime._runDropTrack && runtime._runDropTrack.won && !runtime._runDropTrack.settled && runtime._runDropTrack.ch >= 1 && invList.length > 0) {
+        const tr = runtime._runDropTrack;
+        tr.settled = true;
+        if (tr.invBefore && Object.keys(tr.invBefore).length > 0) {
+          const invAfter = {};
+          for (const it of invList) {
+            if (it && it.id) invAfter[it.id] = Number(it.qty || 0);
+          }
+          if (!cfg.s1DropStats || typeof cfg.s1DropStats !== "object") cfg.s1DropStats = {};
+          const chKey = `ch${tr.ch}`;
+          const st = cfg.s1DropStats[chKey] || (cfg.s1DropStats[chKey] = { runs: 0, ewma: {}, updatedAt: 0 });
+          if (!st.ewma || typeof st.ewma !== "object") st.ewma = {};
+          let runLootCopper = 0;
+          const droppedNames = [];
+          for (const p of pools) {
+            if (!p || !p.id) continue;
+            const di = parseMatDropInfo(p.id);
+            if (!di || di.ch !== tr.ch) continue;
+            const beforeQ = Number(tr.invBefore[p.id] || 0);
+            const afterQ = Number(invAfter[p.id] || 0);
+            const tradeQ = Number((tr.tradedDelta && tr.tradedDelta[p.id]) || 0);
+            const rawDrop = Math.max(0, afterQ - beforeQ - tradeQ);
+            const normDrop = tr.diff === "hard" ? (rawDrop / 1.5) : rawDrop;
+            if (st.runs === 0 || typeof st.ewma[p.id] !== "number") {
+              st.ewma[p.id] = Math.round(normDrop * 1000) / 1000;
+            } else {
+              st.ewma[p.id] = Math.round((st.ewma[p.id] * 0.65 + normDrop * 0.35) * 1000) / 1000;
+            }
+            if (rawDrop > 0) {
+              runLootCopper += rawDrop * (p.price || 0) * 0.90;
+              droppedNames.push(`${p.name}×${rawDrop}`);
+              if (runtime.activeFarmTask && runtime.activeFarmTask.kind === "hotmat" && runtime.activeFarmTask.topMatId === p.id) {
+                runtime.activeFarmTask.topDropped = (runtime.activeFarmTask.topDropped || 0) + rawDrop;
+              }
+            }
+          }
+          st.runs = (st.runs || 0) + 1;
+          st.updatedAt = now;
+          saveConfig();
+          if (runtime.activeFarmTask && runtime.activeFarmTask.kind === "hotmat" && (runtime.activeFarmTask.targetChapIdx + 1) === tr.ch) {
+            runtime.activeFarmTask.realLootCopper = (runtime.activeFarmTask.realLootCopper || 0) + Math.round(runLootCopper);
+          }
+          const dropPreview = droppedNames.length > 0 ? droppedNames.slice(0, 4).join("·") : "无材料掉落";
+          log(`📊 [实测掉率自学习] 第${tr.ch}章本局实掉 ~${Math.round(runLootCopper)}铜（${dropPreview} · 累计${st.runs}局EWMA样本）`);
+        }
+      }
       for (const p of pools) {
         if (!p || !p.hasLiquidity || p.price <= 0 || (p.turnover || 0) < 3000) continue;
         const di = parseMatDropInfo(p.id);
         if (!di || di.ch < 1 || di.ch > 10) continue;
+        const chStat = cfg.s1DropStats && cfg.s1DropStats[`ch${di.ch}`];
+        const useMeasured = !!(chStat && (chStat.runs || 0) >= 2 && chStat.ewma && typeof chStat.ewma[p.id] === "number");
+        const expRate = useMeasured ? chStat.ewma[p.id] : di.expDrop;
         const liqRel = Math.min(1, (p.turnover || 0) / 15000);
-        const yieldCop = p.price * 0.90 * di.expDrop * liqRel;
-        if (!chapStats[di.ch]) chapStats[di.ch] = { chapter: di.ch, estMatCopper: 0, drops: [] };
+        const yieldCop = p.price * 0.90 * expRate * liqRel;
+        if (!chapStats[di.ch]) chapStats[di.ch] = { chapter: di.ch, estMatCopper: 0, drops: [], measuredRuns: useMeasured ? chStat.runs : 0 };
         chapStats[di.ch].estMatCopper += yieldCop;
         chapStats[di.ch].drops.push({ id: p.id, name: p.name, price: Math.round(p.price), turnover: Math.round(p.turnover || 0), yieldCop: Math.round(yieldCop) });
       }
@@ -5437,6 +5512,7 @@ async function pollMarketData(ctx) {
         return {
           chapter: cs.chapter,
           estNetCopper,
+          measuredRuns: cs.measuredRuns || 0,
           topId: top.id || "",
           topMat: top.name,
           topPrice: top.price,
