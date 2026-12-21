@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.71.3";
+const VER = "2.72.0";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -3570,10 +3570,22 @@ async function stepFSM(ctx) {
               return;
             }
           }
-          // 判定 2：全天候动态系统收益判定 — 默认用「普通模式」（0 整备包、少耗 1 电路省 510 铜、100% 稳过不翻车！）；仅碾压 ≥12 级且已有库存整备包才开困难！
+          // 判定 2（v2.72.0 纯动态相对判定 · 取消 1500铜/800铜 写死硬门槛！）：
+          //  ① 市场真火热：该章头号材料 24h 成交 ≥ 20,000 铜（全服抢手，秒卖不砸手）；
+          //  ② 相对赚得多：该章实时估算材料收益 ≥ 当前冲级章的 2.5 倍，且 ≥ 本局电路成本(2×电路价) × 1.15（光掉材料就能覆盖电路费倒赚！）；
+          //  若全服没有火热高收益图，自动 0 触发，100% 专注正常升级！
+          if (!cfg.s1V2720DynResetDone) { cfg.s1V2720DynResetDone = true; cfg.s1LastDynFarmAt = 0; saveConfig(); }
           const fRadar = (runtime.marketData && Array.isArray(runtime.marketData.farmRadar)) ? runtime.marketData.farmRadar : [];
-          const hotChap = fRadar.find(fr => fr.chapter <= curChapIdx && fr.estNetCopper >= 1500 && fr.topPrice >= 800);
-          if (hotChap && now - (cfg.s1LastDynFarmAt || 0) >= 2 * 3600 * 1000) {
+          const curChapObj = fRadar.find(fr => fr.chapter === (curChapIdx + 1));
+          const curChapYield = curChapObj ? curChapObj.estNetCopper : 0;
+          const enPoolP = Number((runtime.marketData && runtime.marketData.poolsById && runtime.marketData.poolsById["circuit-energy"] && runtime.marketData.poolsById["circuit-energy"].price) || 500);
+          const runEnergyCost = Math.max(200, enPoolP * 2);
+          const hotChap = fRadar.find(fr =>
+            fr.chapter <= curChapIdx &&
+            fr.topTurnover >= 20000 &&
+            fr.estNetCopper >= Math.max(runEnergyCost * 1.15, curChapYield * 2.5)
+          );
+          if (hotChap && now - (cfg.s1LastDynFarmAt || 0) >= 45 * 60 * 1000) {
             cfg.s1LastDynFarmAt = now;
             saveConfig();
             const kitInv = (runtime.marketData && Array.isArray(runtime.marketData.inventory))
@@ -3581,6 +3593,7 @@ async function stepFSM(ctx) {
               : 0;
             const useHard = (curAvgLv >= hotChap.chapter * 10 + 12) && kitInv >= 2;
             const farmDiff = useHard ? "hard" : "normal";
+            const multStr = curChapYield > 0 ? `${(hotChap.estNetCopper / curChapYield).toFixed(1)}×本主线章` : `超电路成本${Math.round((hotChap.estNetCopper / runEnergyCost) * 100)}%`;
             runtime.activeFarmTask = {
               kind: "hotmat",
               targetChapIdx: hotChap.chapter - 1,
@@ -3589,9 +3602,9 @@ async function stepFSM(ctx) {
               runsLeft: 2,
               returnChapIdx: curChapIdx,
               prevDiff: cfg.difficulty,
-              reason: `第${hotChap.chapter}章爆款「${hotChap.topMat} ${hotChap.topPrice}铜」[${farmDiff}] 估算 +${hotChap.estNetCopper}铜/局`,
+              reason: `第${hotChap.chapter}章火热「${hotChap.topMat} ${hotChap.topPrice}铜 · 成交${Math.round(hotChap.topTurnover / 1000)}K」(${multStr}) [${farmDiff}]`,
             };
-            log(`💎 [系统判定高收益打宝] ${runtime.activeFarmTask.reason}！自动切去稳刷 2 局（${useHard ? "碾压困难" : "0整备包普通稳刷"}），打完立刻回主线冲级！`);
+            log(`🔥 [动态判定高收益打宝] ${runtime.activeFarmTask.reason}！自动切去稳刷 2 局收割，打完立刻回主线升级！`);
             return;
           }
         }
