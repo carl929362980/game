@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.64.2";
+const VER = "2.65.0";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -1945,6 +1945,27 @@ async function autoBuyAndUseFatigueCard(ctx) {
         await closeDepartModal();
         return false;
       }
+      // v2.65.0 半价市场买体力重置卡：若市场「体力重置卡」池价含滑点仍显著低于系统 0.20 金（如现价 16.2K 铜 ≈ 0.10 金，比系统 0.20 金省一半！），且铜钱够用，直接市场抄底省 0.10 金！
+      const fatPool = runtime.marketData && runtime.marketData.poolsById && runtime.marketData.poolsById["fatigue-reset"];
+      const gpChk = Number((runtime.marketData && runtime.marketData.goldPool && runtime.marketData.goldPool.price) || 0);
+      const copChk = Number((runtime.marketData && runtime.marketData.copper) || 0);
+      if (fatPool && fatPool.hasLiquidity && fatPool.price > 0 && gpChk > 0 && fatPool.price * 1.12 < gpChk * 0.19 && copChk >= fatPool.price * 1.15 + 400) {
+        log(`💎 [半价买体力卡] 市场体力卡仅 ${Math.round(fatPool.price)} 铜（≈${(fatPool.price / gpChk).toFixed(2)} 金），远低于系统 0.20 金！直接用铜钱从市场省一半买入 ×1！`);
+        await closeDepartModal();
+        const okMktCard = await executeResourceTradeDOM(ctx, "fatigue-reset", "体力重置卡", "buy", 1, { fromFsm: true });
+        if (okMktCard) {
+          boughtNow = true;
+          runtime.lastMarketPollAt = 0;
+          await page.waitForTimeout(800);
+          const reopened = await page.evaluate(() => {
+            const b = document.querySelector("#mobile-depart");
+            if (b && !b.disabled) { b.click(); return true; }
+            return false;
+          });
+          if (reopened) await page.waitForTimeout(1000);
+        }
+      }
+      if (!boughtNow) {
       // v2.23.0 左脚踩右脚飞轮：金币不留底压舱（≥0.20金立刻买体力卡冲级！）；若金币 < 0.20 但经商铜钱够补齐差额（留 ≥1,500 铜继续滚雪球），立刻自动买金→买体力卡无缝续冲！
       if (curGoldBal < 0.20) {
         const curCopNow = Number((runtime.marketData && runtime.marketData.copper) || 0);
@@ -1980,6 +2001,7 @@ async function autoBuyAndUseFatigueCard(ctx) {
       await page.waitForTimeout(1200);
       boughtNow = true;
       log("🎫 [左脚踩右脚] 已自动花费 0.20 金币购入 1 张「体力重置卡」！准备立即使用恢复 600 体力冲级…");
+      }
     }
 
     // 点「使用」恢复至 600/600 体力
@@ -5444,8 +5466,63 @@ async function pollMarketData(ctx) {
             }
           }
 
-          // 否则（或总蓝瓶 < 5 紧急缺蓝）直接从市场补购（封顶 210 铜，低于系统商店 216 铜）
-          if (!didArb && enPotP && enPotP.hasLiquidity && enPotP.price > 0 && enPotP.price <= 210) {
+          // v2.65.0 止血第一刀：优先检查「第1章廉价自造蓝瓶」（2×芦露草 + 2×雾苔粉 + 20铜 ≈ 80~100铜/瓶，比市场 200 铜便宜一半！绝不当 200 铜接盘侠！）
+          if (!didArb && !runtime.pendingSelfPotionCraft) {
+            const reedQty = (invList.find(x => x.id === "mat-ch1-reed-herb") || {}).qty || 0;
+            const mossQty = (invList.find(x => x.id === "alk-common-1") || {}).qty || 0;
+            const reedP = byId["mat-ch1-reed-herb"];
+            const mossP = byId["alk-common-1"];
+            const reedUnit = (reedP && reedP.price > 0) ? reedP.price : 30;
+            const mossUnit = (mossP && mossP.price > 0) ? mossP.price : 12;
+            const ch1CraftUnit = 20 + reedUnit * 2 + mossUnit * 2;
+            const mktEnPrice = (enPotP && enPotP.price > 0) ? enPotP.price : 200;
+            if (ch1CraftUnit < mktEnPrice * 0.80) {
+              const canCh1Now = Math.min(needEn, Math.floor(reedQty / 2), Math.floor(mossQty / 2));
+              if (canCh1Now >= 2) {
+                runtime.pendingSelfPotionCraft = {
+                  outName: "蓝瓶·基础",
+                  qty: canCh1Now,
+                  recipeValue: "",
+                  recipeLabel: "第1章自造配方",
+                  useBound: false,
+                  note: `第1章自造仅 ~${Math.round(ch1CraftUnit)} 铜/瓶（比市场 ${Math.round(mktEnPrice)} 铜省 ${Math.round(mktEnPrice - ch1CraftUnit)} 铜！）`,
+                  at: now,
+                };
+                log(`🧪 [P0止血→自造蓝瓶] 库存芦露草/雾苔粉充足，预约回城自造 蓝瓶·基础 ×${canCh1Now}（成本 ~${Math.round(ch1CraftUnit)} 铜 vs 市场 ${Math.round(mktEnPrice)} 铜）！`);
+              } else if (mossQty >= 4 && reedP && reedP.hasLiquidity && reedUnit <= 45) {
+                const wantMake = Math.min(needEn, Math.floor(mossQty / 2));
+                const needReed = Math.max(0, wantMake * 2 - reedQty);
+                const buyReed = Math.min(needReed, Math.floor((curCop - 300) / (reedUnit * 1.15)));
+                if (buyReed >= 2) {
+                  const estR = Math.round(reedUnit * buyReed * 1.15);
+                  runtime._lastArbAt = now;
+                  runtime._lastEnPotBuyAt = now;
+                  log(`🛒 [P0止血买料自造] 包里雾苔粉 ×${mossQty} 充足！买 芦露草 ×${buyReed}（${Math.round(reedUnit)} 铜）回城自造蓝瓶（成本 ~${Math.round(ch1CraftUnit)} 铜，比直买 ${Math.round(mktEnPrice)} 铜省一半）！`);
+                  const okR = await executeResourceTradeDOM(ctx, "mat-ch1-reed-herb", "芦露草", "buy", buyReed);
+                  if (okR) {
+                    runtime.marketData.tradeCount++;
+                    ledger.buyCopper += estR;
+                    const makeCnt = Math.min(wantMake, Math.floor((reedQty + buyReed) / 2));
+                    runtime.pendingSelfPotionCraft = {
+                      outName: "蓝瓶·基础",
+                      qty: makeCnt,
+                      recipeValue: "",
+                      recipeLabel: "第1章自造配方",
+                      useBound: false,
+                      note: `低价自造蓝瓶`,
+                      at: now,
+                    };
+                    log(`✅ [芦露草到账] 已预约回城自造 蓝瓶·基础 ×${makeCnt}！`);
+                  }
+                  didArb = true;
+                }
+              }
+            }
+          }
+
+          // 否则仅在「蓝瓶紧急不足 (<5 瓶) 或市场价 ≤ 135 铜」时才直接买成品，绝不花 200 铜当高价接盘侠！
+          const enBuyCap = totalEnPot < 5 ? 210 : 135;
+          if (!didArb && !runtime.pendingSelfPotionCraft && enPotP && enPotP.hasLiquidity && enPotP.price > 0 && enPotP.price <= enBuyCap) {
             const maxAfford = Math.floor((curCop - 250) / (enPotP.price * 1.15));
             const buyEn = Math.min(needEn, maxAfford);
             if (buyEn >= 1) {
@@ -5808,14 +5885,14 @@ async function pollMarketData(ctx) {
               if (
                 bottleneck &&
                 invCanMake < targetBuyBatch &&
-                realEnergy >= enFloorTrigger &&
+                realEnergy >= 4 &&
                 now - (runtime._arbCooldowns["craftbuy:" + rec.outId] || 0) > 60000
               ) {
                 const mp = byId[bottleneck.id];
                 if (mp && (mp.hasLiquidity || mp.bestAsk > 0)) {
                   const buyP = (mp.bestAsk > 0 && mp.price > 0) ? Math.min(mp.price, mp.bestAsk) : (mp.price || mp.bestAsk);
                   const gapBottles = targetBuyBatch - bottleneck.canByThis;
-                  const maxBuyCop = Math.min(1000, Math.max(0, curCop - craftBuyReserve - Math.min(targetBuyBatch, feeCap) * (rec.fee || 15)));
+                  const maxBuyCop = Math.min(2200, Math.round(availCop * 0.55), Math.max(0, curCop - craftBuyReserve - Math.min(targetBuyBatch, feeCap) * (rec.fee || 15)));
                   const affordBottles = buyP > 0 ? Math.floor(maxBuyCop / (buyP * bottleneck.perBottle * 1.18)) : 0;
                   const buyBottles = Math.min(gapBottles, affordBottles);
                   if (buyBottles >= 2) {
@@ -5887,29 +5964,76 @@ async function pollMarketData(ctx) {
           }
         }
 
-        // v2.12.0 智能仓位管理：+15% 止盈 / 曾涨 ≥12% 回撤 4% 移动止盈锁利 / 超 2 小时平本释放资金防套牢！
+        // 策略 0-SWING（v2.65.0 扣双边 10% 税后的真盈利主力大池深跌抄底引擎）：
+        // 注意 AMM 买卖各扣 10% 税（真实保本线 = 1.10 / 0.90 = 1.222×，含滑点 ~1.25×）！
+        // 因此绝不做 -13% 小波动（买了必亏税），只在 24h 成交 ≥25,000 铜的高流动大池出现 ≥-26% 深度插针时重仓接针，反弹 ≥+38% 真净赚止盈！
+        if (!didArb && !isPreLaunch && !isFinal5h && availCop >= 400 && now - (runtime._lastSwingBuyAt || 0) > 45000) {
+          const SWING_SKIP = new Set(["gold", "circuit-energy", "fatigue-reset"]);
+          const swingCands = [];
+          for (const p of pools) {
+            if (!p || !p.hasLiquidity || SWING_SKIP.has(p.id)) continue;
+            if (p.price < 12 || (p.turnover || 0) < 25000 || (p.liquidity || 0) < 6000) continue;
+            if (runtime._arbPositions[p.id]) continue; // 已有持仓不重复加仓
+            if (now - (runtime._arbCooldowns["swing:" + p.id] || 0) < 180000) continue;
+            const hist = runtime._priceHistory && runtime._priceHistory[p.id];
+            if (!Array.isArray(hist) || hist.length < 4) continue;
+            const ma10 = hist.reduce((s, x) => s + Number(x.p || x.price || 0), 0) / hist.length;
+            if (ma10 > 0 && p.price <= ma10 * 0.74 && p.price <= Math.min(1800, availCop * 0.45)) {
+              const dropPct = Math.round((1 - p.price / ma10) * 100);
+              swingCands.push({ p, ma10, dropPct, score: dropPct * 2 + Math.log10(Math.max(1000, p.turnover)) * 8 });
+            }
+          }
+          swingCands.sort((a, b) => b.score - a.score);
+          const sc = swingCands[0];
+          if (sc) {
+            const swingBudget = Math.min(1800, Math.round(availCop * 0.40));
+            const qty = Math.max(1, Math.min(20, Math.floor(swingBudget / (sc.p.price * 1.12))));
+            if (qty >= 1 && qty * sc.p.price >= 120) {
+              runtime._lastArbAt = now;
+              runtime._lastSwingBuyAt = now;
+              log(`🌊 [主力大池深跌抄底] ${sc.p.name}（24h成交 ${Math.round(sc.p.turnover)} 铜）深跌 -${sc.dropPct}%（现价 ${Math.round(sc.p.price)} < 均价 ${Math.round(sc.ma10)}），低吸 ×${qty}，目标 ≥${Math.round(sc.p.price * 1.38)} 铜扣双税真盈利止盈！`);
+              const ok = await executeResourceTradeDOM(ctx, sc.p.id, sc.p.name, "buy", qty);
+              if (ok) {
+                runtime.marketData.tradeCount++;
+                ledger.buyCopper += Math.round(sc.p.price * qty * 1.10);
+                runtime._arbPositions[sc.p.id] = { buyPrice: Math.round(sc.p.price), qty, at: now };
+                log(`✅ [主力深跌建仓] ${sc.p.name} ×${qty} 成交！目标 ≥${Math.round(sc.p.price * 1.38)} 铜（扣双边 10% 税后真净赚 ≥+10%）！`);
+              } else {
+                runtime._arbCooldowns["swing:" + sc.p.id] = now;
+              }
+              didArb = true;
+            }
+          }
+        }
+
+        // v2.65.0 修复双边 10% 手续费致命亏钱 Bug（真实保本线 = 1.10 / 0.90 = 1.222×！）：
+        //  - 硬止盈：≥ 1.38×（扣双边 10% 税后真实净赚 +12.9%！）
+        //  - 移动止盈：曾涨 ≥ 1.35× 且回撤 4% 时，保底 ≥ 1.28× 锁利（真实净赚 ≥ +4.7%！）
+        //  - 超时释放资金：仅当真正达到保本线 ≥ 1.24×（原 0.96× 是主动割肉 -21%！）才平本离场！
         for (const [aid, pos] of Object.entries(runtime._arbPositions)) {
           const p = byId[aid];
           const held = invList.find(x => x.id === aid);
           if (!held || held.qty <= 0) { delete runtime._arbPositions[aid]; continue; }
           if (p && p.price > (pos.peakPrice || pos.buyPrice)) pos.peakPrice = p.price;
-          const hitTP = p && p.price >= pos.buyPrice * 1.15;
-          const hitTrail = p && (pos.peakPrice || 0) >= pos.buyPrice * 1.12 && p.price <= pos.peakPrice * 0.96 && p.price >= pos.buyPrice * 1.07;
-          const hitTimeout = p && pos.at && (now - pos.at > 7200000) && p.price >= pos.buyPrice * 0.96;
+          const hitTP = p && p.price >= pos.buyPrice * 1.38;
+          const hitTrail = p && (pos.peakPrice || 0) >= pos.buyPrice * 1.35 && p.price <= pos.peakPrice * 0.96 && p.price >= pos.buyPrice * 1.28;
+          const hitTimeout = p && pos.at && (now - pos.at > 14400000) && p.price >= pos.buyPrice * 1.24;
           const canSell = isFinal5h || hitTP || hitTrail || hitTimeout;
           if (p && canSell) {
             runtime._lastArbAt = now;
             const sq = Math.min(held.qty, pos.qty);
-            const reason = isFinal5h ? "开服前清仓" : (hitTP ? "经商止盈" : (hitTrail ? "移动止盈锁利" : "超2h释放资金"));
+            const reason = isFinal5h ? "开服前清仓" : (hitTP ? "真盈利止盈" : (hitTrail ? "移动止盈锁利" : "超4h真保本释放"));
+            const trueCost = Math.round(pos.buyPrice * sq * 1.10);
             log(`🏪 [${reason}] 卖出套利仓位 ${p.name} ×${sq}（买价 ${pos.buyPrice} → 现价 ${Math.round(p.price)}）`);
             const ok = await executeResourceTradeDOM(ctx, aid, p.name, "sell", sq);
             if (ok) {
               runtime.marketData.tradeCount++;
               const gross = Math.round(p.price * sq * 0.90);
+              const realNet = Math.round(gross - trueCost);
               ledger.sellCopper += gross;
-              ledger.arbProfit += Math.round(gross - pos.buyPrice * sq);
+              ledger.arbProfit += realNet;
               delete runtime._arbPositions[aid];
-              log(`✅ [卖出成功] ${p.name} ×${sq} 变现落袋（估算净赚 ${Math.round(gross - pos.buyPrice * sq)} 铜）！`);
+              log(`✅ [卖出成功] ${p.name} ×${sq} 变现落袋（扣双边 10% 税后真实净赚 ${realNet >= 0 ? "+" : ""}${realNet} 铜）！`);
             } else {
               runtime._arbCooldowns[aid] = now;
             }
@@ -5961,9 +6085,9 @@ async function pollMarketData(ctx) {
               const ok = await executeResourceTradeDOM(ctx, cand.id, cand.name, "buy", qty);
               if (ok) {
                 runtime.marketData.tradeCount++;
-                ledger.buyCopper += Math.round(cand.buyPrice * qty);
+                ledger.buyCopper += Math.round(cand.buyPrice * qty * 1.10);
                 runtime._arbPositions[cand.id] = { buyPrice: cand.buyPrice, qty, at: now };
-                log(`✅ [经商低买成功] ${cand.name} ×${qty}，等待高于 ${Math.round(cand.buyPrice * 1.15)} 铜自动止盈！`);
+                log(`✅ [经商低买成功] ${cand.name} ×${qty}，等待高于 ${Math.round(cand.buyPrice * 1.38)} 铜（扣双边10%税真盈利）自动止盈！`);
               } else {
                 runtime._arbCooldowns[cand.id] = now;
                 log(`⚠ [经商低买未确认] ${cand.name} 冷却 1 分钟`, "WARN");
