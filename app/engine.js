@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.71.0";
+const VER = "2.71.1";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -5283,47 +5283,6 @@ async function pollMarketData(ctx) {
         }
         // 优先排「不满 3 人且人均分红最高」的空榜肥肉！
         gems.sort((a, b) => ((a.count < 3 ? 0 : 1) - (b.count < 3 ? 0 : 1)) || (b.estShare - a.estShare));
-        // v2.71.0 动态材料收益系统判定器（全 309 池实时按官方爆率权重 + 24h 真实成交流动性估算每章单局期望材料收益，不写死任何单一材料！）
-        const chapStats = {};
-        const parseMatDropInfo = (id) => {
-          let m;
-          if ((m = id.match(/^mat-ch(\d+)-/))) return { ch: parseInt(m[1], 10), expHard: 2.6, tag: "基础/草药" };
-          if ((m = id.match(/^alk-common-(\d+)$/))) return { ch: parseInt(m[1], 10), expHard: 2.4, tag: "炼金粉" };
-          if ((m = id.match(/^alk-fine-(\d+)$/))) return { ch: parseInt(m[1], 10), expHard: 0.95, tag: "精良辅剂" };
-          if ((m = id.match(/^alk-essence-(\d+)$/))) return { ch: parseInt(m[1], 10), expHard: 0.55, tag: "炼金精粹" };
-          if ((m = id.match(/^forge-ch(\d+)-(?:part|temper)$/))) return { ch: parseInt(m[1], 10), expHard: 0.50, tag: "精英锻材" };
-          if ((m = id.match(/^alk-epic-(\d+)$/))) return { ch: parseInt(m[1], 10), expHard: 0.18, tag: "史诗炼金" };
-          return null;
-        };
-        for (const p of pools) {
-          if (!p || !p.hasLiquidity || p.price <= 0 || (p.turnover || 0) < 3000) continue;
-          const di = parseMatDropInfo(p.id);
-          if (!di || di.ch < 1 || di.ch > 10) continue;
-          const liqRel = Math.min(1, (p.turnover || 0) / 15000);
-          const yieldCop = p.price * 0.90 * di.expHard * liqRel;
-          if (!chapStats[di.ch]) chapStats[di.ch] = { chapter: di.ch, estMatCopper: 0, drops: [] };
-          chapStats[di.ch].estMatCopper += yieldCop;
-          chapStats[di.ch].drops.push({ id: p.id, name: p.name, price: Math.round(p.price), turnover: Math.round(p.turnover || 0), yieldCop: Math.round(yieldCop) });
-        }
-        const roomToCh = (rm) => rm <= 8 ? 1 : (rm <= 40 ? Math.floor((rm - 9) / 4) + 2 : 10);
-        const curBounties = Array.isArray(runtime.marketData.bountyGems) ? runtime.marketData.bountyGems : [];
-        const farmRadar = Object.values(chapStats).map(cs => {
-          cs.drops.sort((a, b) => b.yieldCop - a.yieldCop);
-          const top = cs.drops[0] || { name: "-", price: 0, turnover: 0 };
-          const openB = curBounties.find(g => g.count < 3 && roomToCh(Number(g.room)) === cs.chapter);
-          const estNetCopper = Math.round(cs.estMatCopper);
-          return {
-            chapter: cs.chapter,
-            estNetCopper,
-            topMat: top.name,
-            topPrice: top.price,
-            topTurnover: top.turnover,
-            top3: cs.drops.slice(0, 3).map(d => `${d.name}(${d.price}铜)`).join(" · "),
-            openBounty: openB ? `${openB.mapName}[${openB.mode}] ${openB.count}/3人 +${openB.estShare}铜` : "",
-          };
-        }).sort((a, b) => b.estNetCopper - a.estNetCopper);
-        runtime.marketData.farmRadar = farmRadar.slice(0, 6);
-
         runtime.marketData.bountyGems = gems.slice(0, 8);
         delete runtime.marketData._bountySample;
         // 每日 21:00~21:55 自动桌面强提醒 + 蜂鸣提醒偷空榜（每天只提醒一次，不吵人）
@@ -5340,6 +5299,47 @@ async function pollMarketData(ctx) {
           }
         }
       }
+
+      // ④-Z v2.71.1 动态材料收益系统判定器（每轮行情实时更新！全 309 池按官方爆率权重 × 24h 真实成交流动性估算每章单局期望材料收益，不写死任何单一材料！）
+      const chapStats = {};
+      const parseMatDropInfo = (id) => {
+        let m;
+        if ((m = id.match(/^mat-ch(\d+)-/))) return { ch: parseInt(m[1], 10), expHard: 2.6, tag: "基础/草药" };
+        if ((m = id.match(/^alk-common-(\d+)$/))) return { ch: parseInt(m[1], 10), expHard: 2.4, tag: "炼金粉" };
+        if ((m = id.match(/^alk-fine-(\d+)$/))) return { ch: parseInt(m[1], 10), expHard: 0.95, tag: "精良辅剂" };
+        if ((m = id.match(/^alk-essence-(\d+)$/))) return { ch: parseInt(m[1], 10), expHard: 0.55, tag: "炼金精粹" };
+        if ((m = id.match(/^forge-ch(\d+)-(?:part|temper)$/))) return { ch: parseInt(m[1], 10), expHard: 0.50, tag: "精英锻材" };
+        if ((m = id.match(/^alk-epic-(\d+)$/))) return { ch: parseInt(m[1], 10), expHard: 0.18, tag: "史诗炼金" };
+        return null;
+      };
+      for (const p of pools) {
+        if (!p || !p.hasLiquidity || p.price <= 0 || (p.turnover || 0) < 3000) continue;
+        const di = parseMatDropInfo(p.id);
+        if (!di || di.ch < 1 || di.ch > 10) continue;
+        const liqRel = Math.min(1, (p.turnover || 0) / 15000);
+        const yieldCop = p.price * 0.90 * di.expHard * liqRel;
+        if (!chapStats[di.ch]) chapStats[di.ch] = { chapter: di.ch, estMatCopper: 0, drops: [] };
+        chapStats[di.ch].estMatCopper += yieldCop;
+        chapStats[di.ch].drops.push({ id: p.id, name: p.name, price: Math.round(p.price), turnover: Math.round(p.turnover || 0), yieldCop: Math.round(yieldCop) });
+      }
+      const roomToCh = (rm) => rm <= 8 ? 1 : (rm <= 40 ? Math.floor((rm - 9) / 4) + 2 : 10);
+      const curBounties = Array.isArray(runtime.marketData.bountyGems) ? runtime.marketData.bountyGems : [];
+      const farmRadar = Object.values(chapStats).map(cs => {
+        cs.drops.sort((a, b) => b.yieldCop - a.yieldCop);
+        const top = cs.drops[0] || { name: "-", price: 0, turnover: 0 };
+        const openB = curBounties.find(g => g.count < 3 && roomToCh(Number(g.room)) === cs.chapter);
+        const estNetCopper = Math.round(cs.estMatCopper);
+        return {
+          chapter: cs.chapter,
+          estNetCopper,
+          topMat: top.name,
+          topPrice: top.price,
+          topTurnover: top.turnover,
+          top3: cs.drops.slice(0, 3).map(d => `${d.name}(${d.price}铜)`).join(" · "),
+          openBounty: openB ? `${openB.mapName}[${openB.mode}] ${openB.count}/3人 +${openB.estShare}铜` : "",
+        };
+      }).sort((a, b) => b.estNetCopper - a.estNetCopper);
+      runtime.marketData.farmRadar = farmRadar.slice(0, 6);
 
       // ⑤ 我仓库里已持有且 24h 暴涨 ≥ 20% 的高价材料（S1 正式服门槛降为 ≥40 铜）
       const minHoldVal = (now < S1_LAUNCH_MS) ? 150 : 40;
