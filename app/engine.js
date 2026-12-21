@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.75.0";
+const VER = "2.75.1";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -3543,34 +3543,50 @@ async function stepFSM(ctx) {
         const curAvgLv = runtime.lastKnownAvgLv || 0;
         const curChapIdx = detectChapterIdx(s.mapTitle);
 
-        // v2.73.0 纯行情驱动连续打宝执行器：
-        //  - 市场火热就一直连刷连卖（不再写死「只打 2 局」和「冷却 45 分钟」！）；
-        //  - 每一局出征前动态复核实时行情：一旦市场转凉（不再跑赢电路成本或不再大幅领先主线章）、或用户关掉开关，立刻自动切回主线章继续升级！
+        // v2.75.1 0-PASS 单局真实全成本动态计算（含 10% 买入费的电路能量 + 按更便宜渠道折算的体力卡消耗）
+        const calcRunFullCost = (diff) => {
+          const pb = (runtime.marketData && runtime.marketData.poolsById) || {};
+          const enP = Number((pb["circuit-energy"] && pb["circuit-energy"].price) || 500);
+          const enBuy = enP * (diff === "hard" ? 3 : 2) * 1.10;
+          const goldP = Number((pb["gold"] && pb["gold"].price) || 170000);
+          const fatP = Number((pb["fatigue-reset"] && pb["fatigue-reset"].hasLiquidity && pb["fatigue-reset"].price) || 0);
+          const cardCost = (fatP > 0) ? Math.min(fatP * 1.10, goldP * 0.20) : (goldP * 0.20);
+          const fatCost = cardCost * ((diff === "hard" ? 25 : 20) / 600);
+          return Math.max(300, Math.round(enBuy + fatCost));
+        };
+
+        // v2.75.1 纯行情驱动连续打宝执行器：
+        //  - 市场火热就一直连刷连卖；2 局手黑亏本只短冷却 30 分钟（绝不锁死 4 小时），若期间价格再暴涨 +35% 立刻提前解禁！
         if (runtime.activeFarmTask) {
           const ft = runtime.activeFarmTask;
-          // v2.75.0 2 局实测盈亏秒止损：低章爆款试打满 2 局若实掉估值 < 2 局电路成本 × 90% 且未出目标爆款料，立刻止损回主线冲级（冷却 4 小时），绝不死磕亏本！
           if (ft.kind === "hotmat") {
             const curTopQty = (runtime.marketData && Array.isArray(runtime.marketData.inventory))
               ? (runtime.marketData.inventory.find(x => x.id === ft.topMatId)?.qty || 0)
               : 0;
-            const enPNow = Number((runtime.marketData && runtime.marketData.poolsById && runtime.marketData.poolsById["circuit-energy"] && runtime.marketData.poolsById["circuit-energy"].price) || 500);
-            const runCostNow = Math.max(200, enPNow * (ft.targetDiff === "hard" ? 3 : 2));
-            const spentEnergy = (ft.farmedCount || 0) * runCostNow;
-            const realLoot = Number(ft.realLootCopper || 0);
+            const runFullCostNow = calcRunFullCost(ft.targetDiff || "normal");
+            const spentFull = (ft.farmedCount || 0) * runFullCostNow;
+            const realLootWithCopper = Number(ft.realLootCopper || 0) + (ft.farmedCount || 0) * 200;
             const gotTop = ((ft.topDropped || 0) > 0) || (curTopQty > (ft.startTopQty || 0));
-            if ((ft.farmedCount || 0) >= 2 && !gotTop && realLoot < spentEnergy * 0.90) {
-              ft.runsLeft = 0;
-              runtime._nerfedFarmChapUntil = runtime._nerfedFarmChapUntil || {};
-              runtime._nerfedFarmChapUntil[ft.targetChapIdx] = now + 4 * 3600 * 1000;
-              log(`🛑 [2局实测亏本秒止损] 第 ${ft.targetChapIdx + 1} 章试打 ${ft.farmedCount} 局实掉估值 ${realLoot} 铜 < 电路成本 ${spentEnergy} 铜×90% 且未出「${ft.topMatName || "目标爆款料"}」，立刻止损回主线冲级（该章冷却 4 小时）！`, "WARN");
-            }
             const fRadarNow = (runtime.marketData && Array.isArray(runtime.marketData.farmRadar)) ? runtime.marketData.farmRadar : [];
             const targetFr = fRadarNow.find(fr => fr.chapter === (ft.targetChapIdx + 1));
             const mainFr = fRadarNow.find(fr => fr.chapter === (ft.returnChapIdx + 1));
-            const stillHot = !!(cfg.autoDynFarm !== false && targetFr && targetFr.topTurnover >= 15000 && targetFr.estNetCopper >= Math.max(runCostNow * 1.05, (mainFr ? mainFr.estNetCopper : 0) * 2.0));
+            if (gotTop && runtime._farmStopInfo && runtime._farmStopInfo[ft.targetChapIdx]) {
+              delete runtime._farmStopInfo[ft.targetChapIdx];
+            }
+            if ((ft.farmedCount || 0) >= 2 && !gotTop && realLootWithCopper < spentFull * 0.85) {
+              ft.runsLeft = 0;
+              runtime._farmStopInfo = runtime._farmStopInfo || {};
+              const prevStop = runtime._farmStopInfo[ft.targetChapIdx];
+              const streak = (prevStop && (now - (prevStop.at || 0) < 4 * 3600 * 1000)) ? ((prevStop.streak || 1) + 1) : 1;
+              const cdMin = Math.min(90, streak * 30); // 首轮手黑仅冷 30 分钟，连亏才阶梯到 60/90 分钟（封顶 90 分钟）
+              const stopPrice = (targetFr && targetFr.topPrice) || ft.startTopPrice || 0;
+              runtime._farmStopInfo[ft.targetChapIdx] = { until: now + cdMin * 60 * 1000, streak, stopPrice, at: now };
+              log(`🛑 [2局实测亏本短止损] 第 ${ft.targetChapIdx + 1} 章试打 ${ft.farmedCount} 局实掉含铜 ~${realLootWithCopper} 铜 < 全成本 ${spentFull} 铜×85% 且未出「${ft.topMatName || "目标料"}」，先回主线冲级（短冷 ${cdMin} 分钟，若暴涨 +35% 自动提前解禁）！`, "WARN");
+            }
+            const stillHot = !!(cfg.autoDynFarm !== false && targetFr && targetFr.topTurnover >= 15000 && (targetFr.estNetCopper + 200) >= Math.max(runFullCostNow * 1.00, ((mainFr ? mainFr.estNetCopper : 0) + 200) * 1.8));
             if (!stillHot) {
               ft.runsLeft = 0;
-              log(`📉 [行情转凉→回主线升级] 第 ${ft.targetChapIdx + 1} 章爆款热度已回落（现估算 ${targetFr ? targetFr.estNetCopper : 0} 铜/局），自动收手切回主线章继续冲级！`);
+              log(`📉 [行情转凉→回主线升级] 第 ${ft.targetChapIdx + 1} 章爆款热度已回落（估算 ${targetFr ? targetFr.estNetCopper : 0} 铜/局 vs 全成本 ${runFullCostNow} 铜），自动收手切回主线章继续冲级！`);
             }
           } else if (cfg.autoDynFarm === false) {
             ft.runsLeft = 0;
@@ -3659,21 +3675,25 @@ async function stepFSM(ctx) {
               return;
             }
           }
-          // 判定 2（v2.73.0 纯行情驱动连续收割 · 取消 2 局上限与 45 分钟死冷却！）：
+          // 判定 2（v2.75.1 真实全成本 + 弹性短冷 + 暴涨提前解禁）：
           //  ① 市场真火热：该章头号材料 24h 成交 ≥ 20,000 铜（全服抢手，打出秒卖）；
-          //  ② 相对赚得多：该章实时估算材料收益 ≥ 当前冲级章的 2.5 倍，且 ≥ 本局电路成本(2×电路价) × 1.15；
-          //  只要市场保持火热就一直连刷一直卖！一旦市场冷却回落，自动切回原主线章继续升级！
+          //  ② 扣除「电路含税 + 体力卡折旧」全成本后仍净赚 ≥ 10%，且领先当前冲级章 ≥ 2.2 倍；
+          //  ③ 手黑止损后仅冷 30 分钟，且若冷却期内价格再涨 ≥ +35% 立刻提前解禁抓二波！
           const fRadar = (runtime.marketData && Array.isArray(runtime.marketData.farmRadar)) ? runtime.marketData.farmRadar : [];
           const curChapObj = fRadar.find(fr => fr.chapter === (curChapIdx + 1));
           const curChapYield = curChapObj ? curChapObj.estNetCopper : 0;
-          const enPoolP = Number((runtime.marketData && runtime.marketData.poolsById && runtime.marketData.poolsById["circuit-energy"] && runtime.marketData.poolsById["circuit-energy"].price) || 500);
-          const runEnergyCost = Math.max(200, enPoolP * 2);
-          const hotChap = fRadar.find(fr =>
-            fr.chapter <= curChapIdx &&
-            fr.topTurnover >= 20000 &&
-            now >= ((runtime._nerfedFarmChapUntil && runtime._nerfedFarmChapUntil[fr.chapter - 1]) || 0) &&
-            fr.estNetCopper >= Math.max(runEnergyCost * 1.15, curChapYield * 2.5)
-          );
+          const runFullCost = calcRunFullCost("normal");
+          const hotChap = fRadar.find(fr => {
+            if (fr.chapter > curChapIdx || fr.topTurnover < 20000) return false;
+            const stopInfo = runtime._farmStopInfo && runtime._farmStopInfo[fr.chapter - 1];
+            if (stopInfo && now < stopInfo.until) {
+              const breakout = stopInfo.stopPrice > 0 && fr.topPrice >= stopInfo.stopPrice * 1.35;
+              if (!breakout) return false;
+              log(`🚀 [暴涨提前解禁] 第 ${fr.chapter} 章「${fr.topMat}」已从 ${stopInfo.stopPrice} 铜暴涨至 ${fr.topPrice} 铜（≥+35%），提前解除冷却立刻出击！`);
+              delete runtime._farmStopInfo[fr.chapter - 1];
+            }
+            return (fr.estNetCopper + 200) >= Math.max(runFullCost * 1.10, (curChapYield + 200) * 2.2);
+          });
           if (hotChap && now - (runtime._lastHotMatSwitchFailAt || 0) >= 60000) {
             const kitInv = (runtime.marketData && Array.isArray(runtime.marketData.inventory))
               ? (runtime.marketData.inventory.find(x => x.id === `expedition-kit-ch${hotChap.chapter}`)?.qty || 0)
@@ -3683,22 +3703,23 @@ async function stepFSM(ctx) {
               : 0;
             const useHard = (curAvgLv >= hotChap.chapter * 10 + 12) && kitInv >= 2;
             const farmDiff = useHard ? "hard" : "normal";
-            const multStr = curChapYield > 0 ? `${(hotChap.estNetCopper / curChapYield).toFixed(1)}×本主线章` : `超电路成本${Math.round((hotChap.estNetCopper / runEnergyCost) * 100)}%`;
+            const multStr = curChapYield > 0 ? `${((hotChap.estNetCopper + 200) / (curChapYield + 200)).toFixed(1)}×本主线章` : `超全成本${Math.round(((hotChap.estNetCopper + 200) / runFullCost) * 100)}%`;
             runtime.activeFarmTask = {
               kind: "hotmat",
               targetChapIdx: hotChap.chapter - 1,
               targetDungeonId: "",
               targetDiff: farmDiff,
-              runsLeft: 999, // 纯行情驱动：热就一直连刷连卖，行情一凉或2局实测亏本立刻秒止损回主线！
+              runsLeft: 999, // 纯行情驱动：热就一直连刷连卖，行情一凉或2局实测亏本短冷30分钟！
               farmedCount: 0,
               realLootCopper: 0,
               topDropped: 0,
               topMatId: hotChap.topId || "",
               topMatName: hotChap.topMat || "",
               startTopQty,
+              startTopPrice: hotChap.topPrice || 0,
               returnChapIdx: curChapIdx,
               prevDiff: cfg.difficulty,
-              reason: `第${hotChap.chapter}章火热「${hotChap.topMat} ${hotChap.topPrice}铜 · 成交${Math.round(hotChap.topTurnover / 1000)}K」(${multStr}) [${farmDiff}]`,
+              reason: `第${hotChap.chapter}章火热「${hotChap.topMat} ${hotChap.topPrice}铜 · 成交${Math.round(hotChap.topTurnover / 1000)}K」(${multStr} · 全成本${runFullCost}铜) [${farmDiff}]`,
             };
             log(`🔥 [纯行情驱动连续打宝] ${runtime.activeFarmTask.reason}！切过去持续连刷变现，行情转凉再自动回主线升级！`);
             return;
