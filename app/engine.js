@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.73.0";
+const VER = "2.73.1";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -3432,61 +3432,93 @@ async function stepFSM(ctx) {
       const switchChapterViaAtlas = async (targetIdx) => {
         const targetId = CHAPTER_ORDER[targetIdx];
         if (!targetId) return { switched: false, reason: "bad_idx" };
-        const res = await page.evaluate(async (tid) => {
-          const curTitle = (document.querySelector("#map-title")?.textContent || "").trim();
-          // 优先点顶部标签栏的「副本」(.ws-tabs button[data-ws-go="map"]) 打开山河舆图(section.world-atlas-dialog)，其次再试 #chapter-world-back！
-          const openers = [
-            document.querySelector('.ws-tabs button[data-ws-go="map"]'),
-            document.querySelector("#chapter-world-back"),
-          ].filter(b => b && !b.disabled);
-          if (openers.length === 0) return { switched: false, reason: "no_back_btn", curTitle };
-
-          let atlas = null;
-          for (const op of openers) {
-            op.click();
-            for (let w = 0; w < 5; w++) {
-              await new Promise(r => setTimeout(r, 320));
-              atlas = document.querySelector("section.world-atlas-dialog, #world-atlas-modal:not([hidden])");
-              if (atlas) break;
-            }
-            if (atlas) break;
+        // v2.73.1 改用 Playwright 真实点击 + 等待服务器刷新目标区域 aria-pressed="true"（彻底修复旧版 500ms 盲点导致点到旧章按钮的 Bug！）
+        const curTitle = await page.evaluate(() => (document.querySelector("#map-title")?.textContent || "").trim());
+        // 1) 打开山河舆图
+        let atlasOpenNow = await page.evaluate(() => !!document.querySelector("section.world-atlas-dialog, #world-atlas-modal:not([hidden])"));
+        if (!atlasOpenNow) {
+          for (const sel of ['.ws-tabs button[data-ws-go="map"]', '#chapter-world-back']) {
+            try {
+              const loc = page.locator(sel).first();
+              if (await loc.count() > 0 && await loc.isEnabled()) {
+                await loc.click({ timeout: 2500 });
+                break;
+              }
+            } catch (e) { }
           }
-          if (!atlas) return { switched: false, reason: "no_atlas", curTitle };
-          const reg = atlas.querySelector(`#atlas-region-list button[data-region="${tid}"], #atlas-pins button[data-region="${tid}"], [data-region="${tid}"]`);
-          if (!reg || reg.disabled) {
-            const enterCur = atlas.querySelector("#atlas-chapter");
-            if (enterCur && !enterCur.disabled) enterCur.click();
+          for (let w = 0; w < 8; w++) {
+            await page.waitForTimeout(300);
+            atlasOpenNow = await page.evaluate(() => !!document.querySelector("section.world-atlas-dialog, #world-atlas-modal:not([hidden])"));
+            if (atlasOpenNow) break;
+          }
+        }
+        if (!atlasOpenNow) return { switched: false, reason: "no_atlas", curTitle };
+
+        // 2) 用 Playwright 真实点击底部区域栏对应章节按钮，并轮询等待服务端把该按钮设为 aria-pressed="true"！
+        const regSel = `section.world-atlas-dialog button[data-region="${targetId}"], #world-atlas-modal button[data-region="${targetId}"]`;
+        try {
+          const regLoc = page.locator(regSel).first();
+          if (await regLoc.count() === 0 || !(await regLoc.isEnabled())) {
             return { switched: false, reason: "region_locked", curTitle };
           }
-          reg.click();
-          await new Promise(r => setTimeout(r, 500));
-          const enterBtn = atlas.querySelector("#atlas-chapter");
-          const townBtn = atlas.querySelector("#atlas-town");
-          const bt = (enterBtn && enterBtn.textContent || "").trim();
-          const tt = (townBtn && townBtn.textContent || "").trim();
-          // v2.71.2 跨章切图必须优先点「前往XX镇」(#atlas-town，真正传送到目标章节小镇才能出征该章副本！)，已在目标小镇时再点「查看区域地图」(#atlas-chapter)
-          if (townBtn && !townBtn.disabled && /^前往/.test(tt) && !/未解锁|锁定|lock/i.test(tt)) {
-            townBtn.click();
-            await new Promise(r => setTimeout(r, 1500));
-            return { switched: true, traveled: true, region: tid, title: tt, bt, tt };
-          }
-          if (enterBtn && !enterBtn.disabled && !/未解锁|锁定|lock/i.test(bt)) {
-            enterBtn.click();
-            for (let w = 0; w < 5; w++) {
-              await new Promise(r => setTimeout(r, 400));
-              const newTitle = (document.querySelector("#map-title")?.textContent || "").trim();
-              if (newTitle && newTitle !== curTitle) {
-                return { switched: true, region: tid, title: newTitle, bt, tt };
+          await regLoc.click({ timeout: 2500 });
+        } catch (e) {
+          return { switched: false, reason: "region_click_err", curTitle };
+        }
+        let selectedOk = false;
+        for (let w = 0; w < 10; w++) {
+          await page.waitForTimeout(250);
+          selectedOk = await page.evaluate((tid) => {
+            const b = document.querySelector(`section.world-atlas-dialog button[data-region="${tid}"], #world-atlas-modal button[data-region="${tid}"]`);
+            return !!(b && b.getAttribute("aria-pressed") === "true");
+          }, targetId);
+          if (selectedOk) break;
+        }
+        if (!selectedOk) return { switched: false, reason: "region_not_pressed", curTitle };
+        await page.waitForTimeout(350);
+
+        // 3) 优先点「前往XX镇」(#atlas-town) 真正传送到目标章节小镇（只有身在目标章节才能出征打本！），若已在目标小镇则直接点「查看区域地图」(#atlas-chapter)
+        const btnMeta = await page.evaluate(() => {
+          const atlas = document.querySelector("section.world-atlas-dialog, #world-atlas-modal:not([hidden])") || document;
+          const tb = atlas.querySelector("#atlas-town");
+          const eb = atlas.querySelector("#atlas-chapter");
+          return {
+            hasTown: !!(tb && !tb.disabled && tb.getBoundingClientRect().width > 0),
+            tt: (tb && tb.textContent || "").trim(),
+            hasEnter: !!(eb && !eb.disabled && eb.getBoundingClientRect().width > 0),
+            bt: (eb && eb.textContent || "").trim(),
+          };
+        });
+        if (btnMeta.hasTown && /^前往/.test(btnMeta.tt) && !/未解锁|锁定|lock/i.test(btnMeta.tt)) {
+          try {
+            await page.locator("#atlas-town").first().click({ timeout: 2500 });
+            await page.waitForTimeout(1800);
+            // 传送到目标城镇后，关闭可能残留的舆图窗口，下一拍点「出征」直接就是目标章节的副本面板！
+            await page.evaluate(() => {
+              const cb = document.querySelector('#world-atlas-close, section.world-atlas-dialog button[data-ws-go="close"], .ws-tabs button[data-ws-go="close"]');
+              if (cb && !cb.disabled) cb.click();
+            });
+            await page.waitForTimeout(400);
+            return { switched: true, traveled: true, region: targetId, title: btnMeta.tt, bt: btnMeta.bt, tt: btnMeta.tt };
+          } catch (e) { }
+        }
+        if (btnMeta.hasEnter && !/未解锁|锁定|lock/i.test(btnMeta.bt)) {
+          try {
+            await page.locator("#atlas-chapter").first().click({ timeout: 2500 });
+            for (let w = 0; w < 10; w++) {
+              await page.waitForTimeout(300);
+              const newTitle = await page.evaluate(() => (document.querySelector("#map-title")?.textContent || "").trim());
+              if (newTitle && detectChapterIdx(newTitle) === targetIdx) {
+                return { switched: true, region: targetId, title: newTitle, bt: btnMeta.bt, tt: btnMeta.tt };
               }
             }
-          }
-          return { switched: false, reason: "enter_no_change", curTitle, bt, tt, enterDisabled: !!(enterBtn && enterBtn.disabled) };
-        }, targetId);
-        if (!res.switched && !runtime._chapDiagShot) {
+          } catch (e) { }
+        }
+        if (!runtime._chapDiagShot) {
           runtime._chapDiagShot = true;
           await captureDebug(ctx, "chapter_switch_diag");
         }
-        return res;
+        return { switched: false, reason: "enter_no_change", curTitle, bt: btnMeta.bt, tt: btnMeta.tt };
       };
 
       if (cfg.mode === "push" && s.unlockedStages.length > 0) {
@@ -3536,7 +3568,8 @@ async function stepFSM(ctx) {
                 log(`🎯 [动态打宝切图] 已切入「${moved.title || ("第" + (ft.targetChapIdx + 1) + "章")}」执行高收益打宝（${ft.reason}，剩余 ${ft.runsLeft} 局）！`);
                 return;
               } else {
-                // 切图失败则短冷却 1 分钟重试防卡死
+                // 切图失败打印明确诊断原因并短冷却 1 分钟重试防卡死
+                log(`⚠ [动态打宝切图未完成] 目标第 ${ft.targetChapIdx + 1} 章失败（原因:${moved?.reason || "?"} · 镇:${moved?.tt || "-"} · 图:${moved?.bt || "-"}），1 分钟后重试`, "WARN");
                 runtime._lastHotMatSwitchFailAt = now;
                 runtime.activeFarmTask = null;
               }
