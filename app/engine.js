@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.79.0";
+const VER = "2.79.1";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -6309,23 +6309,23 @@ async function pollMarketData(ctx) {
 
         // 策略 0-A2（v2.76.0 金本位统一战略 · 十倍卡脖子料自产锁仓防卖飞 + 放量暴涨分批兑现 + 常规暴涨高抛）：
         const AMBUSH_CATALOG = [
-          // 赛道 A：跨章顶级战术炼金卡脖子料（灰烬护炉 / 归魂灯芯 / 月镜封印 · 总配额 12,000 铜 ≈ 0.067 金）
-          { id: "alk-fine-3", name: "雪蚕凝胶", maxBuyPrice: 6, budgetCop: 2000, tpPrice: 120, tpTurnover: 15000, tag: "Ch3灯芯×2/封印×2" },
-          { id: "alk-fine-2", name: "赤蜥脂", maxBuyPrice: 5, budgetCop: 1600, tpPrice: 120, tpTurnover: 15000, tag: "Ch2灰烬护炉" },
-          { id: "alk-common-4", name: "风絮粉", maxBuyPrice: 4, budgetCop: 1500, tpPrice: 60, tpTurnover: 15000, tag: "Ch4灯芯×3/封印×3" },
-          { id: "alk-fine-5", name: "幽蛛黏液", maxBuyPrice: 8, budgetCop: 1500, tpPrice: 120, tpTurnover: 15000, tag: "Ch5灯芯/封印" },
-          { id: "alk-essence-5", name: "月影汞", maxBuyPrice: 15, budgetCop: 1200, tpPrice: 150, tpTurnover: 15000, tag: "Ch5灯芯/封印" },
-          { id: "alk-fine-4", name: "轻羽树胶", maxBuyPrice: 6, budgetCop: 800, tpPrice: 100, tpTurnover: 12000, tag: "Ch4战术辅剂" },
-          { id: "alk-common-5", name: "夜莲屑", maxBuyPrice: 6, budgetCop: 700, tpPrice: 80, tpTurnover: 12000, tag: "Ch5灯芯/封印" },
-          { id: "alk-essence-3", name: "霜盐晶", maxBuyPrice: 5, budgetCop: 700, tpPrice: 80, tpTurnover: 12000, tag: "Ch3炼金精粹" },
-          // 赛道 B：高阶药水草药（紧跟 烬绒花+91% / 雪绒苔+701% 的第4~5章下一棒）
-          { id: "mat-ch4-wind-leaf", name: "回风叶", maxBuyPrice: 5, budgetCop: 1000, tpPrice: 40, tpTurnover: 15000, tag: "Ch4高阶药草" },
-          { id: "mat-ch5-moon-mushroom", name: "月魄蕈", maxBuyPrice: 6, budgetCop: 1000, tpPrice: 45, tpTurnover: 15000, tag: "Ch5高阶药草" },
+          // 赛道 A：跨章顶级战术炼金卡脖子料（v2.79.1 抬高全部未大涨标的止盈线，拿住百倍主升浪；雪蚕凝胶 ≥220铜控价慢卖维持高价！）
+          { id: "alk-fine-3", name: "雪蚕凝胶", maxBuyPrice: 6, budgetCop: 2000, tpPrice: 220, tpTurnover: 15000, tag: "Ch3灯芯×2/封印×2" },
+          { id: "alk-fine-2", name: "赤蜥脂", maxBuyPrice: 5, budgetCop: 1600, tpPrice: 200, tpTurnover: 15000, tag: "Ch2灰烬护炉" },
+          { id: "alk-common-4", name: "风絮粉", maxBuyPrice: 4, budgetCop: 1500, tpPrice: 120, tpTurnover: 15000, tag: "Ch4灯芯×3/封印×3" },
+          { id: "alk-fine-5", name: "幽蛛黏液", maxBuyPrice: 8, budgetCop: 1500, tpPrice: 250, tpTurnover: 15000, tag: "Ch5灯芯/封印" },
+          { id: "alk-essence-5", name: "月影汞", maxBuyPrice: 15, budgetCop: 1200, tpPrice: 450, tpTurnover: 25000, tag: "Ch5灯芯/封印" },
+          { id: "alk-fine-4", name: "轻羽树胶", maxBuyPrice: 6, budgetCop: 800, tpPrice: 200, tpTurnover: 15000, tag: "Ch4战术辅剂" },
+          { id: "alk-common-5", name: "夜莲屑", maxBuyPrice: 6, budgetCop: 700, tpPrice: 150, tpTurnover: 15000, tag: "Ch5灯芯/封印" },
+          { id: "alk-essence-3", name: "霜盐晶", maxBuyPrice: 5, budgetCop: 700, tpPrice: 200, tpTurnover: 15000, tag: "Ch3炼金精粹" },
+          // 赛道 B：高阶药水草药（紧跟 烬绒花 / 雪绒苔 的第4~5章下一棒）
+          { id: "mat-ch4-wind-leaf", name: "回风叶", maxBuyPrice: 5, budgetCop: 1000, tpPrice: 80, tpTurnover: 15000, tag: "Ch4高阶药草" },
+          { id: "mat-ch5-moon-mushroom", name: "月魄蕈", maxBuyPrice: 6, budgetCop: 1000, tpPrice: 100, tpTurnover: 15000, tag: "Ch5高阶药草" },
         ];
         const AMBUSH_BY_ID = Object.fromEntries(AMBUSH_CATALOG.map(x => [x.id, x]));
-        // 已经温和启动的跨3神器精粹（赤硫精）：不追高买，自己打出来锁仓，≥110铜且有池深时控价慢卖！
+        // 跨3神器精粹（赤硫精）：锁仓拿住主升浪，未冲到 ≥350铜绝不提前卖！
         const AMBUSH_HOLD_ONLY = {
-          "alk-essence-2": { id: "alk-essence-2", name: "赤硫精", tpPrice: 110, tpTurnover: 20000, tag: "Ch2跨3神器精粹" },
+          "alk-essence-2": { id: "alk-essence-2", name: "赤硫精", tpPrice: 350, tpTurnover: 40000, tag: "Ch2跨3神器精粹" },
         };
 
         // 0-A2-1 v2.79.0 庄家控价慢卖引擎（利益最大化 · 绝不砸穿池子！）：
