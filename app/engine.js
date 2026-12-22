@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.76.3";
+const VER = "2.76.4";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -4769,29 +4769,41 @@ async function executeCraftArbDOM(ctx, recipeName, qty, opts = {}) {
     const pickedRecipe = await page.evaluate(async (target) => {
       const fw = document.querySelector('section.forge-window[data-ws-route="forge"], section.forge-window, [role="dialog"][aria-label="工坊"]');
       if (!fw) return false;
+      const isDetailReady = () => {
+        const h3s = Array.from(fw.querySelectorAll("h3, h2, .workshop-item-name"));
+        return h3s.some(h => (h.textContent || "").includes(target)) && !!fw.querySelector("#v357-craft, .workshop-craftable");
+      };
+      // v2.76.4 若右侧详情页已经展示目标配方（如连续合成同一药水），直接命中免重搜空转！
+      if (isDetailReady()) return true;
       const searchInp = fw.querySelector("#workshop-search")
         || fw.querySelector('input[placeholder*="搜索"], input[type="search"], input[type="text"]');
-      if (searchInp) {
+      if (searchInp && (searchInp.value || "").trim() !== target) {
         const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")?.set;
         if (setter) setter.call(searchInp, target);
         else searchInp.value = target;
         searchInp.dispatchEvent(new Event("input", { bubbles: true }));
         searchInp.dispatchEvent(new Event("change", { bubbles: true }));
       }
-      // 轮询等待工坊目录远程渲染完成（最多 1.8 秒），避免刚切到「药剂」页签 400ms 还没渲染完就误判未就绪！
+      // v2.76.4 放宽远程工坊目录等待至 3.6 秒（12×300ms），兼容服务器响应延迟与非 button 节点，杜绝 forge_craft_miss 空转！
       let pick = null;
       let exact = null;
-      for (let w = 0; w < 6; w++) {
+      for (let w = 0; w < 12; w++) {
         await new Promise(r => setTimeout(r, 300));
-        const tiles = Array.from(fw.querySelectorAll(".workshop-catalog button[data-workshop-item], .workshop-catalog button.ws-rarity-item, .workshop-catalog button"))
+        if (isDetailReady()) return true;
+        const tiles = Array.from(fw.querySelectorAll(".workshop-catalog [data-workshop-item], .workshop-catalog .workshop-tile, .workshop-catalog button"))
           .filter(el => !el.disabled && !el.hidden && el.getBoundingClientRect().width >= 24);
         exact = tiles.find(t => ((t.getAttribute("title") || "") + (t.getAttribute("aria-label") || "") + (t.textContent || "")).includes(target));
         pick = exact || tiles[0] || null;
         if (pick) break;
       }
-      if (!pick) return false;
-      pick.click();
-      await new Promise(r => setTimeout(r, 420));
+      if (!pick) return isDetailReady();
+      if (pick.getAttribute("aria-pressed") !== "true" || !isDetailReady()) {
+        pick.click();
+        for (let d = 0; d < 4; d++) {
+          await new Promise(r => setTimeout(r, 300));
+          if (isDetailReady()) return true;
+        }
+      }
       const h3s = Array.from(fw.querySelectorAll("h3, h2, .workshop-item-name"));
       return h3s.some(h => (h.textContent || "").includes(target)) || !!exact || (fw.textContent || "").includes("可合成");
     }, recipeName);
