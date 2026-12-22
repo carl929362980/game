@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.81.1";
+const VER = "2.81.2";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -3442,15 +3442,15 @@ async function stepFSM(ctx) {
         return;
       }
 
-      // v2.10.7 S1 启动应急加油站：当电路能量 < 2 且铜钱 < 300 且金币 >= 0.1 时，自动卖出 0.05 金币换铜钱（30分钟最多1次），保证永远不断电路全自动冲级！
-      if (!s.mapOpen && !s.resultOpen && s.energy !== null && s.energy < 2 && Number(runtime.marketData.copper || 0) < 300 && Number(runtime.marketData.goldBalance || 0) >= 0.1 && now - (runtime._lastEmergencyGoldSellAt || 0) > 1800000) {
+      // v2.81.2 城镇应急加油站：当电路能量 < 2 且铜钱不够买 1 点能量（<900铜）且金币 ≥ 0.02 时，仅卖 0.02 金币（≈+3,100铜）立即续电，绝不 0 能量干等卡死！
+      if (!s.mapOpen && !s.resultOpen && s.energy !== null && s.energy < 2 && Number(runtime.marketData.copper || 0) < 900 && Number(runtime.marketData.goldBalance || 0) >= 0.02 && now - (runtime._lastEmergencyGoldSellAt || 0) > 900000) {
         runtime._lastEmergencyGoldSellAt = now;
         runtime.fsm = "PREFLIGHT";
-        runtime.status = "💰 能量与铜钱不足，自动卖 0.05 金币换启动铜钱买电路能量…";
-        log("💰 [应急启动] 当前电路能量不足且铜钱为 0，自动卖出 0.05 金币换铜钱买电路能量（开服能量仅 ~73 铜/个）！");
-        const ok = await executeResourceTradeDOM(ctx, "gold", "金币", "sell", 0.05, { fromFsm: true });
+        runtime.status = "💰 电路能量与铜钱不足，自动卖 0.02 金币换约 +3,100 铜续电冲级…";
+        log("💰 [应急续电] 当前电路能量不足且铜钱 < 900，自动小额卖出 0.02 金币换取 ~3,100 铜买电路能量继续全自动刷图！");
+        const ok = await executeResourceTradeDOM(ctx, "gold", "金币", "sell", 0.02, { fromFsm: true });
         if (ok) {
-          log("✅ [应急启动] 0.05 金币已换成铜钱！立刻买电路能量全自动开荒！");
+          log("✅ [应急续电] 0.02 金币已换成铜钱！立刻补能量全自动刷图！");
           runtime.lastMarketPollAt = 0;
         } else {
           log("⚠ [应急启动] 卖出 0.05 金币未确认，稍后重试", "WARN");
@@ -6114,29 +6114,35 @@ async function pollMarketData(ctx) {
       const curGoldCheck = Number(runtime.marketData.goldBalance || 0);
       const quickEnPotTot = ((invList.find(x => x.id === "potion-energy") || {}).qty || 0) + Number((runtime.snap && runtime.snap.hudEnPotCount) || 0);
       const quickHpPotTot = ((invList.find(x => x.id === "potion-health") || {}).qty || 0) + Number((runtime.snap && runtime.snap.hudHpPotCount) || 0);
-      const quickEnergyCnt = Number((invList.find(x => x.id === "circuit-energy") || {}).qty || 0);
+      const quickEnergyCnt = Math.min(
+        Number((invList.find(x => x.id === "circuit-energy") || {}).qty || 0),
+        (runtime.snap && runtime.snap.energy != null) ? Number(runtime.snap.energy) : 9999
+      );
       const wantMpPot = cfg.autoBuyMpPotion !== false;
       const wantHpPot = cfg.autoBuyHpPotion !== false;
+      const energyCritical = quickEnergyCnt < 4;
       const trulyStarved = (quickEnergyCnt < 6 || (wantMpPot && quickEnPotTot < 5) || (wantHpPot && quickHpPotTot < 5));
-      const copTopupLine = quickEnergyCnt < 4 ? 1800 : 1000;
+      const copTopupLine = energyCritical ? 1400 : 1000;
+      const minGoldToSell = energyCritical ? 0.02 : 0.08;
       if (
         !isPreLaunch &&
         canDomTrade &&
         trulyStarved &&
         curCopCheck < copTopupLine &&
-        curGoldCheck >= 0.08 &&
+        curGoldCheck >= minGoldToSell &&
         goldPrice >= 50000 &&
         now - (cfg.s1LastAutoGoldSellAt || 0) >= 15 * 60 * 1000 &&
         now - (runtime._lastAutoGoldSellTryAt || 0) >= 35000
       ) {
         runtime._lastAutoGoldSellTryAt = now;
-        const maxSellable = Math.floor((curGoldCheck - 0.05) * 100) / 100;
-        const targetCopNeed = 6000;
+        const keepGoldFloor = energyCritical ? (curGoldCheck >= 0.06 ? 0.03 : 0) : 0.05;
+        const maxSellable = Math.floor((curGoldCheck - keepGoldFloor) * 100) / 100;
+        const targetCopNeed = energyCritical ? 3200 : 5000;
         const wantGold = Math.round((targetCopNeed / (goldPrice * 0.90)) * 100) / 100;
-        const sellGoldAmt = Math.min(maxSellable, Math.max(0.03, Math.min(0.05, wantGold)));
+        const sellGoldAmt = Math.min(maxSellable, Math.max(0.02, Math.min(0.04, wantGold)));
         if (sellGoldAmt >= 0.02) {
           const estCopper = Math.round(goldPrice * sellGoldAmt * 0.90);
-          log(`💰 [P1周转补铜] 当前铜钱 ${curCopCheck} < ${copTopupLine}（血瓶${quickHpPotTot}/蓝瓶${quickEnPotTot} · 金价 ${Math.round(goldPrice)}），自动小额卖金 ×${sellGoldAmt} 换取约 +${estCopper} 铜（保留 ${(curGoldCheck - sellGoldAmt).toFixed(2)} 金压舱）…`);
+          log(`💰 [P1周转补铜] 当前铜钱 ${curCopCheck} < ${copTopupLine}（能量 ${quickEnergyCnt} · 金价 ${Math.round(goldPrice)}），自动小额卖金 ×${sellGoldAmt} 换取约 +${estCopper} 铜续电冲级（保留 ${(curGoldCheck - sellGoldAmt).toFixed(2)} 金）…`);
           const ok = await executeResourceTradeDOM(ctx, "gold", "金币", "sell", sellGoldAmt);
           if (ok) {
             cfg.s1LastAutoGoldSellAt = now;
