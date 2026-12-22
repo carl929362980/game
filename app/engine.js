@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.77.1";
+const VER = "2.77.2";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -592,11 +592,10 @@ async function autoSetupPartyAndCircuit(ctx) {
       await page.waitForTimeout(300);
     }
 
-    // v2.77.0 基于官方 world-brain.mjs 源码的「前排主坦死顶吸火力 + 双C不送死」4 人精细电路战术配置：
-    //  - 磐玥(5 主坦)：贴身压制(reach=32, retreat=0) + 关掉 keepDistance(绝不后退卖队友!) + leaderRetreat=22 + 目标 crowd(冲进怪群嘲讽) + reserve=25(留蓝给圣盾震波嘲讽/护盾)
-    //  - 霜(1 380血冰控副C)：切远程控距(ranged, reach=105, retreat=45) + keepDistance=true + target=focus(站中后排安全输出远离喷火扇形)
-    //  - 烬(0 372血火主C)：reach=52 + retreat=38 + keepDistance=true + target=focus(紧跟坦克集火，血<38%自动后撤吃奶)
-    //  - 祈禾(7 奶妈)：守护协作(protect, reach=95, retreat=50) + supportMove=true + leaderHealBelow=88 + healBelow=75
+    // v2.77.2 源码级逐项序列化保存（修复 native-client.mjs 中 data-remote-key 并发修改被 uiPending 丢弃/preset 回包覆盖 reach 的竞态 Bug！）：
+    //  - 每改一个控件间隔 260~500ms 逐一等服务端确认，先改 preset 等回包再改 reach/retreat/riskHp/reserve/keepDistance；
+    //  - 磐玥额外下调 circuit-riskHp=65（高血量硬扛不断嘲讽，低于 65% 再自动躲圈）；
+    //  - 点「保存战术」(#ai-rule-save) 后实测轮询 #ai-rule-status 确认服务端返回「已保存」才算成功！
     if (!ctx.cfg.s1TacticsApplied) {
       const openedTac = await page.evaluate(() => {
         const tb = document.querySelector('.ws-tabs button[data-ws-go="tactics"]');
@@ -605,37 +604,60 @@ async function autoSetupPartyAndCircuit(ctx) {
       });
       if (openedTac) {
         await page.waitForTimeout(750);
-        if (!ctx.runtime._tacticsDiagShot) {
-          ctx.runtime._tacticsDiagShot = true;
-          await captureDebug(ctx, "tactics_panel_diag");
-        }
         const plan = [
           {
-            id: "5", name: "磐玥", tactic: "贴身压制", presetVal: "assault",
-            targetKeys: ["crowd", "人群", "密集", "role", "职业分工"],
-            nums: { reach: 32, retreat: 0, leaderRetreat: 22, reserve: 25 },
-            bools: { keepDistance: false, tauntEnabled: true, shieldEnabled: true, guardEnabled: true, manaEnabled: true },
+            id: "5", name: "磐玥", presetVal: "assault", targetVal: "crowd",
+            nums: [
+              ["circuit-reach", 32],
+              ["circuit-retreat", 0],
+              ["circuit-leaderRetreat", 22],
+              ["circuit-riskHp", 65],
+              ["circuit-reserve", 25],
+            ],
+            bools: [
+              ["circuit-keepDistance", false],
+              ["circuit-guardEnabled", true],
+              ["circuit-tauntEnabled", true],
+              ["circuit-shieldEnabled", true],
+              ["circuit-manaEnabled", true],
+            ],
             enableAllSkills: true,
           },
           {
-            id: "1", name: "霜", tactic: "远程控距", presetVal: "ranged",
-            targetKeys: ["focus", "集火", "role", "职业分工"],
-            nums: { reach: 105, retreat: 45 },
-            bools: { keepDistance: true },
+            id: "1", name: "霜", presetVal: "ranged", targetVal: "focus",
+            nums: [["circuit-reach", 105], ["circuit-retreat", 45]],
+            bools: [["circuit-keepDistance", true]],
           },
           {
-            id: "0", name: "烬", tactic: "贴身压制", presetVal: "assault",
-            targetKeys: ["focus", "集火", "role", "职业分工"],
-            nums: { reach: 52, retreat: 38 },
-            bools: { keepDistance: true },
+            id: "0", name: "烬", presetVal: "assault", targetVal: "focus",
+            nums: [["circuit-reach", 52], ["circuit-retreat", 38]],
+            bools: [["circuit-keepDistance", true]],
           },
           {
-            id: "7", name: "祈禾", tactic: "守护协作", presetVal: "protect",
-            targetKeys: ["role", "职业分工"],
-            nums: { reach: 95, retreat: 50, leaderHealBelow: 88, healBelow: 75 },
-            bools: { keepDistance: true, supportMove: true, healEnabled: true },
+            id: "7", name: "祈禾", presetVal: "protect", targetVal: "role",
+            nums: [["circuit-reach", 95], ["circuit-retreat", 50], ["circuit-leaderHealBelow", 88], ["circuit-healBelow", 75]],
+            bools: [["circuit-keepDistance", true], ["circuit-supportMove", true], ["circuit-healEnabled", true]],
           },
         ];
+        const setRemoteField = async (name, val, isBool) => {
+          return await page.evaluate(({ nm, v, b }) => {
+            const el = document.querySelector(`#ai-rule-fields [name="${nm}"], .native-gear-window [name="${nm}"]`);
+            if (!el || el.disabled) return false;
+            if (b) {
+              if (el.checked === !!v) return "same";
+              el.click();
+              return "set";
+            }
+            if (String(el.value) === String(v)) return "same";
+            const proto = el.tagName === "SELECT" ? window.HTMLSelectElement.prototype : window.HTMLInputElement.prototype;
+            const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+            if (setter) setter.call(el, String(v));
+            else el.value = String(v);
+            el.dispatchEvent(new Event("input", { bubbles: true }));
+            el.dispatchEvent(new Event("change", { bubbles: true }));
+            return "set";
+          }, { nm: name, v: val, b: isBool });
+        };
         let appliedCnt = 0;
         const summaryParts = [];
         for (const h of plan) {
@@ -645,137 +667,70 @@ async function autoSetupPartyAndCircuit(ctx) {
             return false;
           }, h.id);
           if (!pickedHero) continue;
-          await page.waitForTimeout(450);
-          // 1) 先点「恢复当前角色推荐」重置干净基线
+          await page.waitForTimeout(550);
+          // 1) 先点「恢复推荐」并等服务端回包重置干净基线
           await page.evaluate(() => {
-            const resetBtn = document.querySelector("#ai-rule-reset")
-              || Array.from(document.querySelectorAll("button")).find(b => !b.disabled && /恢复当前角色推荐/.test((b.textContent || "").trim()));
-            if (resetBtn) resetBtn.click();
+            const rb = document.querySelector("#ai-rule-reset");
+            if (rb && !rb.disabled) rb.click();
           });
-          await page.waitForTimeout(400);
-          // 2) 精准设置战术模板、优先目标、距离/撤退/留蓝、以及 keepDistance/嘲讽开关
-          const appliedFields = await page.evaluate((cfgH) => {
-            const root = document.querySelector('#ai-rules-modal:not([hidden]), .native-gear-window.ws-panel') || document;
-            const changed = [];
-            const setInputVal = (el, val) => {
-              const proto = el.tagName === "SELECT" ? window.HTMLSelectElement.prototype : window.HTMLInputElement.prototype;
-              const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
-              if (setter) setter.call(el, String(val));
-              else el.value = String(val);
-              el.dispatchEvent(new Event("input", { bubbles: true }));
-              el.dispatchEvent(new Event("change", { bubbles: true }));
-            };
-            const fieldLabel = (el) => {
-              const p = el.closest("label, .ai-rule-field, .field, .row, li, div") || el.parentElement;
-              return ((el.getAttribute("name") || "") + " " + (el.getAttribute("data-field") || "") + " " + (el.getAttribute("aria-label") || "") + " " + (el.id || "") + " " + (p ? (p.textContent || "").slice(0, 60) : "")).trim();
-            };
-
-            // A) 战术模板（贴身压制 / 远程控距 / 守护协作）
-            if (cfgH.tactic) {
-              const tacBtn = Array.from(root.querySelectorAll("button, label")).find(el => !el.disabled && new RegExp("^" + cfgH.tactic + "$").test((el.textContent || "").trim()));
-              if (tacBtn) { tacBtn.click(); changed.push("preset=" + cfgH.tactic); }
-              for (const sel of Array.from(root.querySelectorAll("select"))) {
-                const opt = Array.from(sel.options).find(o => o.value === cfgH.presetVal || (o.textContent || "").includes(cfgH.tactic));
-                if (opt && sel.value !== opt.value) {
-                  setInputVal(sel, opt.value);
-                  changed.push("preset=" + opt.value);
-                }
+          await page.waitForTimeout(550);
+          const changed = [];
+          // 2) 先改战术模板并等 500ms（防止服务端 preset 回包覆盖后面的 reach/retreat！）
+          if (h.presetVal) {
+            const r = await setRemoteField("circuit-preset", h.presetVal, false);
+            if (r === "set") { changed.push("preset=" + h.presetVal); await page.waitForTimeout(500); }
+          }
+          // 3) 改优先目标
+          if (h.targetVal) {
+            const r = await setRemoteField("circuit-target", h.targetVal, false);
+            if (r === "set") { changed.push("target=" + h.targetVal); await page.waitForTimeout(300); }
+          }
+          // 4) 逐项改数值滑块（每项间隔 280ms 走完 controlQueue，绝不并发丢包）
+          for (const [nm, val] of (h.nums || [])) {
+            const r = await setRemoteField(nm, val, false);
+            if (r === "set") { changed.push(nm.replace("circuit-", "") + "=" + val); await page.waitForTimeout(280); }
+          }
+          // 5) 逐项改布尔开关（如磐玥 keepDistance=false）
+          for (const [nm, val] of (h.bools || [])) {
+            const r = await setRemoteField(nm, val, true);
+            if (r === "set") { changed.push(nm.replace("circuit-", "") + "=" + val); await page.waitForTimeout(280); }
+          }
+          // 6) 磐玥确保「允许使用的招式」全部勾选
+          if (h.enableAllSkills) {
+            const skOn = await page.evaluate(() => {
+              let n = 0;
+              for (const cb of Array.from(document.querySelectorAll('#ai-rule-skills input[type="checkbox"]'))) {
+                if (!cb.disabled && !cb.checked) { cb.click(); n++; }
               }
+              return n;
+            });
+            if (skOn > 0) { changed.push(`skills+${skOn}`); await page.waitForTimeout(300); }
+          }
+          // 7) 等控制队列排空后点击「保存战术」(#ai-rule-save)，并轮询 #ai-rule-status 核验服务端真实保存确认！
+          await page.waitForTimeout(450);
+          let saveConfirmed = false;
+          let statusTxt = "";
+          for (let sTry = 0; sTry < 2 && !saveConfirmed; sTry++) {
+            await page.evaluate(() => {
+              const sb = document.querySelector("#ai-rule-save")
+                || Array.from(document.querySelectorAll("button")).find(b => !b.disabled && /保存战术/.test((b.textContent || "").trim()));
+              if (sb && !sb.disabled) sb.click();
+            });
+            for (let w = 0; w < 6; w++) {
+              await page.waitForTimeout(300);
+              statusTxt = await page.evaluate(() => (document.querySelector("#ai-rule-status")?.textContent || "").trim());
+              if (/已保存|保存成功|saved/i.test(statusTxt)) { saveConfirmed = true; break; }
             }
-            // B) 优先目标 select（crowd / focus / role）
-            if (Array.isArray(cfgH.targetKeys) && cfgH.targetKeys.length) {
-              for (const sel of Array.from(root.querySelectorAll("select"))) {
-                const meta = fieldLabel(sel);
-                if (!/target|优先目标|选敌|目标策略|目标/i.test(meta)) continue;
-                let pickedOpt = null;
-                for (const tk of cfgH.targetKeys) {
-                  pickedOpt = Array.from(sel.options).find(o => o.value === tk || (o.textContent || "").includes(tk));
-                  if (pickedOpt) break;
-                }
-                if (pickedOpt && sel.value !== pickedOpt.value) {
-                  setInputVal(sel, pickedOpt.value);
-                  changed.push("target=" + pickedOpt.value);
-                }
-              }
-            }
-            // C) 数值滑块/输入框（reach / retreat / leaderRetreat / reserve / healBelow / leaderHealBelow）
-            const NUM_PATTERNS = {
-              reach: /reach|期望距离|交战距离|作战距离|保持的距离|距离/i,
-              leaderRetreat: /leaderRetreat|主控撤退/i,
-              retreat: /(?<!leader)retreat|队友撤退|撤退血量|撤退|保命/i,
-              reserve: /reserve|保留蓝量|留蓝|法力保留/i,
-              leaderHealBelow: /leaderHealBelow|主控治疗/i,
-              healBelow: /(?<!leader)healBelow|治疗阈值|队友治疗/i,
-            };
-            const numInputs = Array.from(root.querySelectorAll('input[type="number"], input[type="range"]')).filter(el => !el.disabled && !el.hidden);
-            for (const [key, val] of Object.entries(cfgH.nums || {})) {
-              const pat = NUM_PATTERNS[key];
-              if (!pat) continue;
-              const matched = numInputs.filter(el => {
-                const lb = fieldLabel(el);
-                if (key === "retreat" && /主控|leader|重新参战|return/i.test(lb)) return false;
-                if (key === "healBelow" && /主控|leader/i.test(lb)) return false;
-                if (key === "reach" && /安全距离|keepDistance/i.test(lb)) return false;
-                return pat.test(lb);
-              });
-              for (const inp of matched) {
-                if (Number(inp.value) !== Number(val)) {
-                  setInputVal(inp, val);
-                  changed.push(`${key}=${val}`);
-                }
-              }
-            }
-            // D) 布尔开关（keepDistance / tauntEnabled / shieldEnabled / guardEnabled / manaEnabled / supportMove / healEnabled）
-            const BOOL_PATTERNS = {
-              keepDistance: /keepDistance|保持距离|远程安全距离|拉距/i,
-              tauntEnabled: /taunt|嘲讽/i,
-              shieldEnabled: /shield|护盾/i,
-              guardEnabled: /guard|自动格挡|格挡/i,
-              manaEnabled: /mana|回蓝/i,
-              supportMove: /supportMove|支援移动|贴身支援/i,
-              healEnabled: /healEnabled|允许治疗|自动治疗/i,
-            };
-            const cbs = Array.from(root.querySelectorAll('input[type="checkbox"]')).filter(el => !el.disabled && !el.hidden);
-            for (const [key, want] of Object.entries(cfgH.bools || {})) {
-              const pat = BOOL_PATTERNS[key];
-              if (!pat) continue;
-              for (const cb of cbs) {
-                if (cb.closest("#ai-rule-skills")) continue;
-                const lb = fieldLabel(cb);
-                if (pat.test(lb) && cb.checked !== !!want) {
-                  cb.click();
-                  changed.push(`${key}=${!!want}`);
-                }
-              }
-            }
-            // E) 磐玥确保「允许使用的招式」全部勾选（特别是圣盾震波嘲讽与庇护技能！）
-            if (cfgH.enableAllSkills) {
-              for (const cb of Array.from(root.querySelectorAll('#ai-rule-skills input[type="checkbox"]'))) {
-                if (!cb.disabled && !cb.checked) {
-                  cb.click();
-                  changed.push("skill_on");
-                }
-              }
-            }
-            return changed;
-          }, h);
-          await page.waitForTimeout(300);
-          const saved = await page.evaluate(() => {
-            const sb = document.querySelector("#ai-rule-save")
-              || Array.from(document.querySelectorAll("button")).find(b => !b.disabled && /保存战术/.test((b.textContent || "").trim()));
-            if (sb) { sb.click(); return true; }
-            return false;
-          });
-          if (saved) appliedCnt++;
-          summaryParts.push(`${h.name}(${appliedFields.length ? appliedFields.slice(0, 6).join(",") : h.tactic})`);
-          await page.waitForTimeout(420);
+          }
+          if (saveConfirmed) appliedCnt++;
+          summaryParts.push(`${h.name}[${saveConfirmed ? "已保存" : "待核:" + statusTxt.slice(0, 12)}](${changed.join(",") || "默认已匹配"})`);
         }
         if (appliedCnt >= 4) {
           ctx.cfg.s1TacticsApplied = true;
           ctx.saveConfig();
-          log(`🧠 [前排吸火力电路v2] 已为全队 ${appliedCnt} 人精细配置站位与嘲讽：${summaryParts.join(" | ")}！`);
-        } else if (appliedCnt > 0) {
-          log(`⚠ [前排吸火力电路v2] 仅匹配到 ${appliedCnt}/4 人（${summaryParts.join(" | ")}，下次回城补齐）`, "WARN");
+          log(`🧠 [前排吸火力电路v2·服务端已确认保存] 全队 ${appliedCnt}/4 人已落盘：${summaryParts.join(" | ")}！`);
+        } else {
+          log(`⚠ [前排吸火力电路v2] 仅服务端确认保存 ${appliedCnt}/4 人（${summaryParts.join(" | ")}），下次回城自动补齐！`, "WARN");
         }
       }
     }
@@ -3398,9 +3353,9 @@ async function stepFSM(ctx) {
         return;
       }
 
-      // v2.77.0 一次性迁移：升级 4 人精细电路（磐玥关 keepDistance+留蓝25%嘲讽+冲怪群 · 霜远程控距 · 烬跟坦集火 · 祈禾强抬主坦血）
-      if (!cfg.s1V2770TankFrontlineTactics) {
-        cfg.s1V2770TankFrontlineTactics = true;
+      // v2.77.2 一次性迁移：逐项序列化写入电路 + 磐玥 riskHp=65 + 强校验 #ai-rule-status 返回「已保存」才算真正落盘！
+      if (!cfg.s1V2772VerifiedTacticsSave) {
+        cfg.s1V2772VerifiedTacticsSave = true;
         cfg.s1TacticsApplied = false;
         saveConfig();
       }
