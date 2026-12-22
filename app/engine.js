@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.78.0";
+const VER = "2.78.1";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -745,7 +745,7 @@ async function autoSetupPartyAndCircuit(ctx) {
 }
 
 async function autoPrepareAndSalvage(ctx) {
-  const { page, cfg, log } = ctx;
+  const { page, cfg, runtime = {}, log, saveConfig, triggerBeep } = ctx;
   try {
     const alreadyWs = await page.evaluate(() => !!document.querySelector(".ws-tabs button[data-ws-go]"));
     if (!alreadyWs) {
