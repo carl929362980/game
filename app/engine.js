@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.81.3";
+const VER = "2.81.4";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -3294,24 +3294,41 @@ async function stepFSM(ctx) {
           }
         } else if (res === "cancel") {
           runtime._energyBuyFailStreak = 0;
+          // v2.81.4 必须先彻底关闭「电路能量不足弹窗」+「出征地图面板(.regional-map-modal)」，否则市场按钮被地图遮挡无法卖金币！
+          await page.evaluate(() => {
+            const closeTargets = Array.from(document.querySelectorAll('#map-close, .regional-map-modal button, [role="dialog"] button, .modal button'));
+            for (const b of closeTargets) {
+              if (b.disabled || b.hidden || b.closest(".wallet-panel") || b.closest(".ew-human-check")) continue;
+              const r = b.getBoundingClientRect();
+              if (r.width <= 0 || r.height <= 0) continue;
+              const t = (b.textContent || "").trim();
+              const aria = (b.getAttribute("aria-label") || "").trim();
+              if (b.id === "map-close" || /^(取消|关闭|返回|暂不|×|✕|x)$/i.test(t) || /关闭|返回|close/i.test(aria)) {
+                try { b.click(); } catch {}
+              }
+            }
+          });
+          await page.waitForTimeout(350);
           try { await page.keyboard.press("Escape"); } catch {}
-          await page.waitForTimeout(250);
+          await page.waitForTimeout(350);
           await closeWorkspaceModals(page);
-          if (curGoldEnergy >= 0.02 && now - (runtime._lastEmergencyGoldSellAt || 0) > 120000) {
+          await page.waitForTimeout(350);
+          if (curGoldEnergy >= 0.02 && now - (runtime._lastEmergencyGoldSellAt || 0) > 25000) {
             runtime._lastEmergencyGoldSellAt = now;
             runtime.fsm = "PREFLIGHT";
             runtime.status = "💰 能量与铜钱不足，立刻卖 0.02 金币换约 +3,100 铜续电刷图…";
-            log(`💰 [弹窗直连卖金续电] 当前铜钱 ${curCopEnergy} < 1点能量价(${enOneCost}) 且持有 ${curGoldEnergy} 金币，立刻卖出 0.02 金币换铜买电路能量继续冲级！`);
+            log(`💰 [弹窗直连卖金续电] 当前铜钱 ${curCopEnergy} < 1点能量价(${enOneCost}) 且持有 ${curGoldEnergy} 金币，已关闭出征面板，立刻卖出 0.02 金币换铜买电路能量继续冲级！`);
             const soldGold = await executeResourceTradeDOM(ctx, "gold", "金币", "sell", 0.02, { fromFsm: true });
             if (soldGold) {
+              runtime._lastEmergencyGoldSellAt = now + 120000;
               log("✅ [卖金续电到账] 0.02 金币已换成 ~3,100 铜！立刻补购电路能量 ×3 恢复满速刷图！");
-              await page.waitForTimeout(800);
+              await page.waitForTimeout(900);
               const boughtEn = await executeResourceTradeDOM(ctx, "circuit-energy", "电路能量", "buy", 3, { fromFsm: true });
               if (boughtEn) log("✅ [能量已续满] 电路能量 +3 到账，马上继续刷本清体力！");
               runtime.lastMarketPollAt = 0;
               runtime.enteringUntil = now + 2000;
             } else {
-              log("⚠ [卖金续电] 卖出 0.02 金币未确认，稍后自动重试", "WARN");
+              log("⚠ [卖金续电] 卖出 0.02 金币未确认，25 秒后自动重试", "WARN");
             }
           } else {
             runtime.status = "⚡ 电路能量不足且铜钱/金币均暂不足，先回城等经商回笼铜钱…";
