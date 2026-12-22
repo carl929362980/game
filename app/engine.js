@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.79.1";
+const VER = "2.80.0";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -6307,81 +6307,133 @@ async function pollMarketData(ctx) {
           }
         }
 
-        // 策略 0-A2（v2.76.0 金本位统一战略 · 十倍卡脖子料自产锁仓防卖飞 + 放量暴涨分批兑现 + 常规暴涨高抛）：
+        // 策略 0-A2（v2.80.0 金本位统一战略 · 双模掏空引擎[薄池脉冲先手切肉 + 买盘增量60%寄生抽水] + 利润滚动复投轮动）：
         const AMBUSH_CATALOG = [
-          // 赛道 A：跨章顶级战术炼金卡脖子料（v2.79.1 抬高全部未大涨标的止盈线，拿住百倍主升浪；雪蚕凝胶 ≥220铜控价慢卖维持高价！）
-          { id: "alk-fine-3", name: "雪蚕凝胶", maxBuyPrice: 6, budgetCop: 2000, tpPrice: 220, tpTurnover: 15000, tag: "Ch3灯芯×2/封印×2" },
-          { id: "alk-fine-2", name: "赤蜥脂", maxBuyPrice: 5, budgetCop: 1600, tpPrice: 200, tpTurnover: 15000, tag: "Ch2灰烬护炉" },
-          { id: "alk-common-4", name: "风絮粉", maxBuyPrice: 4, budgetCop: 1500, tpPrice: 120, tpTurnover: 15000, tag: "Ch4灯芯×3/封印×3" },
-          { id: "alk-fine-5", name: "幽蛛黏液", maxBuyPrice: 8, budgetCop: 1500, tpPrice: 250, tpTurnover: 15000, tag: "Ch5灯芯/封印" },
-          { id: "alk-essence-5", name: "月影汞", maxBuyPrice: 15, budgetCop: 1200, tpPrice: 450, tpTurnover: 25000, tag: "Ch5灯芯/封印" },
-          { id: "alk-fine-4", name: "轻羽树胶", maxBuyPrice: 6, budgetCop: 800, tpPrice: 200, tpTurnover: 15000, tag: "Ch4战术辅剂" },
-          { id: "alk-common-5", name: "夜莲屑", maxBuyPrice: 6, budgetCop: 700, tpPrice: 150, tpTurnover: 15000, tag: "Ch5灯芯/封印" },
-          { id: "alk-essence-3", name: "霜盐晶", maxBuyPrice: 5, budgetCop: 700, tpPrice: 200, tpTurnover: 15000, tag: "Ch3炼金精粹" },
+          // 赛道 A：跨章顶级战术炼金卡脖子料（卖高落袋 60% 利润自动滚动复投其余地板标的，40% 归集锁金币！）
+          { id: "alk-fine-3", name: "雪蚕凝胶", maxBuyPrice: 12, budgetCop: 2000, tpPrice: 160, siphonPrice: 60, tpTurnover: 15000, tag: "Ch3灯芯×2/封印×2" },
+          { id: "alk-fine-2", name: "赤蜥脂", maxBuyPrice: 6, budgetCop: 1600, tpPrice: 200, siphonPrice: 120, tpTurnover: 15000, tag: "Ch2灰烬护炉" },
+          { id: "alk-common-4", name: "风絮粉", maxBuyPrice: 7, budgetCop: 1500, tpPrice: 120, siphonPrice: 80, tpTurnover: 15000, tag: "Ch4灯芯×3/封印×3" },
+          { id: "alk-fine-5", name: "幽蛛黏液", maxBuyPrice: 10, budgetCop: 1500, tpPrice: 250, siphonPrice: 150, tpTurnover: 15000, tag: "Ch5灯芯/封印" },
+          { id: "alk-essence-5", name: "月影汞", maxBuyPrice: 15, budgetCop: 1200, tpPrice: 450, siphonPrice: 450, tpTurnover: 25000, tag: "Ch5灯芯/封印" },
+          { id: "alk-fine-4", name: "轻羽树胶", maxBuyPrice: 8, budgetCop: 1000, tpPrice: 200, siphonPrice: 120, tpTurnover: 15000, tag: "Ch4战术辅剂" },
+          { id: "alk-common-5", name: "夜莲屑", maxBuyPrice: 6, budgetCop: 1000, tpPrice: 150, siphonPrice: 90, tpTurnover: 15000, tag: "Ch5灯芯/封印" },
+          { id: "alk-essence-3", name: "霜盐晶", maxBuyPrice: 9, budgetCop: 1000, tpPrice: 200, siphonPrice: 120, tpTurnover: 15000, tag: "Ch3炼金精粹" },
+          { id: "alk-essence-4", name: "岚息萃", maxBuyPrice: 6, budgetCop: 900, tpPrice: 200, siphonPrice: 120, tpTurnover: 15000, tag: "Ch4炼金精粹" },
+          { id: "alk-common-3", name: "霜蕨屑", maxBuyPrice: 3, budgetCop: 700, tpPrice: 60, siphonPrice: 40, tpTurnover: 15000, tag: "Ch3炼金基础" },
           // 赛道 B：高阶药水草药（紧跟 烬绒花 / 雪绒苔 的第4~5章下一棒）
-          { id: "mat-ch4-wind-leaf", name: "回风叶", maxBuyPrice: 5, budgetCop: 1000, tpPrice: 80, tpTurnover: 15000, tag: "Ch4高阶药草" },
-          { id: "mat-ch5-moon-mushroom", name: "月魄蕈", maxBuyPrice: 6, budgetCop: 1000, tpPrice: 100, tpTurnover: 15000, tag: "Ch5高阶药草" },
+          { id: "mat-ch4-wind-leaf", name: "回风叶", maxBuyPrice: 9, budgetCop: 1000, tpPrice: 80, siphonPrice: 55, tpTurnover: 15000, tag: "Ch4高阶药草" },
+          { id: "mat-ch5-moon-mushroom", name: "月魄蕈", maxBuyPrice: 10, budgetCop: 1000, tpPrice: 100, siphonPrice: 65, tpTurnover: 15000, tag: "Ch5高阶药草" },
         ];
         const AMBUSH_BY_ID = Object.fromEntries(AMBUSH_CATALOG.map(x => [x.id, x]));
         // 跨3神器精粹（赤硫精）：锁仓拿住主升浪，未冲到 ≥350铜绝不提前卖！
         const AMBUSH_HOLD_ONLY = {
-          "alk-essence-2": { id: "alk-essence-2", name: "赤硫精", tpPrice: 350, tpTurnover: 40000, tag: "Ch2跨3神器精粹" },
+          "alk-essence-2": { id: "alk-essence-2", name: "赤硫精", tpPrice: 350, siphonPrice: 350, tpTurnover: 40000, tag: "Ch2跨3神器精粹" },
         };
 
-        // 0-A2-1 v2.79.0 庄家控价慢卖引擎（利益最大化 · 绝不砸穿池子！）：
-        //  - 触发：价格 ≥ tpPrice 且 真实池铜 resCopper ≥ 4,500（或 24h 成交 ≥ tpTurnover）；
-        //  - 控价极小批：每批最多只卖当前池存量(resQty)的 7%（如雪蚕凝胶池量35 → 每次仅滴卖 2 个！池铜≥2.5万放宽到 10%）；
-        //  - 护盘防砸：单标的冷却 15 分钟，且若现价跌破上次卖价的 88%（除非 ≥3×tpPrice）则自动暂停等买盘把价格重新拉起来再卖！
-        //  - 保底核心仓：池铜 < 25,000 且未达 3×tpPrice 时硬留至少 50% 峰值筹码吃主升浪，把抽出的利润全部归集转金币！
+        // 0-A2-1 v2.80.0 双模掏空引擎（薄池脉冲先手切肉 + 买盘增量寄生抽水）+ 利润自动回流潜伏滚动池：
+        //  - 实时跟踪每标的池铜基线 baseResCopper（池铜被别人砸低时自动下移贴底，精准捕捉下一波新买家充钱增量）；
+        //  - 模式 A【薄池脉冲先手切肉】：价格 ≥ tpPrice 且池铜 ≥ 5,500，抢在散户砸穿前一把切走 ~30% 池量（抽走 ~21% 现金），绝不傻等 15 分钟！
+        //  - 模式 B【买盘增量寄生抽水】：价格 ≥ siphonPrice 且池铜净流入 ΔC ≥ 800 铜（相对 baseResCopper），按 x·y=k 精确反算卖出量，无痛吸走新增池铜的 55%，留 45% 继续推高池深！
+        //  - 滚动复利分配：每笔收割净落袋的 60% 自动充入 cfg.s1AmbushProfitPool 专款复投其余地板潜伏标的，40% 留作现金流与锁金币！
         if (!cfg.s1AmbushDrip || typeof cfg.s1AmbushDrip !== "object") cfg.s1AmbushDrip = {};
-        if (!didArb && !isPreLaunch && now - (runtime._lastSellHoldAt || 0) > 15000) {
-          const allTrackedAmbush = [...AMBUSH_CATALOG, ...Object.values(AMBUSH_HOLD_ONLY)];
+        if (typeof cfg.s1AmbushProfitPool !== "number" || !Number.isFinite(cfg.s1AmbushProfitPool)) {
+          const histHarvest = Object.values(cfg.s1AmbushDrip).reduce((a, r) => a + Number((r && r.totalCopper) || 0), 0);
+          cfg.s1AmbushProfitPool = Math.round(histHarvest * 0.50);
+          if (cfg.s1AmbushProfitPool > 0) saveConfig();
+        }
+        if (typeof cfg.s1AmbushReinvested !== "number" || !Number.isFinite(cfg.s1AmbushReinvested)) cfg.s1AmbushReinvested = 0;
+
+        const allTrackedAmbush = [...AMBUSH_CATALOG, ...Object.values(AMBUSH_HOLD_ONLY)];
+        // 每轮刷新各标的池铜基准线：首次记录当前池铜；若池铜被别人砸低，立刻下移基准线以便捕捉下次真实买盘净流入
+        let baseMoved = false;
+        for (const meta of allTrackedAmbush) {
+          const p = byId[meta.id];
+          if (!p || !p.hasLiquidity) continue;
+          const resCop = Math.round(Number(p.resCopper || 0));
+          const held = invList.find(x => x.id === meta.id);
+          const rec = cfg.s1AmbushDrip[meta.id];
+          if (held && held.qty > 0) {
+            if (!rec) {
+              cfg.s1AmbushDrip[meta.id] = { peakQty: held.qty, lastSellAt: 0, lastSellPrice: 0, totalSold: 0, totalCopper: 0, baseResCopper: resCop };
+              baseMoved = true;
+            } else {
+              if (held.qty > (rec.peakQty || 0)) { rec.peakQty = held.qty; baseMoved = true; }
+              if (typeof rec.baseResCopper !== "number" || !Number.isFinite(rec.baseResCopper) || resCop < rec.baseResCopper) {
+                rec.baseResCopper = resCop;
+                baseMoved = true;
+              }
+            }
+          }
+        }
+        if (baseMoved) saveConfig();
+
+        if (!didArb && !isPreLaunch && now - (runtime._lastSellHoldAt || 0) > 12000) {
           for (const meta of allTrackedAmbush) {
             const held = invList.find(x => x.id === meta.id);
             const p = byId[meta.id];
             if (!held || held.qty <= 0 || !p || !p.hasLiquidity) continue;
             const resCop = Number(p.resCopper || 0);
             const resQ = Number(p.resQty || 0);
-            if (p.price < meta.tpPrice) continue;
-            if (resCop < 4500 && (p.turnover || 0) < meta.tpTurnover) continue;
-            const dripRec = cfg.s1AmbushDrip[meta.id] || { peakQty: held.qty, lastSellAt: 0, lastSellPrice: 0, totalSold: 0, totalCopper: 0 };
-            if (held.qty > (dripRec.peakQty || 0)) dripRec.peakQty = held.qty;
-            // 同标的冷却 15 分钟（大资金涌入池铜≥25K 时缩短为 6 分钟），给买盘回流抬价留足空间！
-            const dripCdMs = resCop >= 25000 ? 360000 : 900000;
-            if (now - Math.max(dripRec.lastSellAt || 0, runtime._arbCooldowns["ambush_tp:" + meta.id] || 0) < dripCdMs) continue;
-            // 控价护盘：若价格跌破上次卖价的 88% 且未超 3×tpPrice，暂停卖出等市场买盘拉回再滴卖！
-            if (dripRec.lastSellPrice > 0 && p.price < dripRec.lastSellPrice * 0.88 && p.price < meta.tpPrice * 3) continue;
+            if (resQ <= 0 || resCop < 3500) continue;
+            const dripRec = cfg.s1AmbushDrip[meta.id] || { peakQty: held.qty, lastSellAt: 0, lastSellPrice: 0, totalSold: 0, totalCopper: 0, baseResCopper: Math.round(resCop) };
+            const lastAt = Math.max(dripRec.lastSellAt || 0, runtime._arbCooldowns["ambush_tp:" + meta.id] || 0);
             const deepPool = resCop >= 25000 || p.price >= meta.tpPrice * 3;
-            const moonKeep = p.price >= meta.tpPrice * 4 ? 0 : (deepPool ? Math.floor(dripRec.peakQty * 0.15) : Math.floor(dripRec.peakQty * 0.50));
+            const moonKeep = p.price >= meta.tpPrice * 4 ? 0 : (deepPool ? Math.floor((dripRec.peakQty || held.qty) * 0.15) : Math.floor((dripRec.peakQty || held.qty) * 0.35));
             const sellable = Math.max(0, held.qty - moonKeep);
             if (sellable <= 0) continue;
-            const dripPct = deepPool ? 0.10 : 0.07;
-            const poolSafeCap = resQ > 0 ? Math.max(1, Math.floor(resQ * dripPct)) : 2;
-            const sellQty = Math.min(sellable, poolSafeCap);
-            const estGross = resQ > 0 ? Math.round(0.90 * resCop * sellQty / (resQ + sellQty)) : Math.round(p.price * sellQty * 0.90);
-            if (sellQty >= 1 && estGross >= 180) {
-              runtime._lastArbAt = now;
-              runtime._lastSellHoldAt = now;
-              log(`💧 [控价慢卖兑现] ${meta.name}(${meta.tag}) 现价 ${Math.round(p.price)} 铜（池铜 ${Math.round(resCop)} · 池量 ${Math.round(resQ)}），微批滴卖 ×${sellQty}/${held.qty}（≤${Math.round(dripPct * 100)}%池深护价 · 预计实得 +${estGross} 铜）！`);
-              const ok = await executeResourceTradeDOM(ctx, meta.id, meta.name, "sell", sellQty);
-              if (ok) {
-                runtime.marketData.tradeCount++;
-                ledger.sellCopper += estGross;
-                ledger.arbProfit += estGross;
-                dripRec.lastSellAt = now;
-                dripRec.lastSellPrice = Math.round(p.price);
-                dripRec.totalSold = (dripRec.totalSold || 0) + sellQty;
-                dripRec.totalCopper = (dripRec.totalCopper || 0) + estGross;
-                cfg.s1AmbushDrip[meta.id] = dripRec;
-                saveConfig();
-                triggerBeep("控价慢卖落袋");
-                log(`✅ [控价慢卖落袋] ${meta.name} ×${sellQty} 实得约 +${estGross} 铜（该标的累计已收回 +${dripRec.totalCopper} 铜，剩 ${held.qty - sellQty} 个护价继续吃大肉）！`);
-              } else {
-                runtime._arbCooldowns["ambush_tp:" + meta.id] = now;
-              }
-              didArb = true;
-              break;
+
+            let mode = "";
+            let sellQty = 0;
+            let modeNote = "";
+            const baseCop = Number(dripRec.baseResCopper || resCop);
+            const inflow = resCop - baseCop;
+            const siphonMin = Number(meta.siphonPrice || meta.tpPrice);
+
+            // 模式 A：薄池脉冲先手切肉（价格冲到 ≥ tpPrice 且池铜 ≥ 5,500，抢在散户砸穿前切走 22%~30% 池量！）
+            if (p.price >= meta.tpPrice && resCop >= 5500 && now - lastAt >= 360000) {
+              const skimPct = deepPool ? 0.22 : 0.30;
+              sellQty = Math.min(sellable, Math.max(1, Math.floor(resQ * skimPct)));
+              mode = "SKIM";
+              modeNote = `脉冲先手切肉(≤${Math.round(skimPct * 100)}%池量抢跑)`;
+            } else if (p.price >= siphonMin && inflow >= 800 && now - lastAt >= 90000) {
+              // 模式 B：买盘增量寄生抽水（实时捕捉新买家打进来的真铜钱 ΔC，精准吸走 55% 新增池铜，绝不砸穿老底池！）
+              const targetCop = Math.min(resCop * 0.22, inflow * 0.55);
+              const exactQty = Math.floor((resQ * targetCop) / Math.max(1, resCop - targetCop));
+              const capQty = Math.max(1, Math.floor(resQ * 0.18));
+              sellQty = Math.min(sellable, capQty, exactQty);
+              mode = "SIPHON";
+              modeNote = `买盘增量抽水(新流入+${Math.round(inflow)}铜·吸55%)`;
             }
+
+            if (!mode || sellQty < 1) continue;
+            const poolOutGross = (resCop * sellQty) / (resQ + sellQty);
+            const estGross = Math.round(0.90 * poolOutGross);
+            if (estGross < 180) continue;
+
+            runtime._lastArbAt = now;
+            runtime._lastSellHoldAt = now;
+            log(`💧 [${mode === "SKIM" ? "脉冲先手切肉" : "买盘增量抽水"}] ${meta.name}(${meta.tag}) 现价 ${Math.round(p.price)} 铜（池铜 ${Math.round(resCop)} · 池量 ${Math.round(resQ)}），${modeNote} → 卖 ×${sellQty}/${held.qty}（预计实得 +${estGross} 铜）！`);
+            const ok = await executeResourceTradeDOM(ctx, meta.id, meta.name, "sell", sellQty);
+            if (ok) {
+              runtime.marketData.tradeCount++;
+              ledger.sellCopper += estGross;
+              ledger.arbProfit += estGross;
+              const reinvestAdd = Math.round(estGross * 0.60);
+              cfg.s1AmbushProfitPool = Math.round((cfg.s1AmbushProfitPool || 0) + reinvestAdd);
+              dripRec.lastSellAt = now;
+              dripRec.lastSellPrice = Math.round(p.price);
+              dripRec.totalSold = (dripRec.totalSold || 0) + sellQty;
+              dripRec.totalCopper = (dripRec.totalCopper || 0) + estGross;
+              dripRec.baseResCopper = Math.max(0, Math.round(resCop - poolOutGross));
+              cfg.s1AmbushDrip[meta.id] = dripRec;
+              saveConfig();
+              triggerBeep(mode === "SKIM" ? "脉冲切肉落袋" : "买盘抽水落袋");
+              log(`✅ [掏空落袋→滚雪球] ${meta.name} ×${sellQty} 实得 +${estGross} 铜（60%=+${reinvestAdd} 铜注入潜伏复投池[余额 ${cfg.s1AmbushProfitPool} 铜]继续扫其余地板货，40% 留现金/锁金币；该标累计收回 +${dripRec.totalCopper} 铜，剩 ${held.qty - sellQty} 个）！`);
+            } else {
+              runtime._arbCooldowns["ambush_tp:" + meta.id] = now;
+            }
+            didArb = true;
+            break;
           }
         }
 
@@ -6452,7 +6504,8 @@ async function pollMarketData(ctx) {
         if (!cfg.s1AmbushSpent || typeof cfg.s1AmbushSpent !== "object") cfg.s1AmbushSpent = {};
         const totalAmbushSpent = Object.values(cfg.s1AmbushSpent).reduce((a, b) => a + Number(b || 0), 0);
         const totalAmbushCap = AMBUSH_CATALOG.reduce((a, x) => a + x.budgetCop, 0);
-        const lockKeepCop = totalAmbushSpent < totalAmbushCap ? 3200 : 2600;
+        const profitPoolNow = Math.max(0, Number(cfg.s1AmbushProfitPool || 0));
+        const lockKeepCop = (totalAmbushSpent < totalAmbushCap ? 3200 : 2600) + Math.min(3000, profitPoolNow);
         const minGoldUnitCost = goldPrice > 0 ? Math.ceil(goldPrice * 0.02 * 1.15) : Infinity;
 
         // 维护金/能比价滚动中枢（每 60 秒采样 1 次，最多保留 120 个点 ≈ 近 2 小时）
@@ -6560,29 +6613,43 @@ async function pollMarketData(ctx) {
           }
         }
 
-        // 策略 0-AMBUSH（v2.78.0 跨章节时间差·地板价防滑点慢吸潜伏仓 + 低金保护 GOLD<0.08 优先保电路冲 Lv.20）：
-        //  - 专吃全服推进章节的供给断层（Tier1 重仓 1,200~2,000 铜/标的，Tier2 配 700~1,000 铜/标的，命中 1~2 个即可直接翻倍全账金币！）
-        //  - 严格反滑点纪律：单笔最多只吃当前池子库存(resQty)的 12% 且 ≤150 铜，同标的冷却 5 分钟，绝不自己拉飞价格！
-        //  - 低金护城河：流动金币 < 0.08 金且铜钱 < 3,500 时暂停新加仓，先把流动铜留给电路能量稳冲 Lv.20！
+        // 策略 0-AMBUSH（v2.80.0 双电源滚动潜伏引擎：本金通道 + 卖高利润复投通道「以涨养潜」）：
+        //  - 电源 A（本金通道）：流动金币 ≥ 0.08 或铜钱 ≥ 3,500 且未达初始总配额；
+        //  - 电源 B（卖高复投通道）：从已暴涨标的卖出的 60% 利润进入 cfg.s1AmbushProfitPool，不受低金限制，专款滚投其余地板潜伏货（单标上限弹性放宽至 2.5×）！
+        //  - 严守双底线：永远留足 ≥ 850 铜保底能量，单笔 ≤ 12% 池量防滑点、同标 5 分钟冷却、绝不追高超 maxBuyPrice！
         const goldBalForAmbush = Number(runtime.marketData.goldBalance ?? 0);
-        const ambushCashReady = (goldBalForAmbush >= 0.08) || (curCop >= 3500);
-        runtime.marketData.ambushSummary = { spent: Math.round(totalAmbushSpent), cap: totalAmbushCap, targets: AMBUSH_CATALOG.length, pausedLowGold: !ambushCashReady };
-        if (!didArb && !isPreLaunch && !isFinal5h && ambushCashReady && realEnergy >= 6 && curCop >= 900 && totalAmbushSpent < totalAmbushCap && now - (runtime._lastAmbushBuyAt || 0) > 15000) {
-          // 优先买已投入占比最低、价格最低的未达上限标的（均衡分散吸筹）
+        const ambushHarvestTotal = Object.values(cfg.s1AmbushDrip || {}).reduce((a, r) => a + Number((r && r.totalCopper) || 0), 0);
+        const useProfitPool = profitPoolNow >= 30 && curCop >= 980;
+        const useBaseBudget = ((goldBalForAmbush >= 0.08) || (curCop >= 3500)) && totalAmbushSpent < totalAmbushCap && curCop >= 900;
+        const ambushCashReady = useProfitPool || useBaseBudget;
+        runtime.marketData.ambushSummary = {
+          spent: Math.round(totalAmbushSpent),
+          cap: totalAmbushCap,
+          targets: AMBUSH_CATALOG.length,
+          pausedLowGold: !ambushCashReady,
+          harvestTotal: Math.round(ambushHarvestTotal),
+          profitPool: Math.round(profitPoolNow),
+          reinvested: Math.round(cfg.s1AmbushReinvested || 0),
+        };
+        if (!didArb && !isPreLaunch && !isFinal5h && ambushCashReady && (realEnergy >= 4 || curCop >= 1800) && now - (runtime._lastAmbushBuyAt || 0) > 15000) {
+          // 优先买已投入占比最低、单价最便宜的地板潜伏标的（均衡滚雪球吸筹）
           const ambushCands = [];
+          const keepFloor = useProfitPool ? 850 : 750;
+          const spendableCop = useProfitPool ? Math.min(profitPoolNow, Math.max(0, curCop - keepFloor)) : Math.max(0, curCop - keepFloor);
           for (const item of AMBUSH_CATALOG) {
             const p = byId[item.id];
             if (!p || !p.hasLiquidity || p.price <= 0 || p.price > item.maxBuyPrice) continue;
             const spent = Number(cfg.s1AmbushSpent[item.id] || 0);
-            const remain = item.budgetCop - spent;
+            const effBudget = useProfitPool ? Math.round(item.budgetCop * 2.5) : item.budgetCop;
+            const remain = effBudget - spent;
             if (remain < 8) continue;
             if (now - (runtime._arbCooldowns["amb:" + item.id] || 0) < 300000) continue;
             const resCapQty = p.resQty > 0 ? Math.floor(p.resQty * 0.12) : 60;
-            const batchCop = Math.min(150, remain, Math.max(0, curCop - 750));
+            const batchCop = Math.min(180, remain, spendableCop);
             const qty = Math.min(resCapQty, Math.floor(batchCop / (p.price * 1.12)));
             const estCost = Math.round(qty * p.price * 1.12);
             if (qty >= 1 && estCost >= 5) {
-              ambushCands.push({ item, p, spent, pct: spent / item.budgetCop, qty, estCost });
+              ambushCands.push({ item, p, spent, effBudget, pct: spent / Math.max(1, item.budgetCop), qty, estCost });
             }
           }
           ambushCands.sort((a, b) => (a.pct - b.pct) || (a.p.price - b.p.price));
@@ -6591,16 +6658,21 @@ async function pollMarketData(ctx) {
             runtime._lastArbAt = now;
             runtime._lastAmbushBuyAt = now;
             runtime._arbCooldowns["amb:" + pick.item.id] = now;
-            log(`🎯 [后期卡脖子料慢吸] ${pick.item.name}(${pick.item.tag}) 现价 ${pick.p.price.toFixed(2)} 铜（≤${pick.item.maxBuyPrice}铜地板），防滑点(≤12%池深)吸筹 ×${pick.qty}（约 ${pick.estCost} 铜 · 已投 ${Math.round(pick.spent)}/${pick.item.budgetCop} 铜）！`);
+            const srcTag = useProfitPool ? `卖高利润滚动复投[弹药 ${Math.round(profitPoolNow)} 铜]` : `初始潜伏配额`;
+            log(`🎯 [地板潜伏慢吸·${srcTag}] ${pick.item.name}(${pick.item.tag}) 现价 ${pick.p.price.toFixed(2)} 铜（≤${pick.item.maxBuyPrice}铜地板），防滑点(≤12%池深)吸筹 ×${pick.qty}（约 ${pick.estCost} 铜 · 已投 ${Math.round(pick.spent)}/${pick.effBudget} 铜）！`);
             const ok = await executeResourceTradeDOM(ctx, pick.item.id, pick.item.name, "buy", pick.qty);
             if (ok) {
               runtime.marketData.tradeCount++;
               ledger.buyCopper += pick.estCost;
               cfg.s1AmbushSpent[pick.item.id] = Math.round((pick.spent + pick.estCost) * 10) / 10;
+              if (useProfitPool) {
+                cfg.s1AmbushProfitPool = Math.max(0, Math.round((cfg.s1AmbushProfitPool || 0) - pick.estCost));
+                cfg.s1AmbushReinvested = Math.round((cfg.s1AmbushReinvested || 0) + pick.estCost);
+              }
               saveConfig();
-              log(`✅ [慢吸潜伏成交] ${pick.item.name} ×${pick.qty} 入库锁仓（目标 ≥${pick.item.tpPrice} 铜放量兑现转金币）！`);
+              log(`✅ [地板潜伏成交] ${pick.item.name} ×${pick.qty} 入库锁仓（目标 ≥${pick.item.tpPrice} 铜先手切肉/增量抽水${useProfitPool ? ` · 剩余复投弹药 ${cfg.s1AmbushProfitPool} 铜` : ""}）！`);
             } else {
-              log(`ℹ [慢吸潜伏未确认] ${pick.item.name} 本轮跳过，10 分钟后再试`);
+              log(`ℹ [地板潜伏未确认] ${pick.item.name} 本轮跳过，5 分钟后再试`);
             }
             didArb = true;
           }
