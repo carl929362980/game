@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.78.3";
+const VER = "2.78.4";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -867,37 +867,43 @@ async function autoPrepareAndSalvage(ctx) {
             saveConfig();
             continue;
           }
-          if (step1.status !== "ready" || !step1.branchKey) continue;
-          try {
-            const btnLoc = page.locator(`button[data-career-branch="${step1.branchKey}"]`).first();
-            await btnLoc.scrollIntoViewIfNeeded({ timeout: 2000 }).catch(() => {});
-            await btnLoc.click({ timeout: 2500 });
-          } catch (e) {
+          if (step1.status !== "ready" || !step1.branchKey) {
+            log(`ℹ [Lv.20转职跳过] ${h.name}(${h.className}) 状态=${step1.status} (${step1.bTxt || "-"})`);
             continue;
           }
-          await page.waitForTimeout(550);
-          // 核验二次确认框（严格禁止出现 重置书 / 金币 / 改修 扣费！）
+          const clickedBranch = await page.evaluate((bk) => {
+            const b = document.querySelector(`button[data-career-branch="${bk}"]`);
+            if (!b || b.disabled) return false;
+            try { b.scrollIntoView({ block: "center" }); } catch (e) { }
+            b.click();
+            return true;
+          }, step1.branchKey);
+          if (!clickedBranch) continue;
+          await page.waitForTimeout(650);
+          // 核验二次确认框（仅拦截真正扣费「需要消耗重置书 / 消耗N金币」，不误拦「首次免费，后续改修需重置书」提示语！）
           const confirmedCls = await page.evaluate(() => {
             const btns = Array.from(document.querySelectorAll("button")).filter(b => !b.disabled && !b.hidden && b.getBoundingClientRect().width > 0);
-            const okBtn = btns.find(b => /^(确认转职|确认选择|确认操作|确认|确定)$/.test((b.textContent || "").trim()));
-            if (!okBtn) return "direct";
+            const okBtn = btns.find(b => /^(确认转职|确认选择|确认操作|确认|确定)(\s*[·(（].*)?$/.test((b.textContent || "").trim()));
+            if (!okBtn) return { res: "direct", txt: "" };
             const dlg = okBtn.closest('[role="dialog"], .modal, .dialog, section, div');
-            const txt = (dlg && dlg.textContent) || "";
-            if (/重置书|消耗.*金币|改修费用/.test(txt)) {
+            const txt = ((dlg && dlg.textContent) || "").replace(/\s+/g, " ").trim().slice(0, 120);
+            if (/需要消耗.*重置书|消耗\s*[1-9]\d*.*(?:重置书|金币)/.test(txt)) {
               const cancelBtn = btns.find(b => /^(取消|返回)$/.test((b.textContent || "").trim()));
               if (cancelBtn) cancelBtn.click();
-              return "blocked_cost";
+              return { res: "blocked_cost", txt };
             }
             okBtn.click();
-            return "confirmed";
+            return { res: "confirmed", txt };
           });
-          await page.waitForTimeout(750);
+          await page.waitForTimeout(800);
           await dismissConfirmPopup(false);
-          if (confirmedCls === "confirmed" || confirmedCls === "direct") {
+          if (confirmedCls.res === "confirmed" || confirmedCls.res === "direct") {
             cfg.s1ClassChosen[h.id] = h.className;
             saveConfig();
             advancedAny = true;
-            log(`🌟 [Lv.20全自动转职成功] ${h.name} 已自动转职为「${h.className}」！立刻同步学习新职业招式与换装！`);
+            log(`🌟 [Lv.20全自动转职成功] ${h.name} 已自动转职为「${h.className}」（${confirmedCls.res}）！立刻同步学习新职业招式与换装！`);
+          } else {
+            log(`⚠ [Lv.20转职拦截] ${h.name} → ${h.className} 被安全拦截（${confirmedCls.res}：${confirmedCls.txt}）`, "WARN");
           }
         }
         if (advancedAny) {
