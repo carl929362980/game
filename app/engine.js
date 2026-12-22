@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.81.0";
+const VER = "2.81.1";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -2781,10 +2781,38 @@ async function stepFSM(ctx) {
     }
 
     if (!s.playing) {
+      // v2.81.1 刷新重连后若已保持登录态（右上角非「连接钱包」且无登录/人机弹窗），自动点击 #start-button「开始冒险」恢复挂机！
+      const nowIntro = Date.now();
+      if (nowIntro - (runtime._lastIntroResumeAt || 0) > 12000 && (runtime._introResumeTries || 0) < 4) {
+        const resumed = await page.evaluate(() => {
+          const intro = document.getElementById("intro");
+          const btn = document.getElementById("start-button");
+          if (!intro || intro.hidden || !btn || btn.disabled) return { ok: false, reason: "no_btn" };
+          const r = btn.getBoundingClientRect();
+          if (r.width <= 0 || r.height <= 0) return { ok: false, reason: "hidden" };
+          const loginBtn = document.getElementById("site-layout-open");
+          const loginTxt = loginBtn ? (loginBtn.textContent || "").trim() : "";
+          const isLoggedIn = !!(loginTxt && !/连接钱包|Connect/i.test(loginTxt));
+          const hasWalletModal = !!document.querySelector('[role="dialog"]:not([hidden]), .wallet-modal:not([hidden]), .ew-human-check:not([hidden])');
+          if (!isLoggedIn || hasWalletModal) return { ok: false, reason: isLoggedIn ? "modal_open" : "not_logged_in", loginTxt };
+          btn.click();
+          return { ok: true, loginTxt };
+        });
+        if (resumed && resumed.ok) {
+          runtime._lastIntroResumeAt = nowIntro;
+          runtime._introResumeTries = (runtime._introResumeTries || 0) + 1;
+          runtime.fsm = "RECOVER";
+          runtime.status = "🔄 刷新后检测到已登录，自动点击「开始冒险」重进游戏…";
+          log(`🔄 [断线重连自愈] 检测到已登录（${resumed.loginTxt}），自动点击「开始冒险」重回游戏！`);
+          return;
+        }
+      }
       runtime.fsm = "WAIT_LOGIN";
       runtime.alertLevel = "normal";
       runtime.status = "⏳ 等待在游戏窗口完成扫码登录…";
       return;
+    } else {
+      runtime._introResumeTries = 0;
     }
 
     if (s.autoReconnecting) {
@@ -3225,12 +3253,13 @@ async function stepFSM(ctx) {
             buyBtn.click();
             return "buy";
           }
-          const aiBtn = btns.find(b => !b.disabled && /手动.*队友.*AI.*继续出征|继续出征/.test((b.textContent || "").trim()));
-          if (aiBtn) {
-            aiBtn.click();
-            return "ai";
+          // v2.81.1 严禁在 0 能量时点「手动 + 队友 AI 继续出征」（主控挂机不动会白白卡死 25 分钟超时！），改点取消回城等铜钱/经商买能量！
+          const cancelBtn = btns.find(b => !b.disabled && /^(取消|关闭|返回|暂不|×|✕)$/.test((b.textContent || "").trim()));
+          if (cancelBtn) {
+            cancelBtn.click();
+            return "cancel";
           }
-          return "";
+          return "cancel";
         }, (runtime._energyBuyFailStreak || 0) >= 3);
 
         if (res === "buy") {
@@ -3257,13 +3286,14 @@ async function stepFSM(ctx) {
             log("⚡ 检测到「电路能量不足」弹窗，已自动点击「直接购买 → 确认交易」补满电路能量！");
           } else {
             runtime._energyBuyFailStreak = (runtime._energyBuyFailStreak || 0) + 1;
-            log(`⚠ 点击「直接购买」后 3s 未出现确认框（连续第 ${runtime._energyBuyFailStreak} 次），稍后重试或兜底`, "WARN");
+            log(`⚠ 点击「直接购买」后 3s 未出现确认框（连续第 ${runtime._energyBuyFailStreak} 次），稍后重试或回城等铜`, "WARN");
           }
-        } else if (res === "ai") {
+        } else if (res === "cancel") {
           runtime._energyBuyFailStreak = 0;
-          runtime.enteringUntil = now + 6000;
-          runtime._enteredManualAt = now;
-          log("⚡ 检测到「电路能量不足」且无法购买，自动点击「手动 + 队友 AI 继续出征」不卡死！");
+          await closeWorkspaceModals(page);
+          runtime.enteringUntil = now + 45000;
+          runtime.status = "⚡ 电路能量不足且铜钱不够买能量，暂回城挂经商等铜钱恢复后再自动出征…";
+          log("⚡ 检测到「电路能量不足」且铜钱暂不够买能量，已放弃无能量手动进图（防卡死 25 分钟），45s 内先回城跑经商凑铜！");
         }
       }
       return;
