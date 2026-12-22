@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.77.0";
+const VER = "2.77.1";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -3809,18 +3809,36 @@ async function stepFSM(ctx) {
             }
           }
         } else if (cfg.autoDynFarm !== false && curChapIdx >= 1 && !runtime._easyGearWinsLeft) {
-          // 判定 1：每晚 20:30~21:45 偷已通关低章的「<3人空榜赏金」(≥800铜)
+          // 判定 1（v2.77.1 源码级赏金资格门禁）：每晚 20:30~21:45 偷「<3人空榜赏金」(≥800铜)
+          //  严格读取官方 #regional-boss[data-bounty-destinations] 服务端实时资格（过滤 overlevel 超等级上限 / underlevel / locked），绝不白打无排名资格的赏金！
           const dB = new Date();
           const hhmm = dB.getHours() * 100 + dB.getMinutes();
           const dayKey = dB.toISOString().slice(0, 10);
           const sniped = (cfg.s1BountySnipedDate === dayKey && Array.isArray(cfg.s1BountySnipedRooms)) ? cfg.s1BountySnipedRooms : [];
           const bGems = (runtime.marketData && Array.isArray(runtime.marketData.bountyGems)) ? runtime.marketData.bountyGems : [];
           const roomToChap = (rm) => rm <= 8 ? 1 : (rm <= 40 ? Math.floor((rm - 9) / 4) + 2 : 10);
+          const bountyDestMeta = await page.evaluate(() => {
+            const boss = document.getElementById("regional-boss");
+            if (!boss || !boss.dataset || !boss.dataset.bountyDestinations) return null;
+            try {
+              const list = JSON.parse(boss.dataset.bountyDestinations || "[]");
+              return { level: Number(boss.dataset.bountyLevel || 0), list };
+            } catch (e) { return null; }
+          });
+          if (bountyDestMeta && Array.isArray(bountyDestMeta.list) && bountyDestMeta.list.length > 0) {
+            runtime._bountyDestMap = Object.fromEntries(bountyDestMeta.list.map(d => [String(d.id), d]));
+            if (bountyDestMeta.level > 0) runtime._bountySquadLv = bountyDestMeta.level;
+          }
           if (hhmm >= 2030 && hhmm <= 2145) {
-            // v2.71.3 偷空榜防翻车门禁：困难空榜必须全队均级 ≥ 章节×10+10（如第1章困难需 Lv.20+）才自动偷；普通/简单空榜稳过即可偷！
+            const destMap = runtime._bountyDestMap || {};
+            const squadLvForBounty = runtime._bountySquadLv || curAvgLv || 0;
             const openB = bGems.find(g => {
               const ch = roomToChap(Number(g.room));
-              if (g.count >= 3 || g.estShare < 800 || ch > curChapIdx || sniped.includes(String(g.room))) return false;
+              if (g.count >= 3 || g.estShare < 800 || ch > (curChapIdx + 1) || sniped.includes(String(g.room))) return false;
+              const dest = destMap[String(g.room)];
+              if (dest && dest.reason) return false; // 服务端明确判定 overlevel/underlevel/locked → 绝不白打！
+              if (g.maxLv && squadLvForBounty > 0 && squadLvForBounty > Number(g.maxLv)) return false;
+              if (!dest && ch === (curChapIdx + 1)) return false; // 未核实资格时仅限已通关低章
               if ((g.mode || "normal") === "hard" && curAvgLv < ch * 10 + 10) return false;
               return true;
             });
@@ -3834,9 +3852,9 @@ async function stepFSM(ctx) {
                 runsLeft: 1,
                 returnChapIdx: curChapIdx,
                 prevDiff: cfg.difficulty,
-                reason: `22:00空榜赏金 ${openB.mapName}[${openB.mode}] ${openB.count}/3人 ≈+${openB.estShare}铜`,
+                reason: `22:00合资格空榜赏金 ${openB.mapName}[${openB.mode}] ${openB.count}/3人 ≈+${openB.estShare}铜`,
               };
-              log(`🏆 [自动偷空榜启动] 发现稳过低章空榜：${runtime.activeFarmTask.reason}！打完 1 把立刻回主线章！`);
+              log(`🏆 [自动偷空榜启动] 服务端核验合资格且稳过：${runtime.activeFarmTask.reason}！打完 1 把立刻回主线章！`);
               return;
             }
           }
