@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.78.1";
+const VER = "2.78.2";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -1648,23 +1648,26 @@ async function autoPrepareAndSalvage(ctx) {
           });
           await page.waitForTimeout(350);
 
-          // v2.58.1 二章装回收保护：Lv.22 前最多只回收 ≤ Lv.9 的第 1 章旧装（防止 Lv.17 时把 2-1 刚掉的 Lv.10~11 武器/副手误当低级装回收掉！）
-          const teamLvsS = (ctx.runtime.snap && Array.isArray(ctx.runtime.snap.heroLvs) && ctx.runtime.snap.heroLvs.length > 0) ? ctx.runtime.snap.heroLvs : [15];
+          // v2.78.2 根治 300/300 清不掉的死锁 Bug！
+          //  - 此前 v2.58.1 在 Lv.<22 时把 #bag-level-max 硬锁死为 9，导致第 2 章掉落的 200+ 件 Lv.10~18 白/绿垃圾装全被过滤掉永远清不掉！
+          //  - 整备阶段已经跑完官方「一键配装」，4 人能穿的好装都已穿在身上（已穿戴装备系统自动免疫回收）；
+          //  - 因此：未穿戴白装/绿装一律不设等级上限(清空 #bag-level-max)全部清干净；仅蓝装设上限(队均-3级)保留近等级蓝装备战 Lv.20 转职！
+          const teamLvsS = (ctx.runtime.snap && Array.isArray(ctx.runtime.snap.heroLvs) && ctx.runtime.snap.heroLvs.length > 0) ? ctx.runtime.snap.heroLvs : [Math.round(ctx.runtime.lastKnownAvgLv || 18)];
           const maxLvS = Math.max(...teamLvsS);
-          const safeMaxSalvageLv = maxLvS < 22 ? Math.min(9, Math.max(7, maxLvS - 6)) : (maxLvS < 30 ? Math.max(11, maxLvS - 6) : 0);
-          if (safeMaxSalvageLv > 0) {
-            await page.evaluate((capLv) => {
+          const setBagLevelMax = async (capStr) => {
+            await page.evaluate((val) => {
               const inp = document.querySelector("#bag-level-max");
-              if (inp && !inp.disabled) {
+              if (inp && !inp.disabled && String(inp.value || "") !== String(val)) {
                 const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")?.set;
-                if (setter) setter.call(inp, String(capLv));
-                else inp.value = String(capLv);
+                if (setter) setter.call(inp, String(val));
+                else inp.value = String(val);
                 inp.dispatchEvent(new Event("input", { bubbles: true }));
                 inp.dispatchEvent(new Event("change", { bubbles: true }));
               }
-            }, safeMaxSalvageLv);
-            await page.waitForTimeout(250);
-          }
+            }, capStr);
+            await page.waitForTimeout(500); // native-client.mjs 对 #bag-level-max 有 250ms 防抖 + 远程渲染，等 500ms 确保生效！
+          };
+          await setBagLevelMax("");
 
           // v2.54.0 绑定 Playwright 原生 confirm 弹窗自动确认器（只放行「回收/出售/确认/批量」，严禁放行「丢弃/销毁/删除角色」！）
           // 根治此前 Playwright 默认取消 window.confirm() 导致 #multi-sale-submit「回收 · 2.27K 铜钱」静默失败、111件绿装反复假清理的致命漏钱 Bug！
@@ -1727,20 +1730,12 @@ async function autoPrepareAndSalvage(ctx) {
             if (!setOk) break;
             await page.waitForTimeout(450);
 
-            // 蓝装保护更严：仅回收比队均低 ≥6 级的彻底淘汰低级蓝装（例如 16 级只收 ≤10 级旧蓝装，绝不误收高阶二章蓝装！）
-            if (rar === "rare" && safeMaxSalvageLv > 0) {
-              const blueCap = Math.max(6, maxLvS - 6);
-              await page.evaluate((capLv) => {
-                const inp = document.querySelector("#bag-level-max");
-                if (inp && !inp.disabled) {
-                  const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")?.set;
-                  if (setter) setter.call(inp, String(capLv));
-                  else inp.value = String(capLv);
-                  inp.dispatchEvent(new Event("input", { bubbles: true }));
-                  inp.dispatchEvent(new Event("change", { bubbles: true }));
-                }
-              }, blueCap);
-              await page.waitForTimeout(250);
+            // 蓝装保护：未穿戴蓝装仅回收 ≤ (队均-3) 级的淘汰蓝装（保留近等级蓝装供 Lv.20 转职换装）；白/绿装清空上限全部清净！
+            if (rar === "rare") {
+              const blueCap = Math.max(8, maxLvS - 3);
+              await setBagLevelMax(String(blueCap));
+            } else {
+              await setBagLevelMax("");
             }
 
             // 点击 #multi-sale-all（用真实鼠标点击全选当前品质的可回收装备）
