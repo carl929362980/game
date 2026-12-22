@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.80.0";
+const VER = "2.81.0";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -4884,6 +4884,149 @@ async function executeSeedEmptyPoolDOM(ctx, assetId, assetName, assetQty, copper
   }
 }
 
+// v2.81.0 统一 AMM 做市引擎（添加/撤回流动性 · 实机核验 0-PASS 完全开放 + 5% LP 双向手续费分红）
+async function executeLpManageDOM(ctx, assetId, assetName, mode, amount) {
+  const { page, runtime, log } = ctx;
+  if (runtime._tickBusy || runtime.tradingLock || (runtime.snap && runtime.snap.captchaOpen)) return { ok: false, reason: "busy" };
+  runtime.tradingLock = true;
+  try {
+    const readPoolShares = async () => {
+      return await page.evaluate(async (id) => {
+        try {
+          const r = await fetch("/api/resource-market?market=resource&asset=" + encodeURIComponent(id), { credentials: "same-origin", cache: "no-store" });
+          if (!r.ok) return null;
+          const j = await r.json();
+          const p = j.pool || (Array.isArray(j.pools) ? j.pools.find(x => x.id === id) : null);
+          const u = Math.max(1, Number((p && p.unit) || 10000));
+          return {
+            myShares: Number((p && p.myShares) || 0),
+            totalShares: Number((p && p.shares) || 0),
+            resCopper: Number((p && p.copper) || 0) / u,
+            resQty: Number((p && p.resource) || 0) / u,
+            price: Number((p && p.price) || 0),
+            copper: Number((j.balance && j.balance.copper) || 0),
+          };
+        } catch { return null; }
+      }, assetId);
+    };
+
+    const before = await readPoolShares();
+    const alreadyOpen = await page.evaluate(() => !!document.querySelector('[role="dialog"][aria-label="交易"]:not([hidden])'));
+    if (!alreadyOpen) {
+      const opened = await page.evaluate(() => {
+        const mb = document.querySelector('button[data-ember-trade]:not(:disabled)')
+          || Array.from(document.querySelectorAll("button")).find(b => /^市场$|交易市场/.test((b.textContent || "").trim()) && !b.disabled);
+        if (mb) { mb.click(); return true; }
+        return false;
+      });
+      if (!opened) return { ok: false, reason: "no_market_btn" };
+      await page.waitForTimeout(800);
+    }
+
+    await page.evaluate(() => {
+      const dlg = document.querySelector('#ew-trade-equipment-modal, section.ew-exchange[role="dialog"][aria-label="交易"]');
+      const t = dlg && (dlg.querySelector('nav.ex-main-tabs button[data-main="resource"]') || Array.from(dlg.querySelectorAll("button")).find(b => /^资源$/.test((b.textContent || "").trim())));
+      if (t) t.click();
+    });
+    await page.waitForTimeout(650);
+
+    const picked = await page.evaluate(({ id, name }) => {
+      const exact = id ? document.querySelector(`button[data-cm="pool"][data-pool="${id}"]`) : null;
+      if (exact) { exact.click(); return true; }
+      const hit = Array.from(document.querySelectorAll('button[data-cm="pool"]')).find(b => (b.textContent || "").includes(name));
+      if (hit) { hit.click(); return true; }
+      return false;
+    }, { id: assetId, name: assetName });
+    if (!picked) { await closeWorkspaceModals(page); return { ok: false, reason: "pool_not_found" }; }
+    await page.waitForTimeout(450);
+
+    const lpTabOk = await page.evaluate(() => {
+      const btn = document.querySelector('button[data-cm="ticket-tab"][data-tab="lp"], button[data-cm="mobile-ticket-tab"][data-tab="lp"]')
+        || Array.from(document.querySelectorAll("button")).find(b => !b.disabled && /^做市$|^流动性$/.test((b.textContent || "").trim()));
+      if (btn && !btn.disabled) { btn.click(); return true; }
+      return false;
+    });
+    if (!lpTabOk) { await closeWorkspaceModals(page); return { ok: false, reason: "lp_tab_miss" }; }
+    await page.waitForTimeout(450);
+
+    const modeOk = await page.evaluate((m) => {
+      const targetTxt = m === "remove" ? /^撤回$|^移除$|^退出$/ : /^添加$|^加池$/;
+      const ticket = document.querySelector("aside.cm-ticket") || document;
+      const btn = ticket.querySelector(`button[data-cm="mode"][data-mode="${m}"]`)
+        || Array.from(ticket.querySelectorAll('button[data-cm="mode"], button')).find(b => !b.disabled && targetTxt.test((b.textContent || "").trim()));
+      if (btn) { btn.click(); return true; }
+      return false;
+    }, mode);
+    if (!modeOk) { await closeWorkspaceModals(page); return { ok: false, reason: "mode_miss" }; }
+    await page.waitForTimeout(450);
+
+    const fillRes = await page.evaluate(({ m, amt }) => {
+      const ticket = document.querySelector("aside.cm-ticket") || document;
+      const setVal = (el, val) => {
+        el.focus();
+        const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")?.set;
+        if (setter) setter.call(el, String(val)); else el.value = String(val);
+        el.dispatchEvent(new Event("input", { bubbles: true }));
+        el.dispatchEvent(new Event("change", { bubbles: true }));
+      };
+      if (m === "add") {
+        const resInp = ticket.querySelector("#cm-resource-amount")
+          || Array.from(ticket.querySelectorAll('input[type="text"], input[type="number"], input[inputmode="decimal"]')).find(el => !el.disabled && !el.hidden && el.id !== "cm-copper" && el.getBoundingClientRect().width > 20);
+        if (!resInp) return { ok: false, reason: "no_res_input" };
+        setVal(resInp, String(amt));
+        const copInp = ticket.querySelector("#cm-copper");
+        return { ok: true, copVal: copInp ? copInp.value : "" };
+      } else {
+        const pctInp = ticket.querySelector('#cm-lp-percent, input[data-input="percent"]')
+          || Array.from(ticket.querySelectorAll('input[type="text"], input[type="number"], input[inputmode="decimal"]')).find(el => !el.disabled && !el.hidden && el.getBoundingClientRect().width > 20);
+        if (!pctInp) return { ok: false, reason: "no_pct_input" };
+        setVal(pctInp, String(amt || 100));
+        return { ok: true, pctVal: pctInp.value };
+      }
+    }, { m: mode, amt: amount });
+    if (!fillRes.ok) { await closeWorkspaceModals(page); return fillRes; }
+    await page.waitForTimeout(550);
+
+    const quoted = await page.evaluate(() => {
+      const ticket = document.querySelector("aside.cm-ticket") || document;
+      const btn = ticket.querySelector('button[data-cm="quote"]')
+        || Array.from(ticket.querySelectorAll("button")).find(b => !b.disabled && !b.hidden && /^(确认报价|添加流动性|撤回流动性|确认加池|确认撤回)$/.test((b.textContent || "").trim()));
+      if (btn && !btn.disabled) { btn.click(); return true; }
+      return false;
+    });
+    if (!quoted) { await closeWorkspaceModals(page); return { ok: false, reason: "quote_btn_disabled" }; }
+    await page.waitForTimeout(850);
+
+    const confirmed = await page.evaluate(() => {
+      const ok = document.querySelector('button[data-market-review-confirm="true"], button[data-cm="confirm"]')
+        || Array.from(document.querySelectorAll("button")).find(b => !b.disabled && !b.hidden && b.getBoundingClientRect().width > 20 && /^(确认交易|确认加池|确认撤回|确认添加|确认移除|确认操作|确认|确定)$/.test((b.textContent || "").trim()));
+      if (ok && !ok.disabled) { ok.click(); return true; }
+      return false;
+    });
+    if (!confirmed) { await captureDebug(ctx, "lp_" + mode + "_confirm_miss"); await closeWorkspaceModals(page); return { ok: false, reason: "confirm_miss" }; }
+    await page.waitForTimeout(1500);
+    await closeWorkspaceModals(page);
+
+    const after = await readPoolShares();
+    const ok = before && after
+      ? (mode === "add" ? after.myShares > before.myShares : after.myShares < before.myShares)
+      : confirmed;
+    return {
+      ok,
+      beforeShares: before ? before.myShares : 0,
+      afterShares: after ? after.myShares : 0,
+      copperDelta: (before && after) ? Math.round(after.copper - before.copper) : 0,
+      price: (after && after.price) || (before && before.price) || 0,
+    };
+  } catch (e) {
+    if (log) log(`⚠ [做市操作异常] ${assetName}(${mode}): ${e.message}`);
+    await closeWorkspaceModals(page).catch(() => {});
+    return { ok: false, reason: String(e.message || e) };
+  } finally {
+    runtime.tradingLock = false;
+  }
+}
+
 async function executeCraftArbDOM(ctx, recipeName, qty, opts = {}) {
   const { page, runtime, log } = ctx;
   if ((!opts.fromFsm && runtime._tickBusy) || runtime.tradingLock || (runtime.snap && runtime.snap.captchaOpen)) return -1;
@@ -5203,6 +5346,11 @@ async function pollMarketData(ctx) {
         const id = String(p.id || "");
         if (!id) continue;
         const unitDiv = Math.max(1, Number(p.unit) || 10000);
+        const resCopVal = Number(p.copper || 0) / unitDiv;
+        const resQtyVal = Number(p.resource || 0) / unitDiv;
+        const mySh = Number(p.myShares || 0);
+        const totSh = Number(p.shares || 0);
+        const lpRatio = (totSh > 0 && mySh > 0) ? (mySh / totSh) : 0;
         byId[id] = {
           id,
           name: p.name || p.label || id,
@@ -5212,10 +5360,16 @@ async function pollMarketData(ctx) {
           change24h: Number(p.change24h) || 0,
           hasLiquidity: !!p.hasLiquidity,
           hasOrderLiquidity: !!p.hasOrderLiquidity,
-          resCopper: Number(p.copper || 0) / unitDiv,
-          resQty: Number(p.resource || 0) / unitDiv,
+          resCopper: resCopVal,
+          resQty: resQtyVal,
           turnover: Number(p.turnover || 0),
           liquidity: Number(p.liquidity || 0),
+          myShares: mySh,
+          totalShares: totSh,
+          lpSharePct: Math.round(lpRatio * 10000) / 100,
+          myLpCopper: Math.round(resCopVal * lpRatio * 10) / 10,
+          myLpQty: Math.round(resQtyVal * lpRatio * 10) / 10,
+          myLpVal: Math.round(resCopVal * lpRatio * 2),
         };
       }
       if (runtime.marketData._poolDiag) delete runtime.marketData._poolDiag;
@@ -6307,22 +6461,22 @@ async function pollMarketData(ctx) {
           }
         }
 
-        // 策略 0-A2（v2.80.0 金本位统一战略 · 双模掏空引擎[薄池脉冲先手切肉 + 买盘增量60%寄生抽水] + 利润滚动复投轮动）：
+        // 策略 0-A2（v2.81.0 金本位统一战略 · 三段式掏空引擎[薄池先手切肉 + 买盘增量抽水 + 低位自动LP吃5%费/高位3×自动撤池] + 利润滚动复投轮动）：
         const AMBUSH_CATALOG = [
-          // 赛道 A：跨章顶级战术炼金卡脖子料（卖高落袋 60% 利润自动滚动复投其余地板标的，40% 归集锁金币！）
-          { id: "alk-fine-3", name: "雪蚕凝胶", maxBuyPrice: 12, budgetCop: 2000, tpPrice: 160, siphonPrice: 60, tpTurnover: 15000, tag: "Ch3灯芯×2/封印×2" },
-          { id: "alk-fine-2", name: "赤蜥脂", maxBuyPrice: 6, budgetCop: 1600, tpPrice: 200, siphonPrice: 120, tpTurnover: 15000, tag: "Ch2灰烬护炉" },
-          { id: "alk-common-4", name: "风絮粉", maxBuyPrice: 7, budgetCop: 1500, tpPrice: 120, siphonPrice: 80, tpTurnover: 15000, tag: "Ch4灯芯×3/封印×3" },
-          { id: "alk-fine-5", name: "幽蛛黏液", maxBuyPrice: 10, budgetCop: 1500, tpPrice: 250, siphonPrice: 150, tpTurnover: 15000, tag: "Ch5灯芯/封印" },
-          { id: "alk-essence-5", name: "月影汞", maxBuyPrice: 15, budgetCop: 1200, tpPrice: 450, siphonPrice: 450, tpTurnover: 25000, tag: "Ch5灯芯/封印" },
-          { id: "alk-fine-4", name: "轻羽树胶", maxBuyPrice: 8, budgetCop: 1000, tpPrice: 200, siphonPrice: 120, tpTurnover: 15000, tag: "Ch4战术辅剂" },
-          { id: "alk-common-5", name: "夜莲屑", maxBuyPrice: 6, budgetCop: 1000, tpPrice: 150, siphonPrice: 90, tpTurnover: 15000, tag: "Ch5灯芯/封印" },
-          { id: "alk-essence-3", name: "霜盐晶", maxBuyPrice: 9, budgetCop: 1000, tpPrice: 200, siphonPrice: 120, tpTurnover: 15000, tag: "Ch3炼金精粹" },
-          { id: "alk-essence-4", name: "岚息萃", maxBuyPrice: 6, budgetCop: 900, tpPrice: 200, siphonPrice: 120, tpTurnover: 15000, tag: "Ch4炼金精粹" },
-          { id: "alk-common-3", name: "霜蕨屑", maxBuyPrice: 3, budgetCop: 700, tpPrice: 60, siphonPrice: 40, tpTurnover: 15000, tag: "Ch3炼金基础" },
+          // 赛道 A：跨章顶级战术炼金卡脖子料（lpMaxPrice>0 允许在低位高换手池小仓自动加LP吃5%手续费，涨至 2.8× 自动撤池止盈！）
+          { id: "alk-fine-3", name: "雪蚕凝胶", maxBuyPrice: 12, lpMaxPrice: 40, budgetCop: 2000, tpPrice: 160, siphonPrice: 60, tpTurnover: 15000, tag: "Ch3灯芯×2/封印×2" },
+          { id: "alk-fine-2", name: "赤蜥脂", maxBuyPrice: 6, lpMaxPrice: 18, budgetCop: 1600, tpPrice: 200, siphonPrice: 120, tpTurnover: 15000, tag: "Ch2灰烬护炉" },
+          { id: "alk-common-4", name: "风絮粉", maxBuyPrice: 7, lpMaxPrice: 9, budgetCop: 1500, tpPrice: 120, siphonPrice: 80, tpTurnover: 15000, tag: "Ch4灯芯×3/封印×3" },
+          { id: "alk-fine-5", name: "幽蛛黏液", maxBuyPrice: 10, lpMaxPrice: 12, budgetCop: 1500, tpPrice: 250, siphonPrice: 150, tpTurnover: 15000, tag: "Ch5灯芯/封印" },
+          { id: "alk-essence-5", name: "月影汞", maxBuyPrice: 15, lpMaxPrice: 0, budgetCop: 1200, tpPrice: 450, siphonPrice: 450, tpTurnover: 25000, tag: "Ch5灯芯/封印" },
+          { id: "alk-fine-4", name: "轻羽树胶", maxBuyPrice: 8, lpMaxPrice: 8, budgetCop: 1000, tpPrice: 200, siphonPrice: 120, tpTurnover: 15000, tag: "Ch4战术辅剂" },
+          { id: "alk-common-5", name: "夜莲屑", maxBuyPrice: 6, lpMaxPrice: 6, budgetCop: 1000, tpPrice: 150, siphonPrice: 90, tpTurnover: 15000, tag: "Ch5灯芯/封印" },
+          { id: "alk-essence-3", name: "霜盐晶", maxBuyPrice: 9, lpMaxPrice: 10, budgetCop: 1000, tpPrice: 200, siphonPrice: 120, tpTurnover: 15000, tag: "Ch3炼金精粹" },
+          { id: "alk-essence-4", name: "岚息萃", maxBuyPrice: 6, lpMaxPrice: 7, budgetCop: 900, tpPrice: 200, siphonPrice: 120, tpTurnover: 15000, tag: "Ch4炼金精粹" },
+          { id: "alk-common-3", name: "霜蕨屑", maxBuyPrice: 3, lpMaxPrice: 0, budgetCop: 700, tpPrice: 60, siphonPrice: 40, tpTurnover: 15000, tag: "Ch3炼金基础" },
           // 赛道 B：高阶药水草药（紧跟 烬绒花 / 雪绒苔 的第4~5章下一棒）
-          { id: "mat-ch4-wind-leaf", name: "回风叶", maxBuyPrice: 9, budgetCop: 1000, tpPrice: 80, siphonPrice: 55, tpTurnover: 15000, tag: "Ch4高阶药草" },
-          { id: "mat-ch5-moon-mushroom", name: "月魄蕈", maxBuyPrice: 10, budgetCop: 1000, tpPrice: 100, siphonPrice: 65, tpTurnover: 15000, tag: "Ch5高阶药草" },
+          { id: "mat-ch4-wind-leaf", name: "回风叶", maxBuyPrice: 9, lpMaxPrice: 10, budgetCop: 1000, tpPrice: 80, siphonPrice: 55, tpTurnover: 15000, tag: "Ch4高阶药草" },
+          { id: "mat-ch5-moon-mushroom", name: "月魄蕈", maxBuyPrice: 10, lpMaxPrice: 12, budgetCop: 1000, tpPrice: 100, siphonPrice: 65, tpTurnover: 15000, tag: "Ch5高阶药草" },
         ];
         const AMBUSH_BY_ID = Object.fromEntries(AMBUSH_CATALOG.map(x => [x.id, x]));
         // 跨3神器精粹（赤硫精）：锁仓拿住主升浪，未冲到 ≥350铜绝不提前卖！
@@ -6673,6 +6827,116 @@ async function pollMarketData(ctx) {
               log(`✅ [地板潜伏成交] ${pick.item.name} ×${pick.qty} 入库锁仓（目标 ≥${pick.item.tpPrice} 铜先手切肉/增量抽水${useProfitPool ? ` · 剩余复投弹药 ${cfg.s1AmbushProfitPool} 铜` : ""}）！`);
             } else {
               log(`ℹ [地板潜伏未确认] ${pick.item.name} 本轮跳过，5 分钟后再试`);
+            }
+            didArb = true;
+          }
+        }
+
+        // 策略 0-LP-FARM（v2.81.0 机制 3 · 低位高换手池自动小仓加 LP 吃 5% 双向手续费 + 高位 2.8× 自动撤池止盈）：
+        //  - 护栏 1（防接盘）：只在低价位 (price <= lpMaxPrice) 且高换手 (turnover/resCopper >= 1.5, turnover >= 2200) 的自有潜伏大仓池小比例加 LP；
+        //  - 护栏 2（保本金与大仓）：最多同时做市 2 个池、总 LP 铜钱上限 900 铜、单池最多只动用 ≤20% 现货筹码，且加池后硬留 ≥950 铜保底能量；
+        //  - 护栏 3（高位自动撤池落袋）：一旦池价涨到加池均价 ≥2.8×（或触及 0.9×tpPrice 尖峰），立刻 100% 撤池锁定无痛变现的铜钱 + 5% 过路费，60% 净利回流复投池！
+        if (!cfg.s1LpLedger || typeof cfg.s1LpLedger !== "object") cfg.s1LpLedger = {};
+        const activeLpPools = Object.values(byId).filter(p => p && p.myShares > 0);
+        const totalLpCopper = activeLpPools.reduce((a, p) => a + Number(p.myLpCopper || 0), 0);
+        const totalLpVal = activeLpPools.reduce((a, p) => a + Number(p.myLpVal || 0), 0);
+        runtime.marketData.lpPositions = activeLpPools.map(p => ({
+          id: p.id, name: p.name, price: Math.round(p.price * 100) / 100,
+          sharePct: p.lpSharePct, copper: p.myLpCopper, qty: p.myLpQty, val: p.myLpVal,
+          entryPrice: Number((cfg.s1LpLedger[p.id] && cfg.s1LpLedger[p.id].entryPrice) || 0),
+        }));
+        if (runtime.marketData.ambushSummary) {
+          runtime.marketData.ambushSummary.lpCount = activeLpPools.length;
+          runtime.marketData.ambushSummary.lpVal = Math.round(totalLpVal);
+        }
+
+        // 3A. 优先检查已有 LP 是否到达高位止盈线（≥2.8×入场价 或 ≥0.9×tpPrice）或现金急救线 → 一键 100% 撤池落袋！
+        if (!didArb && !isPreLaunch && activeLpPools.length > 0 && now - (runtime._lastLpActionAt || 0) > 25000) {
+          for (const lp of activeLpPools) {
+            if (now - (runtime._arbCooldowns["lp_out:" + lp.id] || 0) < 180000) continue;
+            const rec = cfg.s1LpLedger[lp.id] || { entryPrice: lp.price, entryCopper: lp.myLpCopper, entryQty: lp.myLpQty, entryAt: now };
+            if (!cfg.s1LpLedger[lp.id]) { cfg.s1LpLedger[lp.id] = rec; saveConfig(); }
+            const meta = AMBUSH_BY_ID[lp.id] || AMBUSH_HOLD_ONLY[lp.id] || null;
+            const entryP = Number(rec.entryPrice || 0);
+            const hitTpMult = entryP > 0 && lp.price >= entryP * 2.8 && lp.myLpCopper >= 80;
+            const hitPeakGuard = meta && lp.price >= meta.tpPrice * 0.90 && lp.myLpCopper >= 80;
+            const hitEmergencyCash = curCop < 450 && realEnergy < 4 && lp.myLpCopper >= 220;
+            if (!hitTpMult && !hitPeakGuard && !hitEmergencyCash) continue;
+
+            const reason = hitEmergencyCash ? "能量缺铜应急撤池" : (hitPeakGuard ? `高位防砸撤池(≥90%止盈线)` : `涨至${(lp.price / Math.max(0.01, entryP)).toFixed(1)}×高位自动撤池止盈`);
+            runtime._lastArbAt = now;
+            runtime._lastLpActionAt = now;
+            runtime._arbCooldowns["lp_out:" + lp.id] = now;
+            log(`🏦 [LP自动撤池·${reason}] ${lp.name} 现价 ${lp.price.toFixed(1)} 铜（入场 ${entryP.toFixed(1)} 铜 · 池占比 ${lp.lpSharePct}% · 池内约 ${Math.round(lp.myLpCopper)} 铜 + ${lp.myLpQty} 个），立即 100% 撤池锁定真铜与 5% 手续费收益！`);
+            const res = await executeLpManageDOM(ctx, lp.id, lp.name, "remove", 100);
+            if (res && res.ok) {
+              runtime.marketData.tradeCount++;
+              const copGain = Math.max(0, Number(res.copperDelta || 0) || Math.round(lp.myLpCopper));
+              const netProfit = Math.max(0, copGain - Number(rec.entryCopper || 0));
+              if (netProfit > 0) {
+                const addReinv = Math.round(netProfit * 0.60);
+                cfg.s1AmbushProfitPool = Math.round((cfg.s1AmbushProfitPool || 0) + addReinv);
+                ledger.arbProfit += netProfit;
+              }
+              delete cfg.s1LpLedger[lp.id];
+              saveConfig();
+              triggerBeep("LP高位撤池落袋");
+              log(`✅ [LP撤池落袋] ${lp.name} 已 100% 撤池，回笼约 +${copGain} 铜（净利约 +${netProfit} 铜，60% 已注入潜伏复投池）！`);
+            } else {
+              log(`ℹ [LP撤池未确认] ${lp.name}（${(res && res.reason) || "unknown"}），3 分钟后重试`);
+            }
+            didArb = true;
+            break;
+          }
+        }
+
+        // 3B. 低位高换手池自动小仓加 LP 吃 5% 双向手续费（仅当现金充足 ≥1,200 铜 且已有 6+ 能量 且同时做市池 < 2）
+        const lpCashSourceOk = (profitPoolNow >= 220 && curCop >= 1200) || curCop >= 2200;
+        if (!didArb && !isPreLaunch && !isFinal5h && lpCashSourceOk && (realEnergy >= 6 || curCop >= 2000) && activeLpPools.length < 2 && totalLpCopper < 850 && now - (runtime._lastLpActionAt || 0) > 60000) {
+          const lpCands = [];
+          for (const item of AMBUSH_CATALOG) {
+            if (!item.lpMaxPrice || item.lpMaxPrice <= 0) continue;
+            const p = byId[item.id];
+            if (!p || !p.hasLiquidity || p.myShares > 0 || p.price <= 0 || p.price > item.lpMaxPrice) continue;
+            if (p.resCopper < 800 || p.resCopper > 25000 || p.turnover < 2200) continue;
+            const turnRatio = p.turnover / Math.max(1, p.resCopper);
+            if (turnRatio < 1.5) continue; // 必须高换手高年化（日换手 ≥1.5×池铜 → 年化 > 1,000%！）
+            const held = invList.find(x => x.id === item.id);
+            if (!held || held.qty < 20) continue;
+            if (now - (runtime._arbCooldowns["lp_in:" + item.id] || 0) < 900000) continue;
+            const maxCop = Math.min(450, Math.round(900 - totalLpCopper), Math.max(0, curCop - 950), Math.round(p.resCopper * 0.15));
+            const maxQtyBySpot = Math.floor(held.qty * 0.20);
+            const qty = Math.min(maxQtyBySpot, Math.floor(maxCop / Math.max(0.5, p.price)));
+            const estCop = Math.round(qty * p.price);
+            if (qty >= 2 && estCop >= 150) {
+              lpCands.push({ item, p, qty, estCop, turnRatio });
+            }
+          }
+          lpCands.sort((a, b) => b.turnRatio - a.turnRatio);
+          const lpPick = lpCands[0];
+          if (lpPick) {
+            runtime._lastArbAt = now;
+            runtime._lastLpActionAt = now;
+            runtime._arbCooldowns["lp_in:" + lpPick.item.id] = now;
+            log(`🏦 [低位LP自动加池] ${lpPick.item.name} 现价 ${lpPick.p.price.toFixed(1)} 铜（≤${lpPick.item.lpMaxPrice}低位 · 日换手 ${lpPick.turnRatio.toFixed(1)}×池铜高年化！），小仓注入 ×${lpPick.qty} + ~${lpPick.estCop} 铜吃 5% 双向手续费（涨至 ${(lpPick.p.price * 2.8).toFixed(0)} 铜自动撤池止盈）！`);
+            const res = await executeLpManageDOM(ctx, lpPick.item.id, lpPick.item.name, "add", lpPick.qty);
+            if (res && res.ok) {
+              runtime.marketData.tradeCount++;
+              const spentCop = Math.max(lpPick.estCop, Math.abs(Number(res.copperDelta || 0)));
+              cfg.s1LpLedger[lpPick.item.id] = {
+                entryPrice: lpPick.p.price,
+                entryCopper: spentCop,
+                entryQty: lpPick.qty,
+                entryAt: now,
+              };
+              if (profitPoolNow >= 150) {
+                cfg.s1AmbushProfitPool = Math.max(0, Math.round(profitPoolNow - Math.min(profitPoolNow, spentCop)));
+              }
+              saveConfig();
+              triggerBeep("低位LP加池成功");
+              log(`✅ [LP做市已生效] ${lpPick.item.name} 加池成功（投入 ~${spentCop} 铜 + ×${lpPick.qty} · 躺赚全服 5% 双向手续费，触及 ≥${Math.round(lpPick.p.price * 2.8)} 铜自动撤池锁利）！`);
+            } else {
+              log(`ℹ [LP加池未确认] ${lpPick.item.name}（${(res && res.reason) || "unknown"}），15 分钟后再试`);
             }
             didArb = true;
           }
