@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.78.5";
+const VER = "2.78.6";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -610,8 +610,8 @@ async function autoSetupPartyAndCircuit(ctx) {
             nums: [
               ["circuit-reach", 32],
               ["circuit-retreat", 0],
-              ["circuit-leaderRetreat", 25],
-              ["circuit-riskHp", 85],
+              ["circuit-leaderRetreat", 22],
+              ["circuit-riskHp", 60],
               ["circuit-reserve", 10],
             ],
             bools: [
@@ -3468,9 +3468,9 @@ async function stepFSM(ctx) {
         return;
       }
 
-      // v2.78.5 一次性迁移：适配 Lv.20 转职后 120% 耗蓝与冰咒 -18%血/-25%防（磐玥 riskHp=85/reserve=10 防空蓝锁招 · 霜 retreat=55 保命）
-      if (!cfg.s1V2785Lv20TacticsTune) {
-        cfg.s1V2785Lv20TacticsTune = true;
+      // v2.78.6 一次性迁移：肉盾磐玥硬顶前排不乱跑(riskHp=60 · keepDistance=false · retreat=0) + 降留蓝(reserve=10)防空蓝锁招！
+      if (!cfg.s1V2786TankStandFirm) {
+        cfg.s1V2786TankStandFirm = true;
         cfg.s1TacticsApplied = false;
         saveConfig();
       }
