@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.78.4";
+const VER = "2.78.5";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -610,9 +610,9 @@ async function autoSetupPartyAndCircuit(ctx) {
             nums: [
               ["circuit-reach", 32],
               ["circuit-retreat", 0],
-              ["circuit-leaderRetreat", 22],
-              ["circuit-riskHp", 65],
-              ["circuit-reserve", 25],
+              ["circuit-leaderRetreat", 25],
+              ["circuit-riskHp", 85],
+              ["circuit-reserve", 10],
             ],
             bools: [
               ["circuit-keepDistance", false],
@@ -625,7 +625,7 @@ async function autoSetupPartyAndCircuit(ctx) {
           },
           {
             id: "1", name: "霜", presetVal: "ranged", targetVal: "focus",
-            nums: [["circuit-reach", 105], ["circuit-retreat", 45]],
+            nums: [["circuit-reach", 112], ["circuit-retreat", 55]],
             bools: [["circuit-keepDistance", true]],
           },
           {
@@ -3468,9 +3468,9 @@ async function stepFSM(ctx) {
         return;
       }
 
-      // v2.77.2 一次性迁移：逐项序列化写入电路 + 磐玥 riskHp=65 + 强校验 #ai-rule-status 返回「已保存」才算真正落盘！
-      if (!cfg.s1V2772VerifiedTacticsSave) {
-        cfg.s1V2772VerifiedTacticsSave = true;
+      // v2.78.5 一次性迁移：适配 Lv.20 转职后 120% 耗蓝与冰咒 -18%血/-25%防（磐玥 riskHp=85/reserve=10 防空蓝锁招 · 霜 retreat=55 保命）
+      if (!cfg.s1V2785Lv20TacticsTune) {
+        cfg.s1V2785Lv20TacticsTune = true;
         cfg.s1TacticsApplied = false;
         saveConfig();
       }
@@ -3691,22 +3691,22 @@ async function stepFSM(ctx) {
         if (!targetId) return { switched: false, reason: "bad_idx" };
         // v2.73.1 改用 Playwright 真实点击 + 等待服务器刷新目标区域 aria-pressed="true"（彻底修复旧版 500ms 盲点导致点到旧章按钮的 Bug！）
         const curTitle = await page.evaluate(() => (document.querySelector("#map-title")?.textContent || "").trim());
-        // 1) 打开山河舆图
+        // 1) 打开山河舆图（v2.78.5 修复 no_atlas：优先点 #chapter-world-back，且只点未高亮的 tab 按钮，每点一次立刻检测舆图是否已弹出！）
         let atlasOpenNow = await page.evaluate(() => !!document.querySelector("section.world-atlas-dialog, #world-atlas-modal:not([hidden])"));
         if (!atlasOpenNow) {
-          for (const sel of ['.ws-tabs button[data-ws-go="map"]', '#chapter-world-back']) {
+          for (const sel of ['#chapter-world-back', 'button[data-ws-go="map"][aria-pressed="false"]', '.ws-tabs button[data-ws-go="map"]', '#map-button']) {
             try {
               const loc = page.locator(sel).first();
-              if (await loc.count() > 0 && await loc.isEnabled()) {
+              if (await loc.count() > 0 && await loc.isVisible() && await loc.isEnabled()) {
                 await loc.click({ timeout: 2500 });
-                break;
+                for (let w = 0; w < 6; w++) {
+                  await page.waitForTimeout(300);
+                  atlasOpenNow = await page.evaluate(() => !!document.querySelector("section.world-atlas-dialog, #world-atlas-modal:not([hidden])"));
+                  if (atlasOpenNow) break;
+                }
+                if (atlasOpenNow) break;
               }
             } catch (e) { }
-          }
-          for (let w = 0; w < 8; w++) {
-            await page.waitForTimeout(300);
-            atlasOpenNow = await page.evaluate(() => !!document.querySelector("section.world-atlas-dialog, #world-atlas-modal:not([hidden])"));
-            if (atlasOpenNow) break;
           }
         }
         if (!atlasOpenNow) return { switched: false, reason: "no_atlas", curTitle };
