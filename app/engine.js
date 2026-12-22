@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.77.2";
+const VER = "2.78.0";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -804,6 +804,117 @@ async function autoPrepareAndSalvage(ctx) {
     };
 
     const counts = { 元素: 0, 配装: 0, 技能: 0, 天赋: 0 };
+
+    // v2.78.0 Lv.20 全自动最优转职（圣盾骑士·磐玥 / 炎拳斗士·烬 / 冰咒法师·霜 / 白鹿牧师·祈禾）：
+    //  - 仅在队内已有英雄 ≥Lv.20 且尚未记录转职时执行，严格过滤「改修/重置书/金币」，绝不误花重置书！
+    //  - 转职完成后立刻紧接下方 [元素→配装→技能→天赋] 自动学满新职业招式与换装，并刷新一次电路勾选新技能！
+    const maxLvNow = Math.max(Number(runtime._lastSeenMaxLv || 0), Number(runtime.lastKnownAvgLv || 0));
+    if (!cfg.s1ClassChosen || typeof cfg.s1ClassChosen !== "object") cfg.s1ClassChosen = {};
+    const LV20_CLASS_PLAN = [
+      { id: "5", name: "磐玥", className: "圣盾骑士", alt: "磐盾" },
+      { id: "0", name: "烬", className: "炎拳斗士", alt: "燃脉" },
+      { id: "1", name: "霜", className: "冰咒法师", alt: "凝晶" },
+      { id: "7", name: "祈禾", className: "白鹿牧师", alt: "鹿佑" },
+    ];
+    const pendingClasses = LV20_CLASS_PLAN.filter(h => !cfg.s1ClassChosen[h.id] && heroIds.includes(h.id));
+    if (maxLvNow >= 20 && pendingClasses.length > 0) {
+      await dismissConfirmPopup(false);
+      const profTabOk = await page.evaluate(() => {
+        const el = document.querySelector('.ws-tabs button[data-ws-go="profession"]');
+        if (el && !el.disabled) { el.click(); return true; }
+        return false;
+      });
+      if (profTabOk) {
+        await page.waitForTimeout(700);
+        if (!runtime._lv20ProfDiagShot) {
+          runtime._lv20ProfDiagShot = true;
+          await captureDebug(ctx, "lv20_profession_diag");
+        }
+        let advancedAny = false;
+        for (const h of pendingClasses) {
+          const swOk = await page.evaluate((hid) => {
+            const hb = document.querySelector(`aside.ws-roster button[data-ws-hero="${hid}"]`);
+            if (hb && !hb.disabled) { hb.click(); return true; }
+            return false;
+          }, h.id);
+          if (!swOk) continue;
+          await page.waitForTimeout(550);
+          // 检查是否已转职，或点击目标职业卡片/按钮
+          const step1 = await page.evaluate(({ cls, alt }) => {
+            const root = document.querySelector('.native-gear-window.ws-panel, #career-modal, .ws-content') || document;
+            const fullTxt = (root.textContent || "");
+            if (/已转职|当前职业[:：]?\s*(圣盾骑士|炎拳斗士|冰咒法师|白鹿牧师|雷霆战锤|裁决祭司|烬火法师|赤焰战卫|霜刃剑士|寒境守望|荆棘咒师|誓光武僧)/.test(fullTxt) && !/尚未转职/.test(fullTxt)) {
+              return { status: "already" };
+            }
+            // 先找包含目标职业名的卡片或按钮并选中它
+            const cards = Array.from(root.querySelectorAll("article, section, .career-card, .profession-card, li, div")).filter(el => {
+              const t = (el.textContent || "");
+              return (t.includes(cls) || t.includes(alt)) && t.length < 400 && el.getBoundingClientRect().width > 60;
+            });
+            // 最内层匹配卡片
+            cards.sort((a, b) => (a.textContent || "").length - (b.textContent || "").length);
+            const card = cards[0] || null;
+            if (card) {
+              const directBtn = Array.from(card.querySelectorAll("button")).find(b => !b.disabled && !b.hidden && /^(选择此职业|选择职业|选择传承|确认转职|转职)$/.test((b.textContent || "").trim()));
+              if (directBtn) { directBtn.click(); return { status: "clicked_choose" }; }
+              const cardBtn = card.matches("button") ? card : card.querySelector("button:not(:disabled)");
+              if (cardBtn && !/改修|重置|洗点/.test(cardBtn.textContent || "")) { cardBtn.click(); return { status: "selected_card" }; }
+            }
+            const nameBtn = Array.from(root.querySelectorAll("button")).find(b => !b.disabled && !b.hidden && ((b.textContent || "").includes(cls) || (b.getAttribute("aria-label") || "").includes(cls)) && !/改修|重置|洗点/.test(b.textContent || ""));
+            if (nameBtn) { nameBtn.click(); return { status: "selected_card" }; }
+            return { status: "not_found" };
+          }, { cls: h.className, alt: h.alt });
+
+          if (step1.status === "already") {
+            cfg.s1ClassChosen[h.id] = h.className;
+            saveConfig();
+            continue;
+          }
+          if (step1.status === "not_found") continue;
+          if (step1.status === "selected_card") {
+            await page.waitForTimeout(450);
+            const step2 = await page.evaluate(() => {
+              const root = document.querySelector('.native-gear-window.ws-panel, #career-modal, .ws-content') || document;
+              const chooseBtn = Array.from(root.querySelectorAll("button")).find(b => !b.disabled && !b.hidden && /^(选择此职业|选择职业|选择传承|确认转职|转职)$/.test((b.textContent || "").trim()));
+              if (chooseBtn) { chooseBtn.click(); return true; }
+              return false;
+            });
+            if (!step2) continue;
+          }
+          await page.waitForTimeout(450);
+          // 核验二次确认框（严格禁止出现 重置书 / 金币 / 改修！）
+          const confirmedCls = await page.evaluate((cls) => {
+            const btns = Array.from(document.querySelectorAll("button")).filter(b => !b.disabled && !b.hidden && b.getBoundingClientRect().width > 0);
+            const okBtn = btns.find(b => /^(确认转职|确认选择|确认操作|确认|确定)$/.test((b.textContent || "").trim()));
+            if (!okBtn) return "direct";
+            const dlg = okBtn.closest('[role="dialog"], .modal, .dialog, section, div');
+            const txt = (dlg && dlg.textContent) || "";
+            if (/重置书|消耗.*金币|改修/.test(txt)) {
+              const cancelBtn = btns.find(b => /^(取消|返回)$/.test((b.textContent || "").trim()));
+              if (cancelBtn) cancelBtn.click();
+              return "blocked_cost";
+            }
+            okBtn.click();
+            return "confirmed";
+          }, h.className);
+          await page.waitForTimeout(650);
+          await dismissConfirmPopup(false);
+          if (confirmedCls === "confirmed" || confirmedCls === "direct") {
+            cfg.s1ClassChosen[h.id] = h.className;
+            saveConfig();
+            advancedAny = true;
+            log(`🌟 [Lv.20全自动转职成功] ${h.name} 已自动转职为「${h.className}」！立刻同步学习新职业招式与换装！`);
+          }
+        }
+        if (advancedAny) {
+          cfg.s1TacticsApplied = false; // 强制下次回城刷新一次电路，确保圣盾骑士「圣盾震波」等新职业招式全部勾选启用！
+          saveConfig();
+          triggerBeep("Lv.20全队自动转职完成");
+          sendWinDesktopAlert("🌟 Lv.20 全自动转职完成！", "已按最优闭环自动转职（圣盾骑士/炎拳斗士/冰咒法师/白鹿牧师）并同步点满新技能与换装！", { sound: cfg.beep !== false, durationMs: 20000 });
+        }
+      }
+    }
+
     if (cfg.autoPrepare && heroIds.length > 0) {
       for (const t of tabs) {
         // 先清掉可能残留的二次确认弹窗，防止「界面切换未完成」
@@ -6418,11 +6529,14 @@ async function pollMarketData(ctx) {
           }
         }
 
-        // 策略 0-AMBUSH（v2.76.1 跨章节时间差·地板价防滑点慢吸潜伏仓 · 总预算 12,000 铜 ≈ 0.067 金）：
+        // 策略 0-AMBUSH（v2.78.0 跨章节时间差·地板价防滑点慢吸潜伏仓 + 低金保护 GOLD<0.08 优先保电路冲 Lv.20）：
         //  - 专吃全服推进章节的供给断层（Tier1 重仓 1,200~2,000 铜/标的，Tier2 配 700~1,000 铜/标的，命中 1~2 个即可直接翻倍全账金币！）
         //  - 严格反滑点纪律：单笔最多只吃当前池子库存(resQty)的 12% 且 ≤150 铜，同标的冷却 5 分钟，绝不自己拉飞价格！
-        runtime.marketData.ambushSummary = { spent: Math.round(totalAmbushSpent), cap: totalAmbushCap, targets: AMBUSH_CATALOG.length };
-        if (!didArb && !isPreLaunch && !isFinal5h && realEnergy >= 6 && curCop >= 900 && totalAmbushSpent < totalAmbushCap && now - (runtime._lastAmbushBuyAt || 0) > 15000) {
+        //  - 低金护城河：流动金币 < 0.08 金且铜钱 < 3,500 时暂停新加仓，先把流动铜留给电路能量稳冲 Lv.20！
+        const goldBalForAmbush = Number(runtime.marketData.goldBalance ?? 0);
+        const ambushCashReady = (goldBalForAmbush >= 0.08) || (curCop >= 3500);
+        runtime.marketData.ambushSummary = { spent: Math.round(totalAmbushSpent), cap: totalAmbushCap, targets: AMBUSH_CATALOG.length, pausedLowGold: !ambushCashReady };
+        if (!didArb && !isPreLaunch && !isFinal5h && ambushCashReady && realEnergy >= 6 && curCop >= 900 && totalAmbushSpent < totalAmbushCap && now - (runtime._lastAmbushBuyAt || 0) > 15000) {
           // 优先买已投入占比最低、价格最低的未达上限标的（均衡分散吸筹）
           const ambushCands = [];
           for (const item of AMBUSH_CATALOG) {
