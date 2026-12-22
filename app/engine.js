@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.78.2";
+const VER = "2.78.3";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -839,65 +839,59 @@ async function autoPrepareAndSalvage(ctx) {
           }, h.id);
           if (!swOk) continue;
           await page.waitForTimeout(550);
-          // 检查是否已转职，或点击目标职业卡片/按钮
-          const step1 = await page.evaluate(({ cls, alt }) => {
-            const root = document.querySelector('.native-gear-window.ws-panel, #career-modal, .ws-content') || document;
+          // v2.78.3 按真实抓拍 DOM（#career-branches article.career-branch > h3 + button[data-career-branch]）精准转职！
+          const step1 = await page.evaluate(({ cls }) => {
+            const root = document.querySelector("#career-professions, .native-gear-window.ws-panel, #career-modal") || document;
             const fullTxt = (root.textContent || "");
-            if (/已转职|当前职业[:：]?\s*(圣盾骑士|炎拳斗士|冰咒法师|白鹿牧师|雷霆战锤|裁决祭司|烬火法师|赤焰战卫|霜刃剑士|寒境守望|荆棘咒师|誓光武僧)/.test(fullTxt) && !/尚未转职/.test(fullTxt)) {
-              return { status: "already" };
-            }
-            // 先找包含目标职业名的卡片或按钮并选中它
-            const cards = Array.from(root.querySelectorAll("article, section, .career-card, .profession-card, li, div")).filter(el => {
-              const t = (el.textContent || "");
-              return (t.includes(cls) || t.includes(alt)) && t.length < 400 && el.getBoundingClientRect().width > 60;
+            const branches = Array.from(root.querySelectorAll("#career-branches article.career-branch, article.career-branch"));
+            const targetCard = branches.find(card => {
+              const h3 = card.querySelector("h3");
+              return h3 && (h3.textContent || "").trim().includes(cls);
             });
-            // 最内层匹配卡片
-            cards.sort((a, b) => (a.textContent || "").length - (b.textContent || "").length);
-            const card = cards[0] || null;
-            if (card) {
-              const directBtn = Array.from(card.querySelectorAll("button")).find(b => !b.disabled && !b.hidden && /^(选择此职业|选择职业|选择传承|确认转职|转职)$/.test((b.textContent || "").trim()));
-              if (directBtn) { directBtn.click(); return { status: "clicked_choose" }; }
-              const cardBtn = card.matches("button") ? card : card.querySelector("button:not(:disabled)");
-              if (cardBtn && !/改修|重置|洗点/.test(cardBtn.textContent || "")) { cardBtn.click(); return { status: "selected_card" }; }
+            if (!targetCard) {
+              if (branches.length === 0 && /已转职|当前职业/.test(fullTxt)) return { status: "already" };
+              return { status: "not_found" };
             }
-            const nameBtn = Array.from(root.querySelectorAll("button")).find(b => !b.disabled && !b.hidden && ((b.textContent || "").includes(cls) || (b.getAttribute("aria-label") || "").includes(cls)) && !/改修|重置|洗点/.test(b.textContent || ""));
-            if (nameBtn) { nameBtn.click(); return { status: "selected_card" }; }
-            return { status: "not_found" };
-          }, { cls: h.className, alt: h.alt });
+            const btn = targetCard.querySelector("button[data-career-branch], button");
+            if (!btn) return { status: "not_found" };
+            const bTxt = (btn.textContent || "").trim();
+            if (btn.disabled && /当前|已选|已转/.test(bTxt)) return { status: "already" };
+            if (/改修|重置/.test(bTxt)) return { status: "already" }; // 已转过其他/同职业，绝不点改修！
+            if (btn.disabled) return { status: "disabled" };
+            const branchKey = btn.getAttribute("data-career-branch") || "";
+            return { status: "ready", branchKey, bTxt };
+          }, { cls: h.className });
 
           if (step1.status === "already") {
             cfg.s1ClassChosen[h.id] = h.className;
             saveConfig();
             continue;
           }
-          if (step1.status === "not_found") continue;
-          if (step1.status === "selected_card") {
-            await page.waitForTimeout(450);
-            const step2 = await page.evaluate(() => {
-              const root = document.querySelector('.native-gear-window.ws-panel, #career-modal, .ws-content') || document;
-              const chooseBtn = Array.from(root.querySelectorAll("button")).find(b => !b.disabled && !b.hidden && /^(选择此职业|选择职业|选择传承|确认转职|转职)$/.test((b.textContent || "").trim()));
-              if (chooseBtn) { chooseBtn.click(); return true; }
-              return false;
-            });
-            if (!step2) continue;
+          if (step1.status !== "ready" || !step1.branchKey) continue;
+          try {
+            const btnLoc = page.locator(`button[data-career-branch="${step1.branchKey}"]`).first();
+            await btnLoc.scrollIntoViewIfNeeded({ timeout: 2000 }).catch(() => {});
+            await btnLoc.click({ timeout: 2500 });
+          } catch (e) {
+            continue;
           }
-          await page.waitForTimeout(450);
-          // 核验二次确认框（严格禁止出现 重置书 / 金币 / 改修！）
-          const confirmedCls = await page.evaluate((cls) => {
+          await page.waitForTimeout(550);
+          // 核验二次确认框（严格禁止出现 重置书 / 金币 / 改修 扣费！）
+          const confirmedCls = await page.evaluate(() => {
             const btns = Array.from(document.querySelectorAll("button")).filter(b => !b.disabled && !b.hidden && b.getBoundingClientRect().width > 0);
             const okBtn = btns.find(b => /^(确认转职|确认选择|确认操作|确认|确定)$/.test((b.textContent || "").trim()));
             if (!okBtn) return "direct";
             const dlg = okBtn.closest('[role="dialog"], .modal, .dialog, section, div');
             const txt = (dlg && dlg.textContent) || "";
-            if (/重置书|消耗.*金币|改修/.test(txt)) {
+            if (/重置书|消耗.*金币|改修费用/.test(txt)) {
               const cancelBtn = btns.find(b => /^(取消|返回)$/.test((b.textContent || "").trim()));
               if (cancelBtn) cancelBtn.click();
               return "blocked_cost";
             }
             okBtn.click();
             return "confirmed";
-          }, h.className);
-          await page.waitForTimeout(650);
+          });
+          await page.waitForTimeout(750);
           await dismissConfirmPopup(false);
           if (confirmedCls === "confirmed" || confirmedCls === "direct") {
             cfg.s1ClassChosen[h.id] = h.className;
@@ -2165,25 +2159,34 @@ async function autoBuyAndUseFatigueCard(ctx) {
       await closeWorkspaceModals(page);
     };
 
-    const info = await page.evaluate(() => {
-      const row = document.querySelector('[data-supply-row="fatigue"]');
-      if (!row) return null;
-      const cntTxt = (row.querySelector('.v457-supply-count')?.textContent || "").trim();
-      const m = cntTxt.match(/(\d+)/);
-      const count = m ? Number(m[1]) : 0;
-      const useBtn = row.querySelector('button[data-fatigue-control="fatigue.reset"]');
-      const buyBtn = row.querySelector('button[data-v357-special-purchase="reset"]');
-      const alreadyFull = !!(useBtn && useBtn.disabled && /已满|full/i.test(useBtn.getAttribute("title") || ""));
-      return {
-        count,
-        alreadyFull,
-        hasUse: !!(useBtn && !useBtn.disabled),
-        hasBuy: !!(buyBtn && !buyBtn.disabled),
-      };
-    });
+    let info = null;
+    for (let fw = 0; fw < 6 && !info; fw++) {
+      info = await page.evaluate(() => {
+        const row = document.querySelector('[data-supply-row="fatigue"]');
+        if (!row) return null;
+        const modal = row.closest('#map-modal, .regional-map-modal, [role="dialog"]');
+        if (modal && modal.hidden) return null;
+        const cntTxt = (row.querySelector('.v457-supply-count')?.textContent || "").trim();
+        const m = cntTxt.match(/(\d+)/);
+        const count = m ? Number(m[1]) : 0;
+        const useBtn = row.querySelector('button[data-fatigue-control="fatigue.reset"]');
+        const buyBtn = row.querySelector('button[data-v357-special-purchase="reset"]');
+        const alreadyFull = !!(useBtn && useBtn.disabled && /已满|full/i.test(useBtn.getAttribute("title") || ""));
+        return {
+          count,
+          alreadyFull,
+          hasUse: !!(useBtn && !useBtn.disabled),
+          hasBuy: !!(buyBtn && !buyBtn.disabled),
+        };
+      });
+      if (!info) await page.waitForTimeout(300);
+    }
 
     if (!info) {
-      await captureDebug(ctx, "dungeon_fatigue_row_missing");
+      if (runtime._fatRowMissVer !== VER) {
+        runtime._fatRowMissVer = VER;
+        await captureDebug(ctx, "dungeon_fatigue_row_missing");
+      }
       await closeDepartModal();
       return false;
     }
@@ -3486,7 +3489,12 @@ async function stepFSM(ctx) {
         runtime._potEquipAttemptedRun = runtime.runCount;
         runtime._lastPotAutoEquipAt = now;
       }
+      const needLv20ClassNow = (Math.max(Number(runtime._lastSeenMaxLv || 0), Number(runtime.lastKnownAvgLv || 0)) >= 20)
+        && ["5", "0", "1", "7"].some(id => !(cfg.s1ClassChosen && cfg.s1ClassChosen[id]))
+        && (now - (runtime._lastLv20ClassTryAt || 0) > 60000);
+      if (needLv20ClassNow) runtime._lastLv20ClassTryAt = now;
       const needPrep = runtime.wantManualPrepare ||
+        needLv20ClassNow ||
         needEquipPotNow ||
         !runtime._v2470SupplyChecked ||
         ((cfg.autoPrepare || cfg.autoSalvage) && (runtime.runCount - runtime.lastPrepareRun >= Math.max(1, cfg.prepareEveryRuns || 3)));
