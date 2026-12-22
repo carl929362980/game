@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.78.6";
+const VER = "2.78.7";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -608,11 +608,11 @@ async function autoSetupPartyAndCircuit(ctx) {
           {
             id: "5", name: "磐玥", presetVal: "assault", targetVal: "crowd",
             nums: [
-              ["circuit-reach", 32],
+              ["circuit-reach", 28],
               ["circuit-retreat", 0],
-              ["circuit-leaderRetreat", 22],
-              ["circuit-riskHp", 60],
-              ["circuit-reserve", 10],
+              ["circuit-leaderRetreat", 20],
+              ["circuit-riskHp", 50],
+              ["circuit-reserve", 0],
             ],
             bools: [
               ["circuit-keepDistance", false],
@@ -3468,9 +3468,9 @@ async function stepFSM(ctx) {
         return;
       }
 
-      // v2.78.6 一次性迁移：肉盾磐玥硬顶前排不乱跑(riskHp=60 · keepDistance=false · retreat=0) + 降留蓝(reserve=10)防空蓝锁招！
-      if (!cfg.s1V2786TankStandFirm) {
-        cfg.s1V2786TankStandFirm = true;
+      // v2.78.7 一次性迁移：肉盾磐玥死顶前排不乱跑且 0 留蓝(reserve=0 · riskHp=50 · reach=28 · keepDistance=false)，有没有蓝都贴脸拉怪保双C！
+      if (!cfg.s1V2787TankZeroReserve) {
+        cfg.s1V2787TankZeroReserve = true;
         cfg.s1TacticsApplied = false;
         saveConfig();
       }
