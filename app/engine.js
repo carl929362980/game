@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.81.2";
+const VER = "2.81.3";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -3233,14 +3233,20 @@ async function stepFSM(ctx) {
           return;
         }
 
-        const res = await page.evaluate((forceAi) => {
+        const curCopEnergy = Number(runtime.marketData.copper || 0);
+        const curGoldEnergy = Number(runtime.marketData.goldBalance || 0);
+        const enPoolP = Number(((runtime.marketData.poolsById || {})["circuit-energy"] || {}).price || 750);
+        const enOneCost = Math.max(400, Math.round(enPoolP * 1.12));
+        const cantAffordOne = curCopEnergy < enOneCost;
+
+        const res = await page.evaluate((forceCancel) => {
           const btns = Array.from(document.querySelectorAll("button")).filter(b => !b.hidden && window.getComputedStyle(b).display !== "none");
           const buyBtn = btns.find(b => /^直接购买$/.test((b.textContent || "").trim()));
-          const dlg = buyBtn ? (buyBtn.closest('[role="dialog"], .modal, section, form') || document.body) : document.body;
+          const dlg = buyBtn ? (buyBtn.closest('[role="dialog"], .modal, section, form, div') || document.body) : document.body;
           const dlgTxt = ((dlg && dlg.innerText) || "") + "\n" + ((document.body && document.body.innerText) || "");
           const qtyInp = (dlg && dlg.querySelector('input[type="number"], input')) || document.querySelector('input[type="number"]');
           const qtyVal = qtyInp ? parseInt(qtyInp.value || "0", 10) : 0;
-          const canBuy = !forceAi && !!(buyBtn && !buyBtn.disabled && buyBtn.getAttribute("aria-disabled") !== "true" && !/铜钱不足|无法购买/.test(dlgTxt) && qtyVal >= 1);
+          const canBuy = !forceCancel && !!(buyBtn && !buyBtn.disabled && buyBtn.getAttribute("aria-disabled") !== "true" && !/铜钱不足|无法购买/.test(dlgTxt) && qtyVal >= 1);
           if (canBuy) {
             // 每次按需最多买 10 点电路能量（够打 5 局，绝不梭哈铜钱！）
             if (qtyInp && qtyVal > 10) {
@@ -3253,14 +3259,12 @@ async function stepFSM(ctx) {
             buyBtn.click();
             return "buy";
           }
-          // v2.81.1 严禁在 0 能量时点「手动 + 队友 AI 继续出征」（主控挂机不动会白白卡死 25 分钟超时！），改点取消回城等铜钱/经商买能量！
-          const cancelBtn = btns.find(b => !b.disabled && /^(取消|关闭|返回|暂不|×|✕)$/.test((b.textContent || "").trim()));
-          if (cancelBtn) {
-            cancelBtn.click();
-            return "cancel";
-          }
+          // v2.81.3 绝不在 0 能量时点「手动 + 队友 AI 继续出征」，直接关窗走卖金续电！
+          const closeBtn = (dlg ? Array.from(dlg.querySelectorAll("button")) : btns).find(b => !b.disabled && /^(取消|关闭|返回|暂不|×|✕|x)$/i.test((b.textContent || "").trim()))
+            || btns.find(b => !b.disabled && /^(取消|关闭|返回|暂不|×|✕)$/.test((b.textContent || "").trim()));
+          if (closeBtn) closeBtn.click();
           return "cancel";
-        }, (runtime._energyBuyFailStreak || 0) >= 3);
+        }, cantAffordOne || (runtime._energyBuyFailStreak || 0) >= 2);
 
         if (res === "buy") {
           // 轮询最多 3 秒等待「确认交易」弹窗出现并点击确认（防止服务器报价慢 600ms 漏点导致死循环！）
@@ -3286,14 +3290,33 @@ async function stepFSM(ctx) {
             log("⚡ 检测到「电路能量不足」弹窗，已自动点击「直接购买 → 确认交易」补满电路能量！");
           } else {
             runtime._energyBuyFailStreak = (runtime._energyBuyFailStreak || 0) + 1;
-            log(`⚠ 点击「直接购买」后 3s 未出现确认框（连续第 ${runtime._energyBuyFailStreak} 次），稍后重试或回城等铜`, "WARN");
+            log(`⚠ 点击「直接购买」后 3s 未出现确认框（连续第 ${runtime._energyBuyFailStreak} 次），稍后重试或卖金续电`, "WARN");
           }
         } else if (res === "cancel") {
           runtime._energyBuyFailStreak = 0;
+          try { await page.keyboard.press("Escape"); } catch {}
+          await page.waitForTimeout(250);
           await closeWorkspaceModals(page);
-          runtime.enteringUntil = now + 45000;
-          runtime.status = "⚡ 电路能量不足且铜钱不够买能量，暂回城挂经商等铜钱恢复后再自动出征…";
-          log("⚡ 检测到「电路能量不足」且铜钱暂不够买能量，已放弃无能量手动进图（防卡死 25 分钟），45s 内先回城跑经商凑铜！");
+          if (curGoldEnergy >= 0.02 && now - (runtime._lastEmergencyGoldSellAt || 0) > 120000) {
+            runtime._lastEmergencyGoldSellAt = now;
+            runtime.fsm = "PREFLIGHT";
+            runtime.status = "💰 能量与铜钱不足，立刻卖 0.02 金币换约 +3,100 铜续电刷图…";
+            log(`💰 [弹窗直连卖金续电] 当前铜钱 ${curCopEnergy} < 1点能量价(${enOneCost}) 且持有 ${curGoldEnergy} 金币，立刻卖出 0.02 金币换铜买电路能量继续冲级！`);
+            const soldGold = await executeResourceTradeDOM(ctx, "gold", "金币", "sell", 0.02, { fromFsm: true });
+            if (soldGold) {
+              log("✅ [卖金续电到账] 0.02 金币已换成 ~3,100 铜！立刻补购电路能量 ×3 恢复满速刷图！");
+              await page.waitForTimeout(800);
+              const boughtEn = await executeResourceTradeDOM(ctx, "circuit-energy", "电路能量", "buy", 3, { fromFsm: true });
+              if (boughtEn) log("✅ [能量已续满] 电路能量 +3 到账，马上继续刷本清体力！");
+              runtime.lastMarketPollAt = 0;
+              runtime.enteringUntil = now + 2000;
+            } else {
+              log("⚠ [卖金续电] 卖出 0.02 金币未确认，稍后自动重试", "WARN");
+            }
+          } else {
+            runtime.status = "⚡ 电路能量不足且铜钱/金币均暂不足，先回城等经商回笼铜钱…";
+            log("⚡ 检测到「电路能量不足」且铜钱/金币暂不足，已关窗回城等经商凑铜！");
+          }
         }
       }
       return;
