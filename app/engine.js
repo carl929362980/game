@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.82.5";
+const VER = "2.83.0";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -1344,12 +1344,17 @@ async function autoPrepareAndSalvage(ctx) {
               return { txt: m ? `${rCn}Lv.${m[1]}` : "空", lv: m ? parseInt(m[1], 10) : 0 };
             };
             const w = getInfo("weapon");
+            const wBtn = document.querySelector('#character-panel button[data-bag-slot="weapon"]');
+            const wTip = wBtn ? (wBtn.getAttribute("data-equipment-tip") || wBtn.getAttribute("title") || "").split("\n")[0].trim() : "";
             return {
               wepLv: w.lv,
+              wepTip: wTip,
               txt: `武${w.txt}/副${getInfo("offhand").txt}/甲${getInfo("armor").txt}/头${getInfo("helmet").txt}/腿${getInfo("legs").txt}/靴${getInfo("boots").txt}`,
             };
           });
           if (sumInfo.wepLv > 0) heroWepLvs.push(sumInfo.wepLv);
+          if (!ctx.cfg.s1HeroWeapons || typeof ctx.cfg.s1HeroWeapons !== "object") ctx.cfg.s1HeroWeapons = {};
+          ctx.cfg.s1HeroWeapons[h.name] = { lv: sumInfo.wepLv, tip: sumInfo.wepTip || "" };
           heroGearSummary.push(`${h.name}(${sumInfo.txt})`);
         }
         if (heroWepLvs.length > 0) {
@@ -3661,6 +3666,34 @@ async function stepFSM(ctx) {
         return;
       }
 
+      // v2.83.0 全自动短板武器锻造：全队均级 ≥14 且有主力英雄武器落后 ≥6 级时，用包里闲置锻造材料（0金币·低工费≤300铜·绝不买市场料）自动敲 1 把高阶武器 + 立刻一键配装！
+      if (!s.mapOpen && !s.resultOpen && !s.captchaOpen && !runtime.afkMerchantMode && now - (runtime._lastAutoForgeWeaponAt || 0) > 20 * 60 * 1000) {
+        const curAvgLvForge = s.heroLvs && s.heroLvs.length ? (s.heroLvs.reduce((a, b) => a + b, 0) / s.heroLvs.length) : (runtime.lastKnownAvgLv || 0);
+        if (curAvgLvForge >= 14) {
+          const hw = (cfg.s1HeroWeapons && typeof cfg.s1HeroWeapons === "object") ? cfg.s1HeroWeapons : {};
+          const heroList = ["霜", "祈禾", "烬", "磐玥"];
+          const weakCands = heroList
+            .map(name => ({ name, lv: Number((hw[name] && hw[name].lv) || 0), tip: (hw[name] && hw[name].tip) || "" }))
+            .filter(h => h.lv > 0 && h.lv <= curAvgLvForge - 6)
+            .sort((a, b) => a.lv - b.lv);
+          // 首次尚未采集过 s1HeroWeapons 且还未扫过工坊装备目录时，先强制排一次整备采集精准武器等级
+          if (Object.keys(hw).length === 0 && !runtime._forgeEquipInitPrep) {
+            runtime._forgeEquipInitPrep = true;
+            runtime.wantManualPrepare = true;
+          } else if (weakCands.length > 0) {
+            runtime._lastAutoForgeWeaponAt = now;
+            runtime.fsm = "PREFLIGHT";
+            runtime.status = `🔨 检测到「${weakCands[0].name}」武器(Lv.${weakCands[0].lv})落后均级 Lv.${Math.round(curAvgLvForge)}，自动进工坊检查锻造升级…`;
+            const forged = await autoForgeWeakWeapons(ctx, weakCands[0], Math.floor(curAvgLvForge));
+            if (forged && forged.crafted) {
+              runtime.wantManualPrepare = true;
+              log(`⚔ [短板武器锻造完成] 已用闲置材料为「${weakCands[0].name}」锻造「${forged.recipeName}」(Lv.${forged.level} · 工费 ${forged.fee} 铜)，立刻触发一键配装穿上！`);
+            }
+            return;
+          }
+        }
+      }
+
       // v2.18.0 无人值守经商模式（半夜验证超 5 分钟无人处理 → 暂停出征、关掉地图面板，全力通宵经商赚钱！）
       if (runtime.afkMerchantMode) {
         if (s.mapOpen) {
@@ -5437,6 +5470,251 @@ async function executeCraftArbDOM(ctx, recipeName, qty, opts = {}) {
     log("⚠ 工坊自动合成异常：" + String(e.message || e), "WARN");
     await closeWorkspaceModals(page);
     return 0;
+  } finally {
+    runtime.tradingLock = false;
+  }
+}
+
+// v2.83.0 全自动短板武器锻造引擎（严格用自有锻造材料 + 绑定库存优先 + 0金币 + 工费≤300铜 + 绝不花钱买市场料！）
+async function autoForgeWeakWeapons(ctx, weakHero, squadLv) {
+  const { page, runtime, log } = ctx;
+  if (runtime.tradingLock || (runtime.snap && runtime.snap.captchaOpen)) return { crafted: false, reason: "busy" };
+  runtime.tradingLock = true;
+  try {
+    // 0) 清理可能挡路的备战/行囊/地图面板
+    await closeWorkspaceModals(page);
+    await page.waitForTimeout(300);
+
+    // 1) 打开「工坊」面板
+    const isForgeOpen = async () => await page.evaluate(() => {
+      const fw = document.querySelector('section.forge-window[data-ws-route="forge"], section.forge-window, [role="dialog"][aria-label="工坊"]');
+      if (!fw || fw.hidden) return false;
+      const r = fw.getBoundingClientRect();
+      return r.width > 120 && r.height > 120 && !!fw.querySelector("button[data-forge-tab]");
+    });
+    if (!(await isForgeOpen())) {
+      for (let t = 0; t < 3; t++) {
+        await page.evaluate(() => {
+          const b = document.querySelector('button[data-ws-go="forge"]')
+            || Array.from(document.querySelectorAll("button")).find(x => !x.disabled && !x.hidden && /^工坊$/.test((x.textContent || "").trim()) && x.getBoundingClientRect().width > 12);
+          if (b) b.click();
+        });
+        await page.waitForTimeout(550);
+        if (await isForgeOpen()) break;
+      }
+    }
+    if (!(await isForgeOpen())) {
+      await closeWorkspaceModals(page);
+      return { crafted: false, reason: "forge_not_open" };
+    }
+
+    // 2) 切到「装备」锻造页签 button[data-forge-tab="craft"]
+    const tabSel = 'section.forge-window button[data-forge-tab="craft"]';
+    for (let t = 0; t < 3; t++) {
+      try {
+        const loc = page.locator(tabSel).first();
+        if (await loc.count() > 0) await loc.click({ timeout: 2000 });
+      } catch {}
+      await page.waitForTimeout(450);
+      const okTab = await page.evaluate((sel) => {
+        const b = document.querySelector(sel);
+        return !!(b && b.getAttribute("aria-pressed") === "true");
+      }, tabSel);
+      if (okTab) break;
+    }
+    // 清空搜索框
+    await page.evaluate(() => {
+      const clr = document.querySelector('section.forge-window .workshop-filter-clear');
+      if (clr && !clr.disabled) clr.click();
+      const inp = document.querySelector('section.forge-window #workshop-search');
+      if (inp && inp.value) {
+        const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")?.set;
+        if (setter) setter.call(inp, ""); else inp.value = "";
+        inp.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+    });
+    await page.waitForTimeout(700);
+
+    // 3) 翻页扫描全部已解锁装备锻造配方（最多 6 页，记录供排障/日志）
+    const allItems = [];
+    const seenIds = new Set();
+    for (let pg = 0; pg < 6; pg++) {
+      const pageTiles = await page.evaluate(() => {
+        const fw = document.querySelector('section.forge-window[data-ws-route="forge"], section.forge-window') || document;
+        const tiles = Array.from(fw.querySelectorAll('.workshop-catalog [data-workshop-item], .workshop-catalog .workshop-tile'));
+        const rows = [];
+        for (const el of tiles) {
+          if (el.hidden) continue;
+          const id = el.getAttribute("data-workshop-item") || "";
+          const name = (el.getAttribute("title") || el.getAttribute("aria-label") || el.textContent || "").trim();
+          const lvTxt = (el.querySelector(".ws-item-level")?.textContent || "").trim();
+          const lms = lvTxt.match(/(\d+)/g);
+          const lv = lms ? parseInt(lms[lms.length - 1], 10) : 0;
+          const minLv = lms ? parseInt(lms[0], 10) : 0;
+          const rarity = el.getAttribute("data-rarity") || "common";
+          rows.push({ id, name, lv, minLv, lvTxt, rarity });
+        }
+        const pager = fw.querySelector(".forge-pager");
+        const pBtns = pager ? Array.from(pager.querySelectorAll("button")) : [];
+        const nextBtn = pBtns.length >= 2 ? pBtns[pBtns.length - 1] : null;
+        const hasNext = !!(nextBtn && !nextBtn.disabled);
+        return { rows, hasNext };
+      });
+      for (const r of pageTiles.rows) {
+        const key = r.id || (r.name + ":" + r.lv);
+        if (!seenIds.has(key)) { seenIds.add(key); allItems.push(r); }
+      }
+      if (!pageTiles.hasNext) break;
+      await page.evaluate(() => {
+        const pager = document.querySelector("section.forge-window .forge-pager");
+        const pBtns = pager ? Array.from(pager.querySelectorAll("button")) : [];
+        const nextBtn = pBtns.length >= 2 ? pBtns[pBtns.length - 1] : null;
+        if (nextBtn && !nextBtn.disabled) nextBtn.click();
+      });
+      await page.waitForTimeout(450);
+    }
+
+    runtime.marketData._forgeCraftScan = { at: shortTs(), hero: weakHero.name, heroWepLv: weakHero.lv, squadLv, count: allItems.length, items: allItems.slice(0, 40) };
+    if (!runtime._forgeCraftCatalogLogged) {
+      runtime._forgeCraftCatalogLogged = true;
+      log(`🔨 [工坊锻造目录] 共扫描到 ${allItems.length} 个已学装备配方：${allItems.slice(0, 12).map(x => `${x.name}(${x.lvTxt || ("Lv." + x.lv)})`).join("、") || "无"}`);
+    }
+    if (allItems.length === 0) {
+      log(`ℹ [短板武器锻造] 工坊「装备」目录暂无已学习配方（需先获取/学习对应武器图纸），稍后再查`);
+      await closeWorkspaceModals(page);
+      return { crafted: false, reason: "empty_catalog" };
+    }
+
+    // 4) 按英雄职业武器关键词筛选升级候选（等级高于现武器 ≥4 级 且 ≤ 队均等级）
+    const HERO_WEP_RX = {
+      "霜": /法杖|冰杖|魔杖|寒杖|星杖|灵杖|霜|杖|法典|魔导/,
+      "祈禾": /祷杖|牧杖|圣杖|权杖|灵杖|法杖|鹿|杖/,
+      "磐玥": /长剑|圣剑|重剑|骑士剑|剑|枪|戟|盾|锤/,
+      "烬": /拳套|臂铠|手甲|指虎|炎拳|拳|爪|刃|刀|剑/,
+    };
+    const ANY_WEP_RX = /杖|剑|拳|刀|刃|枪|戟|弓|斧|锤|法典|爪|武器|weapon/i;
+    const NOT_WEP_RX = /头盔|胸甲|护甲|铠甲|法衣|长袍|手套|护手|腿甲|护腿|长裤|靴|鞋|披风|斗篷|护符|吊坠|戒指|指环|腰带|整备包|血瓶|蓝瓶/;
+    const heroRx = HERO_WEP_RX[weakHero.name] || ANY_WEP_RX;
+    const rarRank = { legendary: 5, epic: 4, rare: 3, fine: 2, common: 1 };
+
+    const cands = allItems.filter(it => {
+      if (NOT_WEP_RX.test(it.name)) return false;
+      const isHeroMatch = heroRx.test(it.name);
+      const isAnyWep = ANY_WEP_RX.test(it.name) || /weapon|staff|wand|sword|fist|blade/i.test(it.id);
+      if (!isHeroMatch && !isAnyWep) return false;
+      const effLv = it.lv || it.minLv || 0;
+      if (effLv < weakHero.lv + 4) return false;
+      if (it.minLv > squadLv) return false;
+      return true;
+    }).sort((a, b) => {
+      const ma = heroRx.test(a.name) ? 1 : 0;
+      const mb = heroRx.test(b.name) ? 1 : 0;
+      return (mb - ma) || ((b.lv || 0) - (a.lv || 0)) || ((rarRank[b.rarity] || 0) - (rarRank[a.rarity] || 0));
+    });
+
+    if (cands.length === 0) {
+      log(`ℹ [短板武器锻造] 已学配方中暂未匹配到适合「${weakHero.name}」的 Lv.${weakHero.lv + 4}~${squadLv} 升级武器（已有 ${allItems.length} 个配方）`);
+      await closeWorkspaceModals(page);
+      return { crafted: false, reason: "no_matching_weapon" };
+    }
+
+    // 5) 依次试选前 3 个最优候选：核验「可合成 ≥1 份 + 0 金币 + 铜钱工费 ≤300 铜 + 勾选绑定库存 + 绝不买市场料」
+    const curCopNow = Number((runtime.marketData && runtime.marketData.copper) || 0);
+    for (const cand of cands.slice(0, 3)) {
+      // 通过搜索框精准定位并点击该配方
+      await page.evaluate((target) => {
+        const fw = document.querySelector('section.forge-window[data-ws-route="forge"], section.forge-window') || document;
+        const inp = fw.querySelector("#workshop-search");
+        if (inp) {
+          const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")?.set;
+          if (setter) setter.call(inp, target); else inp.value = target;
+          inp.dispatchEvent(new Event("input", { bubbles: true }));
+        }
+      }, cand.name);
+      await page.waitForTimeout(550);
+
+      const clickedTile = await page.evaluate(({ id, name }) => {
+        const fw = document.querySelector('section.forge-window[data-ws-route="forge"], section.forge-window') || document;
+        const tile = (id && fw.querySelector(`.workshop-catalog [data-workshop-item="${id}"]`))
+          || Array.from(fw.querySelectorAll('.workshop-catalog [data-workshop-item], .workshop-catalog .workshop-tile')).find(el => ((el.getAttribute("title") || "") + (el.textContent || "")).includes(name));
+        if (tile) { tile.click(); return true; }
+        return false;
+      }, { id: cand.id, name: cand.name });
+      if (!clickedTile) continue;
+      await page.waitForTimeout(550);
+
+      const detail = await page.evaluate(() => {
+        const fw = document.querySelector('section.forge-window[data-ws-route="forge"], section.forge-window') || document;
+        // 勾选使用绑定库存自用
+        for (const cb of fw.querySelectorAll('input[data-ew-bind-choice], input[type="checkbox"]')) {
+          const lbl = (cb.closest("label")?.textContent || cb.parentElement?.textContent || "");
+          if ((cb.hasAttribute("data-ew-bind-choice") || /绑定/.test(lbl)) && !cb.checked && !cb.disabled) cb.click();
+        }
+        const craftableTxt = (fw.querySelector(".workshop-craftable")?.textContent || "").trim();
+        const cm = craftableTxt.match(/可合成\s*(\d+)\s*份/);
+        const maxCraft = cm ? parseInt(cm[1], 10) : 0;
+        const detailTxt = (fw.innerText || "").replace(/\s+/g, " ");
+        const goldM = detailTxt.match(/(?:工费|费用|消耗)[^0-9]{0,12}(\d+(?:\.\d+)?)\s*金币/);
+        const copM = detailTxt.match(/(?:工费|费用|铜钱|铜币)[^0-9]{0,12}(\d+)\s*(?:铜钱|铜币|铜)/);
+        const goldFee = goldM ? parseFloat(goldM[1]) : 0;
+        const copFee = copM ? parseInt(copM[1], 10) : 0;
+        const mainBtn = fw.querySelector("#v357-craft");
+        const mainTxt = mainBtn ? (mainBtn.textContent || "").trim() : "";
+        const canDirectCraft = !!(mainBtn && !mainBtn.disabled && !/购买材料|补齐材料|系统购买/.test(mainTxt));
+        return { maxCraft, craftableTxt, goldFee, copFee, canDirectCraft, mainTxt };
+      });
+
+      if (detail.goldFee > 0) {
+        log(`ℹ [短板武器锻造] 跳过「${cand.name}」：需要 ${detail.goldFee} 金币工费`);
+        continue;
+      }
+      if (detail.copFee > 300 || (detail.copFee > 0 && curCopNow - detail.copFee < 350)) {
+        log(`ℹ [短板武器锻造] 跳过「${cand.name}」：工费 ${detail.copFee} 铜（当前余额 ${curCopNow} 铜，先保能量）`);
+        continue;
+      }
+      if (detail.maxCraft < 1 || !detail.canDirectCraft) {
+        log(`ℹ [短板武器锻造] 「${cand.name}」(Lv.${cand.lv}) 材料暂缺（${detail.craftableTxt || detail.mainTxt || "不可合成"}），绝不花钱买料`);
+        continue;
+      }
+
+      // 设为 1 件并点击 #v357-craft 打造！
+      await page.evaluate(() => {
+        const qtyInp = document.querySelector('section.forge-window input[aria-label="制作数量"]');
+        if (qtyInp && qtyInp.value !== "1") {
+          const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")?.set;
+          if (setter) setter.call(qtyInp, "1"); else qtyInp.value = "1";
+          qtyInp.dispatchEvent(new Event("input", { bubbles: true }));
+          qtyInp.dispatchEvent(new Event("change", { bubbles: true }));
+        }
+        const btn = document.querySelector("section.forge-window #v357-craft");
+        if (btn && !btn.disabled) btn.click();
+      });
+      await page.waitForTimeout(800);
+      // 二次确认（若有）
+      await page.evaluate(() => {
+        const ok = Array.from(document.querySelectorAll("button")).find(b => !b.disabled && !b.hidden && b.getBoundingClientRect().width > 20 && /^(确认打造|确认锻造|确认合成|确认制作|确认|确定)$/.test((b.textContent || "").trim()));
+        if (ok) ok.click();
+      });
+      // 等待「合成完成 → 知道了」并关闭
+      for (let w = 0; w < 8; w++) {
+        await page.waitForTimeout(450);
+        const gotIt = await page.evaluate(() => {
+          const b = Array.from(document.querySelectorAll("button")).find(x => !x.disabled && !x.hidden && x.getBoundingClientRect().width > 20 && /^知道了$/.test((x.textContent || "").trim()));
+          if (b) { b.click(); return true; }
+          return false;
+        });
+        if (gotIt) break;
+      }
+      await closeWorkspaceModals(page);
+      return { crafted: true, recipeName: cand.name, level: cand.lv || cand.minLv, fee: detail.copFee };
+    }
+
+    await closeWorkspaceModals(page);
+    return { crafted: false, reason: "materials_not_enough" };
+  } catch (e) {
+    log(`⚠ [短板武器锻造异常] ${e.message}`, "WARN");
+    await closeWorkspaceModals(page).catch(() => {});
+    return { crafted: false, reason: String(e.message || e) };
   } finally {
     runtime.tradingLock = false;
   }
