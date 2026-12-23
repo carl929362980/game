@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.82.4";
+const VER = "2.82.5";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -4436,12 +4436,19 @@ async function executeResourceTradeDOM(ctx, assetId, assetName, side, amount, op
     await page.waitForTimeout(900);
 
     // 6) 在二次确认弹窗 (.cm-final-review) 点击「确认交易」(button[data-market-review-confirm="true"])
-    const confirmed = await page.evaluate(() => {
+    const confirmRes = await page.evaluate(() => {
       const ok = document.querySelector('button[data-market-review-confirm="true"]')
         || Array.from(document.querySelectorAll("button")).find(b => !b.disabled && /^确认交易$|^确认购买$|^确认卖出$/.test((b.textContent || "").trim()));
-      if (ok && !ok.disabled) { ok.click(); return true; }
-      return false;
+      if (ok && !ok.disabled) { ok.click(); return { ok: true }; }
+      const ticket = document.querySelector("aside.cm-ticket");
+      const errEl = document.querySelector('.cm-error, .cm-status, .toast, .notice, [role="alert"]');
+      const txt = ((errEl && errEl.innerText) || (ticket && ticket.innerText) || "").replace(/\s+/g, " ").trim().slice(0, 180);
+      return { ok: false, msg: txt };
     });
+    const confirmed = !!(confirmRes && confirmRes.ok);
+    if (!confirmed && confirmRes && confirmRes.msg && ctx.log) {
+      ctx.log(`ℹ [资源交易确认失败详情] ${assetName}(${side} ×${amount})：${confirmRes.msg}`);
+    }
     await page.waitForTimeout(800);
     await closeMarketModalOnly(page);
     if (confirmed && runtime._runDropTrack && !runtime._runDropTrack.settled && assetId) {
