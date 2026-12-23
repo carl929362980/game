@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.82.2";
+const VER = "2.82.3";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -6607,6 +6607,53 @@ async function pollMarketData(ctx) {
         const AMBUSH_HOLD_ONLY = {
           "alk-essence-2": { id: "alk-essence-2", name: "赤硫精", minSellPrice: 35, defaultCost: 10, tag: "Ch2跨3神器精粹" },
         };
+
+        // 0-A2-0 v2.82.3 订单簿高价买单直吃引擎（专吃「无AMM池但有高价买一」如 炉心残核 bid=2000，或「买一远高于池价」如 潮汐露 bid=100 vs 池价57！聚合路由自动吃挂单零滑点！）
+        if (!didArb && !isPreLaunch && now - (runtime._lastOrderBidSellAt || 0) > 20000) {
+          const BID_SKIP = new Set(["gold", "circuit-energy", "fatigue-reset", "potion-health", "potion-energy", "potion-health-40", "potion-energy-40"]);
+          const bidCands = [];
+          for (const it of invList) {
+            if (!it || it.qty <= 0 || BID_SKIP.has(it.id)) continue;
+            const p = byId[it.id];
+            if (!p || !p.hasOrderLiquidity || Number(p.bestBid || 0) < 80) continue;
+            if (now - (runtime._arbCooldowns["bidsell:" + it.id] || 0) < 600000) continue;
+            const isAmb = !!(AMBUSH_BY_ID[it.id] || AMBUSH_HOLD_ONLY[it.id]);
+            if (isAmb) {
+              const sp = Number((cfg.s1AmbushSpent && cfg.s1AmbushSpent[it.id]) || 0);
+              const dr = (cfg.s1AmbushDrip && cfg.s1AmbushDrip[it.id]) || null;
+              const avgC = sp > 0 ? (sp / Math.max(1, it.qty + Number((dr && dr.totalSold) || 0))) : 5;
+              if (p.bestBid < Math.max(15, avgC * 3.0)) continue;
+            }
+            const noPoolHighBid = !p.hasLiquidity && p.bestBid >= 150;
+            const premiumBid = p.hasLiquidity && p.price > 0 && p.bestBid >= p.price * 1.35 && p.bestBid >= 80;
+            if (!noPoolHighBid && !premiumBid) continue;
+            // 高价孤品每次先卖 1 个避免超过买一挂单量导致失败，成交后 20s 顺势吃第 2 个！
+            const sellQty = p.bestBid >= 500 ? 1 : Math.min(it.qty, 4);
+            const estGross = Math.round(p.bestBid * sellQty * 0.95);
+            if (estGross >= 200) {
+              bidCands.push({ id: it.id, name: p.name || it.name, qty: it.qty, sellQty, bid: p.bestBid, poolPrice: p.price, estGross, noPoolHighBid });
+            }
+          }
+          bidCands.sort((a, b) => b.estGross - a.estGross);
+          const bc = bidCands[0];
+          if (bc) {
+            runtime._lastArbAt = now;
+            runtime._lastOrderBidSellAt = now;
+            log(`💎 [吃高价买单] ${bc.name} 订单簿买一 ${bc.bid} 铜（${bc.noPoolHighBid ? "无AMM池·有真实高价买单" : `高于池价 ${Math.round(bc.poolPrice)} 铜`}），通过聚合路由卖出 ×${bc.sellQty}/${bc.qty}（预计实得 +${bc.estGross} 铜）！`);
+            const ok = await executeResourceTradeDOM(ctx, bc.id, bc.name, "sell", bc.sellQty);
+            if (ok) {
+              runtime.marketData.tradeCount++;
+              ledger.sellCopper += bc.estGross;
+              ledger.arbProfit += bc.estGross;
+              triggerBeep("高价买单落袋");
+              log(`✅ [高价买单落袋] ${bc.name} ×${bc.sellQty} 已吃买单变现约 +${bc.estGross} 铜！`);
+            } else {
+              runtime._arbCooldowns["bidsell:" + bc.id] = now;
+              log(`ℹ [高价买单未成交] ${bc.name}（可能买单量不足或需PASS），10 分钟后再试`);
+            }
+            didArb = true;
+          }
+        }
 
         // 0-A2-1 v2.82.0 无枷锁动态成本倍数快卖引擎（取消虚高死线/取消15分钟傻等/取消50%死扛陪葬！）：
         //  - 自动按真实已投入成本算出均价 avgCost = spent / (持仓 + 已卖)；
