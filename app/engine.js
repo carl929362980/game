@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.82.0";
+const VER = "2.82.1";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -3248,11 +3248,11 @@ async function stepFSM(ctx) {
           const qtyVal = qtyInp ? parseInt(qtyInp.value || "0", 10) : 0;
           const canBuy = !forceCancel && !!(buyBtn && !buyBtn.disabled && buyBtn.getAttribute("aria-disabled") !== "true" && !/铜钱不足|无法购买/.test(dlgTxt) && qtyVal >= 1);
           if (canBuy) {
-            // 每次按需最多买 10 点电路能量（够打 5 局，绝不梭哈铜钱！）
-            if (qtyInp && qtyVal > 10) {
+            // v2.82.1 弹窗严禁一次梭哈 10 点能量（会一把吃光 7,000+ 铜利润！），最多按需买 2 点，利润留着锁金币！
+            if (qtyInp && qtyVal > 2) {
               const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")?.set;
-              if (setter) setter.call(qtyInp, "10");
-              else qtyInp.value = "10";
+              if (setter) setter.call(qtyInp, "2");
+              else qtyInp.value = "2";
               qtyInp.dispatchEvent(new Event("input", { bubbles: true }));
               qtyInp.dispatchEvent(new Event("change", { bubbles: true }));
             }
@@ -3715,6 +3715,17 @@ async function stepFSM(ctx) {
       runtime.alertLevel = "normal";
 
       if (!s.mapOpen) {
+        // v2.82.1 严禁 0~1 能量且买不起能量时每 6 秒反复点「出征」锁死市场！安静留在城镇让经商/变现先凑铜买能量！
+        const enNowTown = s.energy;
+        const enPoolTown = Number(((runtime.marketData.poolsById || {})["circuit-energy"] || {}).price || 680);
+        const enOneTown = Math.max(400, Math.round(enPoolTown * 1.12));
+        const copNowTown = Number(runtime.marketData.copper || 0);
+        const goldNowTown = Number(runtime.marketData.goldBalance || 0);
+        if (enNowTown !== null && enNowTown < 2 && copNowTown < enOneTown && goldNowTown < 0.02) {
+          runtime.fsm = "IN_TOWN";
+          runtime.status = `⚡ 能量不足(${enNowTown})且铜钱 ${copNowTown} < 1点能量价(${enOneTown})，静候市场卖货凑铜续电…`;
+          return;
+        }
         if (s.atlasOpen) {
           runtime.status = "🗺 已在山河舆图，点击「查看区域地图」进入副本面板…";
           if (now - runtime.lastClickAt >= 1500) {
@@ -4126,7 +4137,24 @@ async function stepFSM(ctx) {
           const st = s.unlockedStages[i];
           if (!runtime.failedStages[st.id] && !runtime.levelGatedStages[st.id]) { target = st; break; }
         }
-        if (!target) target = s.unlockedStages[0];
+        // v2.82.1 修复新章节首关连简单也失败时（如第3章雪岭古道）6连败自杀循环：本章全关受阻时自动退回上一章稳刷练级！
+        if (!target) {
+          const curChapForBack = detectChapterIdx(s.mapTitle);
+          if (curChapForBack > 0 && now - (runtime._lastChapterBackAt || 0) > 20000) {
+            runtime._lastChapterBackAt = now;
+            if (!runtime.chapterLevelGates) runtime.chapterLevelGates = {};
+            const nextWantLv = (curAvgLv || 21) + 1;
+            runtime.chapterLevelGates[curChapForBack] = { needLv: nextWantLv, at: now, winsAtGate: runtime.winCount };
+            log(`📉 本章「${s.mapTitle || ("第" + (curChapForBack + 1) + "章")}」所有已解锁关卡均受阻（均级 Lv.${curAvgLv || "?"}），自动退回上一章稳刷冲 Lv.${nextWantLv} 再来！`, "WARN");
+            const backMoved = await switchChapterViaAtlas(curChapForBack - 1);
+            if (backMoved && backMoved.switched) {
+              runtime.lastClickAt = now;
+              runtime.status = `📉 退回「${backMoved.title || "上一章"}」稳刷练级冲 Lv.${nextWantLv}…`;
+              return;
+            }
+          }
+          target = s.unlockedStages[0];
+        }
         if (target && !target.selected && now - runtime.lastClickAt >= 1200) {
           const clicked = await page.evaluate((id) => {
             const btn = document.querySelector(`#map-cards button.regional-node[data-dungeon="${id}"]`);
@@ -6544,7 +6572,7 @@ async function pollMarketData(ctx) {
         // 策略 0-A2（v2.82.0 极简无枷锁策略 · 真地板低吸潜伏 + ≥3×真实成本25秒快卖落袋90% + 65%直冲锁金币/35%滚投真地板）：
         const AMBUSH_CATALOG = [
           // 赛道 A：跨章顶级战术炼金卡脖子料（只收真地板 maxBuyPrice；涨到 ≥3×真实均成本且池铜≥3000 立刻快卖落袋90%，绝不死扛坐过山车！）
-          { id: "alk-fine-3", name: "雪蚕凝胶", maxBuyPrice: 6, lpMaxPrice: 28, budgetCop: 2000, minSellPrice: 15, defaultCost: 3, tag: "Ch3灯芯×2/封印×2" },
+          { id: "alk-fine-3", name: "雪蚕凝胶", maxBuyPrice: 6, lpMaxPrice: 28, budgetCop: 2000, minSellPrice: 10, defaultCost: 3, tag: "Ch3灯芯×2/封印×2" },
           { id: "alk-fine-2", name: "赤蜥脂", maxBuyPrice: 3.5, lpMaxPrice: 12, budgetCop: 1600, minSellPrice: 10, defaultCost: 2, tag: "Ch2灰烬护炉" },
           { id: "alk-common-4", name: "风絮粉", maxBuyPrice: 2.5, lpMaxPrice: 6, budgetCop: 1500, minSellPrice: 8, defaultCost: 1.5, tag: "Ch4灯芯×3/封印×3" },
           { id: "alk-fine-5", name: "幽蛛黏液", maxBuyPrice: 4.5, lpMaxPrice: 10, budgetCop: 1500, minSellPrice: 12, defaultCost: 3, tag: "Ch5灯芯/封印" },
@@ -6581,7 +6609,7 @@ async function pollMarketData(ctx) {
             if (!held || held.qty <= 0 || !p || !p.hasLiquidity) continue;
             const resCop = Number(p.resCopper || 0);
             const resQ = Number(p.resQty || 0);
-            if (resQ <= 0 || resCop < 3000) continue;
+            if (resQ <= 0 || resCop < 1500) continue;
 
             const dripRec = cfg.s1AmbushDrip[meta.id] || { peakQty: held.qty, lastSellAt: 0, lastSellPrice: 0, totalSold: 0, totalCopper: 0 };
             if (held.qty > (dripRec.peakQty || 0)) dripRec.peakQty = held.qty;
@@ -6646,20 +6674,24 @@ async function pollMarketData(ctx) {
           const calcSellHoldQty = (a) => {
             const held = invList.find(x => x.id === a.id);
             const qty = held ? held.qty : 0;
-            // v2.66.0 暴涨神品清仓变现：单价 ≥300 铜且暴涨 ≥+150%（如潮贝胶）保留 0 件直接落袋换千铜现金！
-            const keepQty = (a.sellPrice >= 300 && a.spreadPct >= 150) ? 0 : (a.sellPrice >= 200 ? 1 : ((a.sellPrice >= 60 || (a.sellPrice >= 35 && a.spreadPct >= 200)) ? 2 : (a.sellPrice >= 20 ? 5 : 10)));
+            // v2.82.1 低单价大批量暴涨品（如澄明溶媒 +363% ×205）不再卡 20 件上限，按池深防滑点直接变现！
+            const keepQty = (a.sellPrice >= 300 && a.spreadPct >= 150) ? 0 : (a.sellPrice >= 200 ? 1 : ((a.sellPrice >= 60 || (a.sellPrice >= 35 && a.spreadPct >= 200)) ? 2 : (a.sellPrice >= 10 ? 5 : 15)));
             const surplus = Math.max(0, qty - keepQty);
             if (surplus <= 0) return { qty, sellQty: 0 };
-            const batchCap = a.sellPrice >= 150 ? 6 : 20;
-            const ratio = a.sellPrice >= 150 ? 0.65 : 0.60;
+            const p = byId[a.id];
+            const resQ = (p && p.resQty) ? Number(p.resQty) : 0;
+            const batchCap = a.sellPrice >= 150 ? 6 : (a.sellPrice < 10 ? Math.max(40, Math.floor(resQ * 0.12)) : 20);
+            const ratio = a.sellPrice >= 150 ? 0.65 : (a.sellPrice < 10 ? 0.85 : 0.60);
             const sellQty = Math.min(batchCap, surplus, Math.max(1, Math.ceil(surplus * ratio)));
             return { qty, sellQty };
           };
           const sellHoldCand = arbList.find(a => {
             if (a.kind !== "SELL_HOLD" || PROTECTED_IDS.has(a.id)) return false;
-            const minSpread = a.sellPrice >= 50 ? 50 : 80;
-            if (a.spreadPct < minSpread || a.sellPrice < 10) return false;
-            if (now - (runtime._arbCooldowns["sh:" + a.id] || 0) < 60000) return false;
+            const p = byId[a.id];
+            if (!p || !p.hasLiquidity || Number(p.resCopper || 0) < 1200) return false;
+            const minSpread = a.sellPrice >= 50 ? 50 : (a.sellPrice < 10 ? 150 : 80);
+            if (a.spreadPct < minSpread || a.sellPrice < 1.5) return false;
+            if (now - (runtime._arbCooldowns["sh:" + a.id] || 0) < 45000) return false;
             const { sellQty } = calcSellHoldQty(a);
             const minQty = (a.sellPrice >= 35 && a.spreadPct >= 200) || a.sellPrice >= 60 ? 1 : 2;
             const minGross = a.spreadPct >= 200 ? 140 : 180;
@@ -6679,6 +6711,51 @@ async function pollMarketData(ctx) {
               log(`✅ [暴涨高抛成功] ${sellHoldCand.name} ×${sellQty} 已高价变现约 +${gross} 铜！`);
             } else {
               runtime._arbCooldowns["sh:" + sellHoldCand.id] = now;
+            }
+            didArb = true;
+          }
+        }
+
+        // 0-A2-3 v2.82.1 缺铜断电自动变现救场（能量<2 且 铜钱不够买2点能量 且 无金币 → 自动变现高流动性余料/已盈利仓凑足 ~1,400 铜买能量，绝不干等停摆！）
+        const curGoldRescue = Number(runtime.marketData.goldBalance || 0);
+        const enRescueNeed = Math.max(850, Math.round(enPrice * 2 * 1.15));
+        const realEnQuick = Number(((invList.find(x => x.id === "circuit-energy") || {}).qty) ?? ((runtime.snap && runtime.snap.energy) || 0));
+        if (!didArb && !isPreLaunch && realEnQuick < 2 && curCop < enRescueNeed && curGoldRescue < 0.02 && now - (runtime._lastRescueSellAt || 0) > 25000) {
+          const RESCUE_SKIP = new Set(["gold", "circuit-energy", "fatigue-reset", "potion-health", "potion-energy", "potion-health-40", "potion-energy-40"]);
+          const rescueCands = [];
+          for (const it of invList) {
+            if (!it || it.qty <= 0 || RESCUE_SKIP.has(it.id)) continue;
+            const p = byId[it.id];
+            if (!p || !p.hasLiquidity || p.price <= 0 || Number(p.resCopper || 0) < 1500 || Number(p.resQty || 0) <= 0) continue;
+            if (now - (runtime._arbCooldowns["rescue:" + it.id] || 0) < 90000) continue;
+            const isAmb = !!(AMBUSH_BY_ID[it.id] || AMBUSH_HOLD_ONLY[it.id]);
+            const spent = Number((cfg.s1AmbushSpent && cfg.s1AmbushSpent[it.id]) || 0);
+            const dr = (cfg.s1AmbushDrip && cfg.s1AmbushDrip[it.id]) || null;
+            const avgC = (isAmb && spent > 0) ? (spent / Math.max(1, it.qty + Number((dr && dr.totalSold) || 0))) : 0;
+            const inProfit = !isAmb || (avgC > 0 && p.price >= avgC * 1.3);
+            // 优先级：0=非潜伏暴涨/高流动材料，1=已盈利潜伏料，2=高流动性潜伏料保底变现
+            const prio = !isAmb ? 0 : (inProfit ? 1 : 2);
+            const needCop = Math.max(400, enRescueNeed - curCop + 200);
+            const maxByPool = Math.max(1, Math.floor(p.resQty * 0.15));
+            const wantQty = Math.ceil(needCop / Math.max(0.5, p.price * 0.85));
+            const sellQty = Math.min(it.qty, maxByPool, wantQty);
+            const estGross = Math.round(0.90 * p.resCopper * sellQty / (p.resQty + sellQty));
+            if (sellQty >= 1 && estGross >= 150) {
+              rescueCands.push({ id: it.id, name: p.name || it.name, prio, estGross, sellQty, qty: it.qty, price: p.price });
+            }
+          }
+          rescueCands.sort((a, b) => (a.prio - b.prio) || (b.estGross - a.estGross));
+          const rc = rescueCands[0];
+          if (rc) {
+            runtime._lastArbAt = now;
+            runtime._lastRescueSellAt = now;
+            runtime._arbCooldowns["rescue:" + rc.id] = now;
+            log(`🆘 [缺铜断电变现救场] 能量 ${realEnQuick}、铜钱 ${curCop} < 续电所需 ${enRescueNeed}，自动卖出高流动库存「${rc.name}」×${rc.sellQty}/${rc.qty}（现价 ${rc.price.toFixed(2)} 铜，实得约 +${rc.estGross} 铜）续电恢复运转！`);
+            const ok = await executeResourceTradeDOM(ctx, rc.id, rc.name, "sell", rc.sellQty);
+            if (ok) {
+              runtime.marketData.tradeCount++;
+              ledger.sellCopper += rc.estGross;
+              log(`✅ [变现救场成功] ${rc.name} ×${rc.sellQty} 已换回约 +${rc.estGross} 铜，马上自动补电路能量！`);
             }
             didArb = true;
           }
