@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.82.3";
+const VER = "2.82.4";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -2934,7 +2934,8 @@ async function stepFSM(ctx) {
             saveConfig();
             log(`🎯 [打破卡关死循环] 「${runtime.activeStageName || runtime.activeDungeonId}」普通挑战失败，自动降到本关「简单模式」先刷 2 局拿新等级装备，换装后自动升回普通！`);
           } else if (runtime.activeDungeonId && !alreadySettledRes) {
-            if (cfg.difficulty === "easy") {
+            const wasEasy = cfg.difficulty === "easy";
+            if (wasEasy) {
               cfg.difficulty = "normal";
               runtime._easyGearWinsLeft = 0;
             }
@@ -2942,7 +2943,7 @@ async function stepFSM(ctx) {
             runtime.failedStages[runtime.activeDungeonId] = { at: nowStr(), failAtMs: now, winCountAtFail: runtime.winCount, failAvgLv: avgLv, name: runtime.activeStageName };
             cfg.s1FailedStages = Object.assign({}, runtime.failedStages);
             saveConfig();
-            log(`⚠ 关卡「${runtime.activeStageName || runtime.activeDungeonId}」连简单也失败（均级 Lv.${avgLv || "?"}）！锁定待升级后再冲，先退回上一关普通稳刷`, "WARN");
+            log(`⚠ 关卡「${runtime.activeStageName || runtime.activeDungeonId}」${wasEasy ? "连简单也失败" : "换装后普通仍失败"}（均级 Lv.${avgLv || "?"}）！锁定待升级后再冲，先退回上一关普通稳刷`, "WARN");
           }
           const clicked = await clickResultButton(ctx, s.resultButtons, "town");
           if (clicked) {
@@ -6779,26 +6780,27 @@ async function pollMarketData(ctx) {
           }
         }
 
-        // 0-A2-3 v2.82.1 缺铜断电自动变现救场（能量<2 且 铜钱不够买2点能量 且 无金币 → 自动变现高流动性余料/已盈利仓凑足 ~1,400 铜买能量，绝不干等停摆！）
+        // 0-A2-3 v2.82.4 缺铜断电变现救场（仅在连 1 点能量都买不起时触发！严禁亏本割肉潜伏仓，只卖非潜伏副本掉落/已盈利仓！）
         const curGoldRescue = Number(runtime.marketData.goldBalance || 0);
-        const enRescueNeed = Math.max(850, Math.round(enPrice * 2 * 1.15));
+        const enRescueNeed = Math.max(450, Math.round(enPrice * 1.15) + 120);
         const realEnQuick = Number(((invList.find(x => x.id === "circuit-energy") || {}).qty) ?? ((runtime.snap && runtime.snap.energy) || 0));
-        if (!didArb && !isPreLaunch && realEnQuick < 2 && curCop < enRescueNeed && curGoldRescue < 0.02 && now - (runtime._lastRescueSellAt || 0) > 25000) {
+        if (!didArb && !isPreLaunch && realEnQuick < 2 && curCop < enRescueNeed && curGoldRescue < 0.02 && now - (runtime._lastRescueSellAt || 0) > 35000) {
           const RESCUE_SKIP = new Set(["gold", "circuit-energy", "fatigue-reset", "potion-health", "potion-energy", "potion-health-40", "potion-energy-40"]);
           const rescueCands = [];
           for (const it of invList) {
             if (!it || it.qty <= 0 || RESCUE_SKIP.has(it.id)) continue;
             const p = byId[it.id];
             if (!p || !p.hasLiquidity || p.price <= 0 || Number(p.resCopper || 0) < 1500 || Number(p.resQty || 0) <= 0) continue;
-            if (now - (runtime._arbCooldowns["rescue:" + it.id] || 0) < 90000) continue;
+            if (now - (runtime._arbCooldowns["rescue:" + it.id] || 0) < 120000) continue;
             const isAmb = !!(AMBUSH_BY_ID[it.id] || AMBUSH_HOLD_ONLY[it.id]);
             const spent = Number((cfg.s1AmbushSpent && cfg.s1AmbushSpent[it.id]) || 0);
             const dr = (cfg.s1AmbushDrip && cfg.s1AmbushDrip[it.id]) || null;
             const avgC = (isAmb && spent > 0) ? (spent / Math.max(1, it.qty + Number((dr && dr.totalSold) || 0))) : 0;
-            const inProfit = !isAmb || (avgC > 0 && p.price >= avgC * 1.3);
-            // 优先级：0=非潜伏暴涨/高流动材料，1=已盈利潜伏料，2=高流动性潜伏料保底变现
-            const prio = !isAmb ? 0 : (inProfit ? 1 : 2);
-            const needCop = Math.max(400, enRescueNeed - curCop + 200);
+            const inProfit = !isAmb || (avgC > 0 && p.price >= avgC * 1.5);
+            // 严禁亏本割肉还没涨起来的潜伏仓！
+            if (isAmb && !inProfit) continue;
+            const prio = !isAmb ? 0 : 1;
+            const needCop = Math.max(300, enRescueNeed - curCop + 150);
             const maxByPool = Math.max(1, Math.floor(p.resQty * 0.15));
             const wantQty = Math.ceil(needCop / Math.max(0.5, p.price * 0.85));
             const sellQty = Math.min(it.qty, maxByPool, wantQty);
