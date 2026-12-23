@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.82.1";
+const VER = "2.82.2";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -4305,9 +4305,25 @@ async function executeResourceTradeDOM(ctx, assetId, assetName, side, amount, op
   if ((!opts.fromFsm && runtime._tickBusy) || runtime.tradingLock || (runtime.snap && runtime.snap.captchaOpen)) return false;
   runtime.tradingLock = true;
   try {
-    // 1) 若「交易」窗口尚未打开，点击城镇「市场」按钮
+    // 1) 若「交易」窗口尚未打开，先清理挡路的「出征地图面板 / 能量不足弹窗」（绝不碰人机/钱包框），再点击城镇「市场」按钮
     const alreadyOpen = await page.evaluate(() => !!document.querySelector('[role="dialog"][aria-label="交易"]:not([hidden])'));
     if (!alreadyOpen) {
+      const hadBlocker = await page.evaluate(() => {
+        let hit = false;
+        const blockers = Array.from(document.querySelectorAll('#map-close, .regional-map-modal button, [role="dialog"]:not([aria-label="交易"]) button, .modal:not(.wallet-panel) button'));
+        for (const b of blockers) {
+          if (b.disabled || b.hidden || b.closest(".wallet-panel") || b.closest(".ew-human-check")) continue;
+          const r = b.getBoundingClientRect();
+          if (r.width <= 0 || r.height <= 0) continue;
+          const t = (b.textContent || "").trim();
+          const aria = (b.getAttribute("aria-label") || "").trim();
+          if (b.id === "map-close" || /^(取消|关闭|返回|暂不|知道了|×|✕|x)$/i.test(t) || /关闭|返回|close/i.test(aria)) {
+            try { b.click(); hit = true; } catch {}
+          }
+        }
+        return hit;
+      });
+      if (hadBlocker) await page.waitForTimeout(350);
       const opened = await page.evaluate(() => {
         const mb = document.querySelector('button[data-ember-trade]:not(:disabled)')
           || Array.from(document.querySelectorAll("button")).find(b => /^市场$|交易市场/.test((b.textContent || "").trim()) && !b.disabled);
@@ -4315,7 +4331,7 @@ async function executeResourceTradeDOM(ctx, assetId, assetName, side, amount, op
         return false;
       });
       if (!opened) return false;
-      await page.waitForTimeout(800);
+      await page.waitForTimeout(850);
     }
 
     // 2) 切到「资源」顶栏（严格定位 #ew-trade-equipment-modal，绝不误匹配 DOM 靠前的隐藏 .modal wallet-panel！）
