@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const VER = "2.83.0";
+const VER = "2.83.2";
 // S1 正式服开服时间：2026-12-17 20:00:00 (+08:00)；开服前 5 小时(15:00)进入「只卖不买防砸手清仓期」
 const S1_LAUNCH_MS = Date.parse("2026-12-17T20:00:00+08:00");
 const S1_LIQUIDATE_MS = S1_LAUNCH_MS - 5 * 3600 * 1000;
@@ -3666,8 +3666,9 @@ async function stepFSM(ctx) {
         return;
       }
 
-      // v2.83.0 全自动短板武器锻造：全队均级 ≥14 且有主力英雄武器落后 ≥6 级时，用包里闲置锻造材料（0金币·低工费≤300铜·绝不买市场料）自动敲 1 把高阶武器 + 立刻一键配装！
-      if (!s.mapOpen && !s.resultOpen && !s.captchaOpen && !runtime.afkMerchantMode && now - (runtime._lastAutoForgeWeaponAt || 0) > 20 * 60 * 1000) {
+      // v2.83.2 全自动短板武器锻造：无已学图纸时自动退避 2 小时避免刷屏，有图纸后每 20 分钟检查一次
+      const forgeCooldownMs = runtime._forgeCatalogEmpty ? (120 * 60 * 1000) : (20 * 60 * 1000);
+      if (!s.mapOpen && !s.resultOpen && !s.captchaOpen && !runtime.afkMerchantMode && now - (runtime._lastAutoForgeWeaponAt || 0) > forgeCooldownMs) {
         const curAvgLvForge = s.heroLvs && s.heroLvs.length ? (s.heroLvs.reduce((a, b) => a + b, 0) / s.heroLvs.length) : (runtime.lastKnownAvgLv || 0);
         if (curAvgLvForge >= 14) {
           const hw = (cfg.s1HeroWeapons && typeof cfg.s1HeroWeapons === "object") ? cfg.s1HeroWeapons : {};
@@ -5580,10 +5581,21 @@ async function autoForgeWeakWeapons(ctx, weakHero, squadLv) {
       log(`🔨 [工坊锻造目录] 共扫描到 ${allItems.length} 个已学装备配方：${allItems.slice(0, 12).map(x => `${x.name}(${x.lvTxt || ("Lv." + x.lv)})`).join("、") || "无"}`);
     }
     if (allItems.length === 0) {
-      log(`ℹ [短板武器锻造] 工坊「装备」目录暂无已学习配方（需先获取/学习对应武器图纸），稍后再查`);
+      runtime._forgeCatalogEmpty = true;
+      // 同时核验背包里有没有未使用的图纸或图纸碎片
+      const bpCheck = await page.evaluate(async () => {
+        try {
+          const r = await fetch("/api/exchange?tab=my-inventory&kind=blueprints", { credentials: "same-origin" });
+          if (r.ok) return await r.json();
+        } catch {}
+        return null;
+      });
+      runtime.marketData._myBlueprints = bpCheck;
+      log(`ℹ [短板武器锻造] 实机已核验「工坊 → 装备」当前为 0 个已学配方（游戏提示：没有已学图纸时，请先在行囊使用图纸），2 小时后再查`);
       await closeWorkspaceModals(page);
       return { crafted: false, reason: "empty_catalog" };
     }
+    runtime._forgeCatalogEmpty = false;
 
     // 4) 按英雄职业武器关键词筛选升级候选（等级高于现武器 ≥4 级 且 ≤ 队均等级）
     const HERO_WEP_RX = {
@@ -7090,7 +7102,8 @@ async function pollMarketData(ctx) {
             const wantQty = Math.ceil(needCop / Math.max(0.5, p.price * 0.85));
             const sellQty = Math.min(it.qty, maxByPool, wantQty);
             const estGross = Math.round(0.90 * p.resCopper * sellQty / (p.resQty + sellQty));
-            if (sellQty >= 1 && estGross >= 150) {
+            const minGrossRescue = prio === 0 ? 65 : 150;
+            if (sellQty >= 1 && estGross >= minGrossRescue) {
               rescueCands.push({ id: it.id, name: p.name || it.name, prio, estGross, sellQty, qty: it.qty, price: p.price });
             }
           }
